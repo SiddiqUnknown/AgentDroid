@@ -18,6 +18,7 @@ import dev.agentdroid.uniffi.ActionTargetBinding
 import dev.agentdroid.uniffi.AgentAction
 import dev.agentdroid.uniffi.AgentException
 import dev.agentdroid.uniffi.AgentState
+import dev.agentdroid.uniffi.ConfirmationRequest
 import dev.agentdroid.uniffi.ResolveOutcome
 import dev.agentdroid.uniffi.Session
 import dev.agentdroid.uniffi.SessionConfig
@@ -25,10 +26,8 @@ import dev.agentdroid.uniffi.StepOutcome
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -36,7 +35,7 @@ class SessionService : Service() {
 
     /**
      * Per-session isolated controller with monotonic generation. Fast Stop -> Start creates a new
-     * controller so old callbacks/workers can never reset stopping flags or touch the new session.
+     * controller so old callbacks/workers can never touch the new session.
      */
     private class SessionController(
         val generation: Long,
@@ -47,46 +46,21 @@ class SessionService : Service() {
         val timer: ScheduledExecutorService,
     ) {
         val stopped = AtomicBoolean(false)
-        val pausedByCore = AtomicBoolean(false)
-        val waitingForConfirm = AtomicBoolean(false)
-        val waitingForVisibility = AtomicBoolean(false)
-        val stepScheduled = AtomicBoolean(false)
-        val emptyFrameRetries = AtomicInteger(0)
-        val activeConfirmId = AtomicReference<String?>(null)
-        val confirmTimeoutTask = AtomicReference<ScheduledFuture<*>?>(null)
-        val visibilityTimeoutTask = AtomicReference<ScheduledFuture<*>?>(null)
         val startedAtElapsedMs: Long = SystemClock.elapsedRealtime()
+        lateinit var coordinator: SessionLoopCoordinator
 
         fun isStopped(): Boolean = stopped.get()
 
-        fun cancelConfirmTimer() {
-            confirmTimeoutTask.getAndSet(null)?.cancel(false)
-        }
-
-        fun cancelVisibilityTimer() {
-            visibilityTimeoutTask.getAndSet(null)?.cancel(false)
-            waitingForVisibility.set(false)
-        }
-
-        /**
-         * Immediate non-blocking stop signal: interrupts Rust HTTP/frame store and blocks new
-         * captures immediately, then tears down owned resources without touching other generations.
-         */
         fun stopAndTeardown() {
             if (!stopped.compareAndSet(false, true)) return
-            cancelConfirmTimer()
-            cancelVisibilityTimer()
-            activeConfirmId.set(null)
-            stepScheduled.set(false)
-            // 1. Immediate lock-free cancel in Rust + non-blocking capture stop flag.
+            if (::coordinator.isInitialized) {
+                coordinator.requestStop("Stopped")
+            }
             try {
                 session.stop()
             } catch (_: Exception) {
             }
             screenCapture.markStopping()
-
-            // 2. Tear down UI, worker, capture, and Rust session handle on a clean teardown thread
-            // so emergency Stop returns immediately even if a capture lock is momentarily held.
             hud.hideConfirmation()
             hud.dismiss()
             worker.shutdownNow()
@@ -190,7 +164,6 @@ class SessionService : Service() {
         model: String,
         maxSteps: Int,
     ) {
-        // Atomically detach and tear down any prior session controller before allocating a new one.
         activeControllerRef.getAndSet(null)?.stopAndTeardown()
 
         if (!KeyStoreVault.isConsentGranted(this)) {
@@ -199,11 +172,16 @@ class SessionService : Service() {
             return
         }
 
-        val apiKey = KeyStoreVault.loadApiKey(this)
-        if (apiKey.isNullOrBlank()) {
-            emitStatus("No Gemini API key stored in Android Keystore.")
-            stopServiceCleanly()
-            return
+        val apiKey = if (SessionFactory.IS_OFFLINE_TEST_VARIANT) {
+            ""
+        } else {
+            val loaded = KeyStoreVault.loadApiKey(this)
+            if (loaded.isNullOrBlank()) {
+                emitStatus("No Gemini API key stored in Android Keystore.")
+                stopServiceCleanly()
+                return
+            }
+            loaded
         }
 
         if (!AgentAccessibilityService.isConnected()) {
@@ -229,7 +207,7 @@ class SessionService : Service() {
 
         val gen = generationSeq.incrementAndGet()
         val rustSession = try {
-            Session(
+            SessionFactory.createSession(
                 config = SessionConfig(
                     model = model,
                     maxSteps = maxSteps.toUInt(),
@@ -276,10 +254,14 @@ class SessionService : Service() {
                 controllerHolder.get()?.let { stopController(it, "Stopped via HUD") }
             },
             onResumeRequested = {
-                controllerHolder.get()?.let { resumeFromPause(it) }
+                controllerHolder.get()?.let { c ->
+                    if (isCurrent(c)) c.coordinator.onHudActionButtonPressed()
+                }
             },
             onConfirmationDecision = { confirmId, approved ->
-                controllerHolder.get()?.let { handleConfirmation(it, confirmId, approved) }
+                controllerHolder.get()?.let { c ->
+                    if (isCurrent(c)) c.coordinator.onConfirmationDecision(confirmId, approved)
+                }
             },
             onBoundsChanged = { rect ->
                 val c = controllerHolder.get()
@@ -314,8 +296,10 @@ class SessionService : Service() {
             onProjectionRevoked = { reason ->
                 controllerHolder.get()?.let { stopController(it, reason) }
             },
-            onGeometryChanged = { reason, geometryReady ->
-                controllerHolder.get()?.let { handleGeometryOrVisibilityChanged(it, reason, geometryReady) }
+            onGeometryChanged = { reason, _ ->
+                controllerHolder.get()?.let { c ->
+                    if (isCurrent(c)) c.coordinator.onGeometryOrVisibilityChanged(reason)
+                }
             },
         )
 
@@ -349,171 +333,157 @@ class SessionService : Service() {
             worker = exec,
             timer = timer,
         )
+        controller.coordinator = buildCoordinator(controller)
         controllerHolder.set(controller)
         activeControllerRef.set(controller)
 
-        emitStatus("Active · Listening ($model, max $maxSteps steps)")
+        emitStatus("Active · Listening (${SessionFactory.MODE_LABEL}, max $maxSteps steps, session=$gen)")
         updateNotification(controller, "Listening · Tap Stop or Volume key to abort")
-        scheduleNextStep(controller, delayMs = 300L)
+        controller.coordinator.startInitialLoop(delayMs = 300L)
     }
 
-    /**
-     * Serializes Confirm invalidation and recovery on `controller.worker` whenever display
-     * rotation, content resize, or visibility changes occur, guaranteeing the foreground service
-     * NEVER sits idle with neither a scheduled step nor a bounded timer.
-     */
-    private fun handleGeometryOrVisibilityChanged(
-        controller: SessionController,
-        reason: String,
-        geometryReady: Boolean,
-    ) {
-        if (!isCurrent(controller)) return
-        // Immediately invalidate confirmation UI/timer before worker runs so stale clicks cannot fire.
-        controller.cancelConfirmTimer()
-        controller.activeConfirmId.set(null)
-        controller.hud.hideConfirmation()
-
-        try {
-            controller.worker.execute {
-                if (!isCurrent(controller)) return@execute
-                controller.waitingForConfirm.set(false)
-
-                val bounds = controller.hud.refreshBoundsSync()
-                val newState = try {
-                    controller.session.setHudBounds(bounds)
-                    controller.session.notifyGeometryChanged(reason)
-                } catch (_: Exception) {
-                    AgentState.Stopped
-                }
-
-                if (newState is AgentState.Stopped || !isCurrent(controller)) {
-                    stopController(controller, "Session stopped during geometry change")
-                    return@execute
-                }
-
-                val liveGeom = controller.screenCapture.currentGeometry()
-                if (geometryReady && liveGeom.contentVisible && liveGeom.geometryVerified) {
-                    controller.cancelVisibilityTimer()
-                    if (newState is AgentState.Listening && !controller.pausedByCore.get()) {
-                        controller.hud.updateStatus("Listening")
-                        updateNotification(controller, "Listening · Display updated")
-                        emitStatus("Display verified: $reason")
-                        scheduleNextStep(controller, delayMs = 250L)
+    private fun buildCoordinator(controller: SessionController): SessionLoopCoordinator {
+        return SessionLoopCoordinator(
+            port = object : SessionLoopCoordinator.Port {
+                override fun submitWorker(task: () -> Unit): Boolean {
+                    if (!isCurrent(controller)) return false
+                    return try {
+                        controller.worker.execute {
+                            if (isCurrent(controller)) task()
+                        }
+                        true
+                    } catch (_: Exception) {
+                        false
                     }
-                } else if (!liveGeom.contentVisible) {
-                    // Wait on a bounded monotonic timer for visibility recovery; never leave FGS silent!
-                    controller.waitingForVisibility.set(true)
-                    controller.hud.updateStatus("Waiting display...")
-                    updateNotification(controller, "Waiting for display visibility...")
-                    emitStatus("Waiting for display visibility: $reason")
-                    scheduleVisibilityRecoveryTimeout(controller, reason)
-                } else {
-                    // Visible yet geometry cannot be verified (e.g. partial single-app resize) -> stop cleanly.
-                    stopController(
-                        controller,
-                        "Stopped fail-closed: capture geometry unverified ($reason)",
-                    )
                 }
-            }
-        } catch (_: Exception) {
-        }
-    }
 
-    private fun scheduleVisibilityRecoveryTimeout(controller: SessionController, reason: String) {
-        controller.visibilityTimeoutTask.getAndSet(null)?.cancel(false)
-        try {
-            val future = controller.timer.schedule(
-                {
-                    if (!isCurrent(controller)) return@schedule
-                    if (controller.waitingForVisibility.get()) {
-                        stopController(
-                            controller,
-                            "Stopped: captured content did not recover visibility ($reason)",
+                override fun scheduleTimer(delayMs: Long, task: () -> Unit): SessionLoopCoordinator.Cancellable? {
+                    if (!isCurrent(controller)) return null
+                    return try {
+                        val future = controller.timer.schedule(
+                            {
+                                if (isCurrent(controller)) task()
+                            },
+                            delayMs,
+                            TimeUnit.MILLISECONDS,
                         )
-                    }
-                },
-                VISIBILITY_RECOVERY_TIMEOUT_MS,
-                TimeUnit.MILLISECONDS,
-            )
-            controller.visibilityTimeoutTask.set(future)
-        } catch (_: Exception) {
-        }
-    }
-
-    /**
-     * Schedules AT MOST ONE next loop iteration using `stepScheduled` CAS guard.
-     */
-    private fun scheduleNextStep(controller: SessionController, delayMs: Long) {
-        if (!isCurrent(controller) ||
-            controller.pausedByCore.get() ||
-            controller.waitingForConfirm.get() ||
-            controller.waitingForVisibility.get()
-        ) {
-            return
-        }
-        if (!controller.stepScheduled.compareAndSet(false, true)) {
-            return
-        }
-        try {
-            controller.worker.execute {
-                try {
-                    if (delayMs > 0L) {
-                        val deadline = SystemClock.elapsedRealtime() + delayMs
-                        while (SystemClock.elapsedRealtime() < deadline) {
-                            if (!isCurrent(controller) ||
-                                controller.pausedByCore.get() ||
-                                controller.waitingForConfirm.get() ||
-                                controller.waitingForVisibility.get()
-                            ) {
-                                return@execute
-                            }
-                            try {
-                                Thread.sleep(40L)
-                            } catch (_: InterruptedException) {
-                                Thread.currentThread().interrupt()
-                                return@execute
+                        object : SessionLoopCoordinator.Cancellable {
+                            override fun cancel() {
+                                future.cancel(false)
                             }
                         }
+                    } catch (_: Exception) {
+                        null
                     }
-                    controller.stepScheduled.set(false)
-                    runOneStep(controller)
-                } finally {
-                    controller.stepScheduled.set(false)
                 }
-            }
-        } catch (_: Exception) {
-            controller.stepScheduled.set(false)
-        }
+
+                override fun isConsentGranted(): Boolean = KeyStoreVault.isConsentGranted(this@SessionService)
+
+                override fun isSessionDurationExceeded(): Boolean =
+                    SystemClock.elapsedRealtime() - controller.startedAtElapsedMs >= MAX_SESSION_DURATION_MS
+
+                override fun readLiveGeometry(): SessionLoopCoordinator.LiveGeometry {
+                    val g = controller.screenCapture.currentGeometry()
+                    return SessionLoopCoordinator.LiveGeometry(
+                        contentVisible = g.contentVisible,
+                        geometryVerified = g.geometryVerified,
+                    )
+                }
+
+                override fun notifyCoreGeometryChanged(reason: String): SessionLoopCoordinator.CoreState {
+                    val bounds = controller.hud.refreshBoundsSync()
+                    val st = try {
+                        controller.session.setHudBounds(bounds)
+                        controller.session.notifyGeometryChanged(reason)
+                    } catch (_: Exception) {
+                        AgentState.Stopped
+                    }
+                    return mapCoreState(st)
+                }
+
+                override fun runSingleStep(): SessionLoopCoordinator.StepResult =
+                    executeSingleStepOnWorker(controller)
+
+                override fun showConfirmationCardSync(
+                    confirmId: String,
+                    summary: String,
+                    reason: String,
+                ): Boolean {
+                    return controller.hud.showConfirmationSync(
+                        ConfirmationRequest(
+                            confirmId = confirmId,
+                            actionId = "",
+                            summary = summary,
+                            reason = reason,
+                            riskCategory = "",
+                        ),
+                    )
+                }
+
+                override fun hideConfirmationCard() {
+                    controller.hud.hideConfirmation()
+                }
+
+                override fun resolveConfirmation(
+                    confirmId: String,
+                    approved: Boolean,
+                    expiredByTimer: Boolean,
+                ): SessionLoopCoordinator.ResolveResult =
+                    resolveConfirmationOnWorker(controller, confirmId, approved, expiredByTimer)
+
+                override fun resumeCore(): Boolean {
+                    return try {
+                        controller.session.resume()
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+
+                override fun updateHud(
+                    status: String,
+                    showActionButton: Boolean,
+                    actionButtonLabel: String,
+                ) {
+                    controller.hud.updateStatus(
+                        status = status,
+                        showResume = showActionButton,
+                        resumeButtonLabel = actionButtonLabel,
+                    )
+                }
+
+                override fun updateNotification(text: String) {
+                    this@SessionService.updateNotification(controller, text)
+                }
+
+                override fun emitStatus(status: String) {
+                    Companion.emitStatus(status)
+                }
+
+                override fun onTerminalStop(reason: String) {
+                    stopController(controller, reason)
+                }
+            },
+            confirmTtlMs = CONFIRM_TTL_MS,
+            visibilityRecoveryTimeoutMs = VISIBILITY_RECOVERY_TIMEOUT_MS,
+            maxEmptyFrameRetries = MAX_EMPTY_FRAME_RETRIES,
+        )
     }
 
-    private fun runOneStep(controller: SessionController) {
-        if (!isCurrent(controller) ||
-            controller.pausedByCore.get() ||
-            controller.waitingForConfirm.get() ||
-            controller.waitingForVisibility.get()
-        ) {
-            return
-        }
+    private fun mapCoreState(state: AgentState): SessionLoopCoordinator.CoreState = when (state) {
+        is AgentState.Listening, is AgentState.Thinking, is AgentState.Acting, is AgentState.Idle ->
+            SessionLoopCoordinator.CoreState.LISTENING
+        is AgentState.Paused -> SessionLoopCoordinator.CoreState.PAUSED
+        is AgentState.WaitingConfirm -> SessionLoopCoordinator.CoreState.WAITING_CONFIRM
+        is AgentState.Stopped -> SessionLoopCoordinator.CoreState.STOPPED
+    }
 
-        // Enforce monotonic total session duration budget on Android side too.
-        if (SystemClock.elapsedRealtime() - controller.startedAtElapsedMs >= MAX_SESSION_DURATION_MS) {
-            stopController(controller, "Session stopped: maximum duration budget reached")
-            return
-        }
-
-        // Immediately abort if privacy consent was revoked while running.
-        if (!KeyStoreVault.isConsentGranted(this)) {
-            stopController(controller, "Stopped: privacy consent revoked")
-            return
-        }
+    private fun executeSingleStepOnWorker(controller: SessionController): SessionLoopCoordinator.StepResult {
+        if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
 
         val a11y = AgentAccessibilityService.current()
-        if (a11y == null) {
-            stopController(controller, "Accessibility Service disconnected")
-            return
-        }
+            ?: return SessionLoopCoordinator.StepResult.FatalError("Accessibility Service disconnected")
 
-        // Refresh HUD bounds synchronously before capturing frame and tree.
         val freshHudBounds = controller.hud.refreshBoundsSync()
         try {
             controller.session.setHudBounds(freshHudBounds)
@@ -522,259 +492,160 @@ class SessionService : Service() {
 
         val geomBefore = controller.screenCapture.currentGeometry()
         if (!geomBefore.contentVisible || !geomBefore.geometryVerified) {
-            handleGeometryOrVisibilityChanged(
-                controller,
-                "Capture geometry/visibility unverified before step",
-                geometryReady = false,
-            )
-            return
+            return SessionLoopCoordinator.StepResult.NoFrameYet
         }
 
-        val beforeSig = a11y.peekActiveWindowSignature()
+        val beforeSig = a11y.peekActiveWindowSignature(expectedDisplayId = geomBefore.displayId)
 
         val sid = controller.session.sessionId().toLong()
         val epoch = controller.session.currentEpoch().toLong()
         val captureOutcome = controller.screenCapture.captureAndIngest(sid, epoch, controller.hud)
-        if (!isCurrent(controller)) return
+        if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
 
         val captured = when (captureOutcome) {
             is CaptureOutcome.Captured -> captureOutcome
-            is CaptureOutcome.NoFrameYet -> {
-                val retries = controller.emptyFrameRetries.incrementAndGet()
-                if (retries > MAX_EMPTY_FRAME_RETRIES) {
-                    stopController(controller, "Screen capture produced no frames after retry budget")
-                    return
-                }
-                scheduleNextStep(controller, 250L)
-                return
-            }
-            is CaptureOutcome.HandoffFailed -> {
-                // Fail-closed: never send a frame when HUD hide handoff failed!
-                controller.pausedByCore.set(true)
-                controller.hud.updateStatus("Paused", showResume = true)
-                updateNotification(controller, "Paused: ${captureOutcome.reason}")
-                emitStatus("Paused fail-closed: ${captureOutcome.reason}")
-                return
-            }
+            is CaptureOutcome.NoFrameYet -> return SessionLoopCoordinator.StepResult.NoFrameYet
+            is CaptureOutcome.HandoffFailed ->
+                return SessionLoopCoordinator.StepResult.LocalHudHandoffFailed(captureOutcome.reason)
         }
-        controller.emptyFrameRetries.set(0)
 
-        val capturedTree = a11y.captureTree(displayHeightPx = geomBefore.height)
-        val afterSig = a11y.peekActiveWindowSignature()
+        val capturedTree = a11y.captureTree(
+            displayHeightPx = geomBefore.height,
+            expectedDisplayId = geomBefore.displayId,
+        )
+        val afterSig = a11y.peekActiveWindowSignature(expectedDisplayId = geomBefore.displayId)
         val geomAfter = controller.screenCapture.currentGeometry()
-        if (!isCurrent(controller)) return
+        if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
 
-        // Strict frame <-> tree correlation + HUD hide commit verification.
-        val windowChanged = (beforeSig != null && afterSig != null && beforeSig != afterSig) ||
-            (beforeSig != null &&
-                capturedTree.meta.activeWindowId >= 0 &&
-                capturedTree.meta.activeWindowId != beforeSig.windowId) ||
-            (geomBefore.width != geomAfter.width ||
-                geomBefore.height != geomAfter.height ||
-                geomBefore.rotationDegrees != geomAfter.rotationDegrees)
+        // Strict pre/post active-window signature & tree correlation across ALL fields
+        // (windowId, displayId, packageName). Missing either signature fails closed.
+        val signaturesValidAndMatched = beforeSig != null &&
+            afterSig != null &&
+            beforeSig == afterSig &&
+            capturedTree.meta.activeAppWindowCount == 1u &&
+            capturedTree.meta.activeWindowId == beforeSig.windowId &&
+            capturedTree.meta.activeDisplayId == beforeSig.displayId &&
+            capturedTree.meta.activeDisplayId == geomBefore.displayId &&
+            capturedTree.meta.activePackage == beforeSig.packageName
 
+        val geometryChanged = geomBefore.width != geomAfter.width ||
+            geomBefore.height != geomAfter.height ||
+            geomBefore.rotationDegrees != geomAfter.rotationDegrees ||
+            geomBefore.displayId != geomAfter.displayId
+
+        val windowChanged = !signaturesValidAndMatched || geometryChanged
         val provenanceOk = capturedTree.meta.provenanceVerified &&
+            signaturesValidAndMatched &&
             captured.hudHideVerified &&
+            captured.frameGeneration > 0L &&
+            captured.frameTimestampNs > 0L &&
             geomAfter.contentVisible &&
             geomAfter.geometryVerified
 
         val correlatedMeta = capturedTree.meta.copy(
             windowChangedDuringCapture = windowChanged,
             provenanceVerified = provenanceOk,
+            frameGeneration = captured.frameGeneration.toULong(),
+            frameTimestampNs = captured.frameTimestampNs,
         )
 
-        controller.hud.updateStatus("Thinking...")
-        updateNotification(controller, "Thinking · Requesting next action")
+        // Log ONLY status and frame generation (never screen content or UI text).
+        controller.hud.updateStatus("Thinking (gen ${captured.frameGeneration})...")
+        updateNotification(controller, "Thinking · gen=${captured.frameGeneration}")
 
         val outcome = try {
             controller.session.step(captured.frameId.toULong(), capturedTree.nodes, correlatedMeta)
         } catch (e: AgentException) {
-            handleStepError(controller, e)
-            return
+            return mapStepException(controller, e)
         } catch (e: Exception) {
-            emitStatus("Unexpected error: ${e.message}")
-            stopController(controller, "Unexpected runtime error")
-            return
+            return SessionLoopCoordinator.StepResult.FatalError("Unexpected error: ${e.message}")
         }
 
-        if (!isCurrent(controller)) return
+        if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
 
-        when (outcome) {
+        return when (outcome) {
             is StepOutcome.ExecuteAction -> {
                 executeAndReport(controller, a11y, outcome.actionId, outcome.action, outcome.target)
             }
-            is StepOutcome.NeedsConfirmation -> {
-                controller.waitingForConfirm.set(true)
-                controller.activeConfirmId.set(outcome.confirmation.confirmId)
-                // Fail-closed: verify confirmation card is genuinely displayed on HUD before waiting!
-                val displayed = controller.hud.showConfirmationSync(outcome.confirmation)
-                if (!displayed) {
-                    controller.waitingForConfirm.set(false)
-                    controller.activeConfirmId.set(null)
-                    try {
-                        controller.session.resolve(outcome.confirmation.confirmId, false)
-                    } catch (_: Exception) {
-                    }
-                    stopController(
-                        controller,
-                        "Stopped fail-closed: confirmation HUD could not be displayed",
-                    )
-                    return
-                }
-                scheduleConfirmationTimeout(controller, outcome.confirmation.confirmId)
-                updateNotification(controller, "Waiting Confirm: ${outcome.confirmation.summary}")
-                emitStatus("Waiting Confirm: ${outcome.confirmation.summary}")
-            }
-            is StepOutcome.SkipUnchanged -> {
-                controller.hud.updateStatus("Listening")
-                scheduleNextStep(controller, 350L)
-            }
-            is StepOutcome.Paused -> {
-                controller.pausedByCore.set(true)
-                controller.hud.updateStatus("Paused", showResume = true)
-                updateNotification(controller, "Paused: ${outcome.reason}")
-                emitStatus("Paused: ${outcome.reason}")
-            }
-            is StepOutcome.Done -> {
-                emitStatus("Done: ${outcome.summary}")
-                stopController(controller, "Done: ${outcome.summary}")
-            }
-            is StepOutcome.Stopped -> {
-                stopController(controller, "Stopped")
-            }
-        }
-    }
-
-    private fun scheduleConfirmationTimeout(controller: SessionController, confirmId: String) {
-        controller.cancelConfirmTimer()
-        try {
-            val future = controller.timer.schedule(
-                {
-                    if (!isCurrent(controller)) return@schedule
-                    if (controller.activeConfirmId.compareAndSet(confirmId, null)) {
-                        controller.hud.hideConfirmation()
-                        handleConfirmation(controller, confirmId, approved = false, expiredByTimer = true)
-                    }
-                },
-                CONFIRM_TTL_MS,
-                TimeUnit.MILLISECONDS,
+            is StepOutcome.NeedsConfirmation -> SessionLoopCoordinator.StepResult.NeedsConfirmation(
+                confirmId = outcome.confirmation.confirmId,
+                summary = outcome.confirmation.summary,
+                reason = outcome.confirmation.reason,
             )
-            controller.confirmTimeoutTask.set(future)
-        } catch (_: Exception) {
+            is StepOutcome.SkipUnchanged -> SessionLoopCoordinator.StepResult.SkipUnchanged
+            is StepOutcome.Paused -> SessionLoopCoordinator.StepResult.PausedByCore(outcome.reason)
+            is StepOutcome.Done -> SessionLoopCoordinator.StepResult.Done(outcome.summary)
+            is StepOutcome.Stopped -> SessionLoopCoordinator.StepResult.Stopped
         }
     }
 
-    private fun handleConfirmation(
+    private fun resolveConfirmationOnWorker(
         controller: SessionController,
         confirmId: String,
         approved: Boolean,
-        expiredByTimer: Boolean = false,
-    ) {
-        if (!isCurrent(controller)) return
-        controller.cancelConfirmTimer()
-        controller.activeConfirmId.compareAndSet(confirmId, null)
+        expiredByTimer: Boolean,
+    ): SessionLoopCoordinator.ResolveResult {
+        val a11y = AgentAccessibilityService.current()
+        if (a11y != null) {
+            val geom = controller.screenCapture.currentGeometry()
+            val freshHud = controller.hud.refreshBoundsSync()
+            try {
+                controller.session.setHudBounds(freshHud)
+            } catch (_: Exception) {
+            }
+            val liveTree = a11y.captureTree(
+                displayHeightPx = geom.height,
+                expectedDisplayId = geom.displayId,
+            )
+            try {
+                controller.session.refreshSnapshot(liveTree.nodes, liveTree.meta)
+            } catch (_: Exception) {
+            }
+        }
 
-        try {
-            controller.worker.execute {
-                if (!isCurrent(controller)) return@execute
-                if (!KeyStoreVault.isConsentGranted(this)) {
-                    stopController(controller, "Stopped: privacy consent revoked")
-                    return@execute
-                }
+        val res = try {
+            controller.session.resolve(confirmId, approved)
+        } catch (e: Exception) {
+            return if (controller.session.state() is AgentState.Stopped) {
+                SessionLoopCoordinator.ResolveResult.FatalError("Stopped: ${e.message}")
+            } else {
+                SessionLoopCoordinator.ResolveResult.RejectedStale(e.message ?: "Confirmation error")
+            }
+        }
 
-                val a11y = AgentAccessibilityService.current()
-                if (a11y != null) {
-                    val geom = controller.screenCapture.currentGeometry()
-                    val freshHud = controller.hud.refreshBoundsSync()
-                    try {
-                        controller.session.setHudBounds(freshHud)
-                    } catch (_: Exception) {
-                    }
-                    val liveTree = a11y.captureTree(displayHeightPx = geom.height)
-                    controller.session.refreshSnapshot(liveTree.nodes, liveTree.meta)
-                }
+        if (!isCurrent(controller)) {
+            return SessionLoopCoordinator.ResolveResult.FatalError("Stopped")
+        }
 
-                val res = try {
-                    controller.session.resolve(confirmId, approved)
-                } catch (e: Exception) {
-                    controller.waitingForConfirm.set(false)
-                    emitStatus("Confirmation error: ${e.message}")
-                    scheduleNextStep(controller, 300L)
-                    return@execute
-                }
-
-                controller.waitingForConfirm.set(false)
-                if (!isCurrent(controller)) return@execute
-
-                when (res) {
-                    is ResolveOutcome.Approved -> {
-                        if (a11y == null) {
-                            stopController(controller, "Accessibility Service disconnected")
-                            return@execute
-                        }
-                        executeAndReport(controller, a11y, res.actionId, res.action, res.target)
-                    }
-                    is ResolveOutcome.Denied -> {
-                        controller.hud.updateStatus("Listening")
-                        val msg = if (expiredByTimer) {
-                            "Confirmation timed out; action cancelled."
-                        } else {
-                            "Action cancelled by user; continuing."
-                        }
-                        emitStatus(msg)
-                        scheduleNextStep(controller, 350L)
-                    }
-                    is ResolveOutcome.RejectedStale -> {
-                        controller.hud.updateStatus("Listening")
-                        emitStatus("Rejected stale confirmation: ${res.reason}")
-                        scheduleNextStep(controller, 350L)
+        return when (res) {
+            is ResolveOutcome.Approved -> {
+                if (a11y == null) {
+                    SessionLoopCoordinator.ResolveResult.FatalError("Accessibility Service disconnected")
+                } else {
+                    when (val execRes = executeAndReport(controller, a11y, res.actionId, res.action, res.target)) {
+                        is SessionLoopCoordinator.StepResult.ActionCompletedContinue ->
+                            SessionLoopCoordinator.ResolveResult.ApprovedAndCompleted
+                        is SessionLoopCoordinator.StepResult.FatalError ->
+                            SessionLoopCoordinator.ResolveResult.FatalError(execRes.message)
+                        else -> SessionLoopCoordinator.ResolveResult.FatalError("Stopped")
                     }
                 }
             }
-        } catch (_: Exception) {
+            is ResolveOutcome.Denied -> SessionLoopCoordinator.ResolveResult.Denied(expiredByTimer)
+            is ResolveOutcome.RejectedStale -> SessionLoopCoordinator.ResolveResult.RejectedStale(res.reason)
         }
     }
 
-    private fun resumeFromPause(controller: SessionController) {
-        if (!isCurrent(controller)) return
-        try {
-            controller.worker.execute {
-                if (!isCurrent(controller)) return@execute
-                if (!KeyStoreVault.isConsentGranted(this)) {
-                    stopController(controller, "Stopped: privacy consent revoked")
-                    return@execute
-                }
-                try {
-                    controller.session.resume()
-                    controller.pausedByCore.set(false)
-                    controller.hud.updateStatus("Listening", showResume = false)
-                    updateNotification(controller, "Listening · Resumed")
-                    emitStatus("Resumed session.")
-                    scheduleNextStep(controller, 250L)
-                } catch (e: Exception) {
-                    emitStatus("Cannot resume: ${e.message}")
-                    stopController(controller, "Stopped: ${e.message}")
-                }
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    /**
-     * Live pre-execution gate: re-captures live tree & display geometry and calls Rust
-     * `verifyBeforeExecute(...)` immediately before dispatching ANY OS side effect.
-     */
     private fun executeAndReport(
         controller: SessionController,
         a11y: AgentAccessibilityService,
         actionId: String,
         action: AgentAction,
         target: ActionTargetBinding,
-    ) {
-        if (!isCurrent(controller)) return
+    ): SessionLoopCoordinator.StepResult {
+        if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
         if (!KeyStoreVault.isConsentGranted(this)) {
-            stopController(controller, "Stopped: privacy consent revoked")
-            return
+            return SessionLoopCoordinator.StepResult.FatalError("Stopped: privacy consent revoked")
         }
 
         val freshHud = controller.hud.refreshBoundsSync()
@@ -784,8 +655,11 @@ class SessionService : Service() {
         }
 
         val liveGeom = controller.screenCapture.currentGeometry()
-        val liveTree = a11y.captureTree(displayHeightPx = liveGeom.height)
-        if (!isCurrent(controller)) return
+        val liveTree = a11y.captureTree(
+            displayHeightPx = liveGeom.height,
+            expectedDisplayId = liveGeom.displayId,
+        )
+        if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
 
         val preVerifyError: String? = if (!liveGeom.contentVisible || !liveGeom.geometryVerified) {
             "Capture geometry/visibility unverified before execution"
@@ -818,48 +692,40 @@ class SessionService : Service() {
             a11y.executeAction(action, target) { !isCurrent(controller) }
         }
 
-        if (!isCurrent(controller)) return
+        if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
 
-        try {
+        return try {
             controller.session.report(actionId, result)
+            SessionLoopCoordinator.StepResult.ActionCompletedContinue
         } catch (e: Exception) {
-            emitStatus("Report error: ${e.message}")
-            stopController(controller, "Report error")
-            return
+            SessionLoopCoordinator.StepResult.FatalError("Report error: ${e.message}")
         }
-
-        controller.hud.updateStatus("Listening")
-        updateNotification(controller, "Listening · Tap Stop or Volume key to abort")
-        scheduleNextStep(controller, 400L)
     }
 
-    private fun handleStepError(controller: SessionController, e: AgentException) {
-        if (!isCurrent(controller)) return
+    private fun mapStepException(
+        controller: SessionController,
+        e: AgentException,
+    ): SessionLoopCoordinator.StepResult {
         val msg = e.message ?: e::class.java.simpleName
-        when (e) {
-            is AgentException.Cancelled -> stopController(controller, "Stopped")
+        val coreState = try {
+            controller.session.state()
+        } catch (_: Exception) {
+            AgentState.Stopped
+        }
+        // If Rust transitioned terminally to Stopped (e.g. max_steps exhausted), NEVER retry.
+        if (coreState is AgentState.Stopped) {
+            return SessionLoopCoordinator.StepResult.FatalError("Stopped: $msg")
+        }
+        return when (e) {
+            is AgentException.Cancelled -> SessionLoopCoordinator.StepResult.Stopped
             is AgentException.Timeout,
             is AgentException.LoopDetected,
-            -> {
-                controller.pausedByCore.set(true)
-                controller.hud.updateStatus("Paused", showResume = true)
-                updateNotification(controller, "Paused: $msg")
-                emitStatus("Paused: $msg")
-            }
-            is AgentException.SafetyBlocked -> {
-                controller.hud.updateStatus("Blocked · Listening")
-                emitStatus("Safety blocked action: $msg")
-                scheduleNextStep(controller, 500L)
-            }
-            is AgentException.InvalidToolResponse -> {
-                controller.hud.updateStatus("Retrying · Listening")
-                emitStatus("Model returned invalid action: $msg")
-                scheduleNextStep(controller, 400L)
-            }
-            else -> {
-                emitStatus("Step error: $msg")
-                stopController(controller, "Stopped after error: $msg")
-            }
+            -> SessionLoopCoordinator.StepResult.PausedByCore(msg)
+            is AgentException.SafetyBlocked ->
+                SessionLoopCoordinator.StepResult.RetryableStepError("Safety blocked action: $msg", 500L)
+            is AgentException.InvalidToolResponse ->
+                SessionLoopCoordinator.StepResult.RetryableStepError("Model returned invalid action: $msg", 400L)
+            else -> SessionLoopCoordinator.StepResult.FatalError("Stopped after error: $msg")
         }
     }
 

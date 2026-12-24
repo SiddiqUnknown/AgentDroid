@@ -335,7 +335,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
-                android:text="Max Steps per Session (Hard Limit: 1–100)"
+                android:text="@string/max_steps_label"
                 android:textColor="#E2E8F0"
                 android:textSize="13sp"
                 android:textStyle="bold" />

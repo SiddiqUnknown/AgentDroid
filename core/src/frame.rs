@@ -30,6 +30,8 @@ pub enum FrameError {
     NoActiveSession,
     #[error("session stopped or frame epoch stale")]
     SessionStoppedOrStale,
+    #[error("frame provenance missing or stale/duplicate timestamp")]
+    StaleOrDuplicateFrame,
     #[error("jpeg encoding failed: {0}")]
     EncodeFailed(String),
 }
@@ -46,6 +48,8 @@ pub struct FrameMetadata {
     pub content_visible: bool,
     pub geometry_verified: bool,
     pub display_id: i32,
+    pub frame_generation: u64,
+    pub frame_timestamp_ns: i64,
 }
 
 impl FrameMetadata {
@@ -61,6 +65,8 @@ impl FrameMetadata {
             content_visible: true,
             geometry_verified: true,
             display_id: 0,
+            frame_generation: 0,
+            frame_timestamp_ns: 0,
         }
     }
 }
@@ -132,6 +138,8 @@ impl FrameGeometry {
 #[derive(Debug, Clone)]
 pub struct SessionFrame {
     pub frame_id: u64,
+    pub frame_generation: u64,
+    pub frame_timestamp_ns: i64,
     pub geometry: FrameGeometry,
     pub rgb_pixels: Vec<u8>,
     pub frame_hash: u64,
@@ -409,6 +417,8 @@ pub fn ingest_rgba_slice(
 
     Ok(SessionFrame {
         frame_id,
+        frame_generation: meta.frame_generation,
+        frame_timestamp_ns: meta.frame_timestamp_ns,
         geometry: FrameGeometry {
             capture_width: width,
             capture_height: height,
@@ -669,6 +679,8 @@ impl SessionFrame {
 struct SessionSlot {
     epoch: u64,
     stopped: bool,
+    last_ingested_timestamp_ns: i64,
+    last_ingested_generation: u64,
     frame: Option<Arc<SessionFrame>>,
 }
 
@@ -698,6 +710,8 @@ pub fn register_session_epoch(session_id: u64, epoch: u64) {
         SessionSlot {
             epoch,
             stopped: false,
+            last_ingested_timestamp_ns: 0,
+            last_ingested_generation: 0,
             frame: None,
         },
     );
@@ -723,6 +737,8 @@ pub fn mark_session_stopped(session_id: u64, new_epoch: u64) {
             SessionSlot {
                 epoch: new_epoch,
                 stopped: true,
+                last_ingested_timestamp_ns: 0,
+                last_ingested_generation: 0,
                 frame: None,
             },
         );
@@ -787,6 +803,14 @@ pub fn ingest_rgba_for_session_epoch(
         if slot.stopped || expected_epoch.is_some_and(|e| slot.epoch != e) {
             return Err(FrameError::SessionStoppedOrStale);
         }
+        if meta.frame_timestamp_ns > 0 {
+            if meta.frame_generation == 0
+                || meta.frame_timestamp_ns <= slot.last_ingested_timestamp_ns
+                || meta.frame_generation <= slot.last_ingested_generation
+            {
+                return Err(FrameError::StaleOrDuplicateFrame);
+            }
+        }
     }
 
     let frame_id = NEXT_FRAME_ID.fetch_add(1, Ordering::SeqCst);
@@ -804,6 +828,17 @@ pub fn ingest_rgba_for_session_epoch(
     if slot.stopped || expected_epoch.is_some_and(|e| slot.epoch != e) {
         processed.rgb_pixels.fill(0);
         return Err(FrameError::SessionStoppedOrStale);
+    }
+    if meta.frame_timestamp_ns > 0 {
+        if meta.frame_generation == 0
+            || meta.frame_timestamp_ns <= slot.last_ingested_timestamp_ns
+            || meta.frame_generation <= slot.last_ingested_generation
+        {
+            processed.rgb_pixels.fill(0);
+            return Err(FrameError::StaleOrDuplicateFrame);
+        }
+        slot.last_ingested_timestamp_ns = meta.frame_timestamp_ns;
+        slot.last_ingested_generation = meta.frame_generation;
     }
     slot.frame = Some(Arc::new(processed));
     Ok(frame_id)

@@ -6,4 +6,5 @@
     <string name="privacy_disclosure">When you tap Start, AgentDroid sends a downscaled screen JPEG (max 1280 px, with password/OTP fields masked), a pruned UI tree, and your command directly to Google Gemini (generativelanguage.googleapis.com) using your own API key. Protected FLAG_SECURE screens are paused automatically. No data is sent while idle.</string>
     <string name="sideload_hint">Android 13/14 Sideload (Infinix Hot 50): If Accessibility is greyed out, open Settings &gt; Apps &gt; AgentDroid &gt; top-right menu &gt; Allow restricted settings, then enable AgentDroid UI Controller.</string>
     <string name="consent_checkbox">I understand and consent to sending masked screen snapshots and UI text to Google Gemini during active sessions.</string>
+    <string name="max_steps_label">Max Model Requests / Steps per Session (Hard Limit: 1–100, includes retries; no bonus on Resume)</string>
 </resources>

@@ -146,3 +146,17 @@ pub fn test_gemini_api_key(
 pub fn default_gemini_model() -> String {
     DEFAULT_GEMINI_MODEL.to_string()
 }
+
+/// Offline test-only session constructor using the deterministic `OfflineFixtureBrain` restricted
+/// strictly to `dev.agentdroid.fixturetarget`. Compiled ONLY when the non-default Cargo feature
+/// `offline-test-provider` is enabled (absent from normal production/debug APK).
+#[cfg(feature = "offline-test-provider")]
+#[uniffi::export]
+pub fn new_offline_fixture_session(config: SessionConfig) -> Result<Arc<Session>, AgentError> {
+    let core = SessionCore::with_provider(
+        config,
+        "offline-fixture-no-key".to_string(),
+        Arc::new(brain::offline_fixture::OfflineFixtureBrain::new()),
+    )?;
+    Ok(Arc::new(Session { core }))
+}

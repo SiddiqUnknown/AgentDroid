@@ -163,10 +163,15 @@ class Hud(
         return ok && result.get()
     }
 
-    fun updateStatus(status: String, showResume: Boolean = false) {
+    fun updateStatus(
+        status: String,
+        showResume: Boolean = false,
+        resumeButtonLabel: String = "Resume",
+    ) {
         runOnMain {
             if (dismissed) return@runOnMain
             statusText?.text = status
+            resumeBtn?.text = resumeButtonLabel
             resumeBtn?.visibility = if (showResume) View.VISIBLE else View.GONE
             updateBoundsLocked()
         }
@@ -231,9 +236,10 @@ class Hud(
 
     /**
      * Temporarily hides or restores the HUD view while acquiring a screen frame.
-     * When hiding, waits for a Choreographer frame callback after `View.INVISIBLE` is applied so
-     * the UI thread has committed the hide pass and returns the monotonic commit timestamp for
-     * frame timestamp/generation verification. Returns `verified = false` if handoff fails.
+     * Waits for the UI thread hide pass via Choreographer before returning `verified = true`;
+     * note that Choreographer alone does NOT prove SurfaceFlinger composition — actual frame
+     * freshness is verified in `PostHideCaptureGate` via a drained post-hide ImageReader surface
+     * boundary and strictly monotonic producer `Image.getTimestamp()`.
      */
     fun setHiddenForCaptureSync(hidden: Boolean): HudCaptureHandoff {
         if (dismissed) {
@@ -271,12 +277,9 @@ class Hud(
             v.invalidate()
             try {
                 Choreographer.getInstance().postFrameCallback { frameTimeNanos ->
-                    // Wait one additional vsync tick so SurfaceFlinger receives the invisible surface state.
-                    Choreographer.getInstance().postFrameCallback { secondFrameNs ->
-                        commitNs.set(maxOf(secondFrameNs, frameTimeNanos, System.nanoTime()))
-                        verified.set(!dismissed && v.visibility == View.INVISIBLE)
-                        frameLatch.countDown()
-                    }
+                    commitNs.set(frameTimeNanos)
+                    verified.set(!dismissed && v.visibility == View.INVISIBLE)
+                    frameLatch.countDown()
                 }
             } catch (_: Exception) {
                 frameLatch.countDown()

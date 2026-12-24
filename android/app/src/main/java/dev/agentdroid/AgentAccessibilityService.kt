@@ -78,39 +78,65 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Lightweight point-in-time active window signature used before and after frame capture
-     * to detect window switches during capture.
+     * Point-in-time verified active application window signature used before and after frame
+     * capture. Returns non-null ONLY when interactive window enumeration yields EXACTLY ONE
+     * active application window with non-null root, valid windowId >= 0, non-empty non-self
+     * packageName, and displayId matching `expectedDisplayId`.
      */
-    fun peekActiveWindowSignature(): WindowSignature? {
-        val root = rootInActiveWindow ?: return null
-        return try {
-            val winId = root.windowId
-            val pkg = root.packageName?.toString().orEmpty()
-            var dispId = Display.DEFAULT_DISPLAY
-            val winList = windows
-            if (winList != null) {
-                for (w in winList) {
-                    try {
-                        if (w.id == winId && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            dispId = w.displayId
-                        }
+    fun peekActiveWindowSignature(expectedDisplayId: Int = Display.DEFAULT_DISPLAY): WindowSignature? {
+        val winList = try {
+            windows
+        } catch (_: Exception) {
+            null
+        }
+        if (winList.isNullOrEmpty()) return null
+
+        var found: WindowSignature? = null
+        var activeAppCount = 0
+        for (w in winList) {
+            try {
+                if (w.isActive && mapWindowKind(w.type) == UiWindowKind.APPLICATION) {
+                    activeAppCount += 1
+                    val winId = w.id
+                    val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        w.displayId
+                    } else {
+                        Display.DEFAULT_DISPLAY
+                    }
+                    val root = try {
+                        w.root
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val pkg = try {
+                        root?.packageName?.toString().orEmpty().trim()
                     } finally {
                         @Suppress("DEPRECATION")
                         try {
-                            w.recycle()
+                            root?.recycle()
                         } catch (_: Exception) {
                         }
                     }
+                    if (root != null &&
+                        winId >= 0 &&
+                        dispId == expectedDisplayId &&
+                        pkg.isNotEmpty() &&
+                        !pkg.equals(packageName, ignoreCase = true)
+                    ) {
+                        found = WindowSignature(windowId = winId, displayId = dispId, packageName = pkg)
+                    } else {
+                        found = null
+                    }
+                }
+            } finally {
+                @Suppress("DEPRECATION")
+                try {
+                    w.recycle()
+                } catch (_: Exception) {
                 }
             }
-            WindowSignature(windowId = winId, displayId = dispId, packageName = pkg)
-        } finally {
-            @Suppress("DEPRECATION")
-            try {
-                root.recycle()
-            } catch (_: Exception) {
-            }
         }
+        return if (activeAppCount == 1) found else null
     }
 
     /**
@@ -118,7 +144,11 @@ class AgentAccessibilityService : AccessibilityService() {
      * status bar, heads-up notifications, IME soft keyboard, credential/autofill overlays, and
      * multi-window layers are inspected, masked, or fail-closed paused cleanly.
      */
-    fun captureTree(maxNodes: Int = 1200, displayHeightPx: Int = 0): CapturedTree {
+    fun captureTree(
+        maxNodes: Int = 1200,
+        displayHeightPx: Int = 0,
+        expectedDisplayId: Int = Display.DEFAULT_DISPLAY,
+    ): CapturedTree {
         val result = ArrayList<RawUiNode>(128)
         val sensitiveOverlayRects = ArrayList<UiRect>()
         var nextIndex = 0u
@@ -126,8 +156,9 @@ class AgentAccessibilityService : AccessibilityService() {
         var protectedWindowDetected = false
         var protectedWindowReason = ""
         var activeWindowId = -1
-        var activeDisplayId = Display.DEFAULT_DISPLAY
+        var activeDisplayId = -1
         var activePackage = ""
+        var activeAppWindowCount = 0u
         var windowsInspected = 0u
 
         var windowEnumerationComplete = true
@@ -178,13 +209,28 @@ class AgentAccessibilityService : AccessibilityService() {
                     if (root == null && winActive && winKind == UiWindowKind.APPLICATION) {
                         windowEnumerationComplete = false
                     }
-                    val rootPkg = capStr(root?.packageName?.toString().orEmpty(), 160)
+                    val rootPkg = capStr(root?.packageName?.toString().orEmpty().trim(), 160)
 
                     if (winActive && winKind == UiWindowKind.APPLICATION) {
-                        activeWindowId = winId
-                        activeDisplayId = dispId
-                        if (rootPkg.isNotEmpty()) {
+                        activeAppWindowCount += 1u
+                        if (activeAppWindowCount == 1u) {
+                            activeWindowId = winId
+                            activeDisplayId = dispId
                             activePackage = rootPkg
+                        } else {
+                            // Ambiguous multiple active application windows -> fail closed.
+                            windowEnumerationComplete = false
+                            activeWindowId = -1
+                            activeDisplayId = -1
+                            activePackage = ""
+                        }
+                        if (root == null ||
+                            winId < 0 ||
+                            dispId != expectedDisplayId ||
+                            rootPkg.isEmpty() ||
+                            rootPkg.equals(packageName, ignoreCase = true)
+                        ) {
+                            windowEnumerationComplete = false
                         }
                     }
 
@@ -253,18 +299,31 @@ class AgentAccessibilityService : AccessibilityService() {
             }
         }
 
+        val activeWindowValid = activeAppWindowCount == 1u &&
+            activeWindowId >= 0 &&
+            activeDisplayId == expectedDisplayId &&
+            activePackage.isNotEmpty() &&
+            !activePackage.equals(packageName, ignoreCase = true)
+
+        if (!activeWindowValid) {
+            windowEnumerationComplete = false
+        }
+
         val meta = UiTreeMeta(
             activeWindowId = activeWindowId,
             activeDisplayId = activeDisplayId,
             activePackage = activePackage,
+            activeAppWindowCount = activeAppWindowCount,
             treeTruncated = treeTruncated,
             windowsInspected = windowsInspected,
             windowEnumerationComplete = windowEnumerationComplete,
-            provenanceVerified = true,
+            provenanceVerified = windowEnumerationComplete && activeWindowValid,
             protectedWindowDetected = protectedWindowDetected,
             protectedWindowReason = protectedWindowReason,
             sensitiveOverlayRects = sensitiveOverlayRects,
             windowChangedDuringCapture = false,
+            frameGeneration = 0uL,
+            frameTimestampNs = 0L,
         )
         return CapturedTree(nodes = result, meta = meta)
     }

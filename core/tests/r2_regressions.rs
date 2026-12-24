@@ -75,11 +75,8 @@ fn rect(l: i32, t: i32, r: i32, b: i32) -> UiRect {
 
 fn fixture_meta() -> UiTreeMeta {
     UiTreeMeta {
-        active_window_id: 1,
-        active_display_id: 0,
-        active_package: "fixture.app".into(),
         windows_inspected: 2,
-        ..UiTreeMeta::default()
+        ..UiTreeMeta::verified_for(1, 0, "fixture.app")
     }
 }
 

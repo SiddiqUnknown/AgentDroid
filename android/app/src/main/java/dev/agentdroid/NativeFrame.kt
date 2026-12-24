@@ -45,5 +45,7 @@ object NativeFrame {
         contentHeight: Int,
         contentVisible: Boolean,
         geometryVerified: Boolean,
+        frameGeneration: Long,
+        frameTimestampNs: Long,
     ): Long
 }

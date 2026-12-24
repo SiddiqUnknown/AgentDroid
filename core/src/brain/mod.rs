@@ -1,3 +1,5 @@
+#[cfg(feature = "offline-test-provider")]
+pub mod offline_fixture;
 pub mod gemini_http;
 
 use std::net::{Shutdown, TcpStream};
@@ -161,6 +163,7 @@ pub struct BrainRequest {
     pub step_index: u32,
     pub max_steps: u32,
     pub snapshot_id: u64,
+    pub active_package: String,
     pub display_width: u32,
     pub display_height: u32,
     pub encoded_width: u32,

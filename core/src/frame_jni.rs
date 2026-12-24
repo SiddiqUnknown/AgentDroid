@@ -76,8 +76,8 @@ fn ingest_direct_buffer(
         meta,
     ) {
         Ok(frame_id) => frame_id as jlong,
-        Err(FrameError::SessionStoppedOrStale) => {
-            // Normal race during stop/teardown: return -1 cleanly without throwing noisy exceptions.
+        Err(FrameError::SessionStoppedOrStale) | Err(FrameError::StaleOrDuplicateFrame) => {
+            // Normal race during stop/teardown or stale/duplicate timestamp: return -1 cleanly.
             -1
         }
         Err(err) => {
@@ -116,7 +116,8 @@ pub extern "system" fn Java_dev_agentdroid_NativeFrame_ingest<'local>(
 }
 
 /// JNI entrypoint for `dev.agentdroid.NativeFrame.ingestForSession(...)` with explicit
-/// session & epoch binding, display dimensions, rotation, visibility, and content bounds.
+/// session & epoch binding, producer frame generation & timestamp, display dimensions,
+/// rotation, visibility, and content bounds.
 #[no_mangle]
 pub extern "system" fn Java_dev_agentdroid_NativeFrame_ingestForSession<'local>(
     mut env: JNIEnv<'local>,
@@ -138,8 +139,10 @@ pub extern "system" fn Java_dev_agentdroid_NativeFrame_ingestForSession<'local>(
     content_height: jint,
     content_visible: jboolean,
     geometry_verified: jboolean,
+    frame_generation: jlong,
+    frame_timestamp_ns: jlong,
 ) -> jlong {
-    if session_id <= 0 || session_epoch <= 0 {
+    if session_id <= 0 || session_epoch <= 0 || frame_generation <= 0 || frame_timestamp_ns <= 0 {
         return -1;
     }
     let meta = FrameMetadata {
@@ -153,6 +156,8 @@ pub extern "system" fn Java_dev_agentdroid_NativeFrame_ingestForSession<'local>(
         content_visible: content_visible == JNI_TRUE,
         geometry_verified: geometry_verified == JNI_TRUE,
         display_id,
+        frame_generation: frame_generation as u64,
+        frame_timestamp_ns,
     };
     ingest_direct_buffer(
         &mut env,

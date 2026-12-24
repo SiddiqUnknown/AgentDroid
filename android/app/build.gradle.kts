@@ -6,8 +6,10 @@ plugins {
 }
 
 val coreDir = rootProject.projectDir.parentFile.resolve("core")
-val generatedKotlinDir = layout.buildDirectory.dir("generated/uniffi/kotlin")
-val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
+val generatedNormalKotlinDir = layout.buildDirectory.dir("generated/uniffi/normal/kotlin")
+val generatedOfflineKotlinDir = layout.buildDirectory.dir("generated/uniffi/offlineTest/kotlin")
+val normalJniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
+val offlineJniLibsDir = layout.buildDirectory.dir("generated/rustJni/offlineTest")
 val includeX8664 = (findProperty("includeX86_64")?.toString()?.toBoolean() == true)
 val skipRustBuild = (findProperty("skipRustBuild")?.toString()?.toBoolean() == true)
 val skipCargoNdk = (findProperty("skipCargoNdk")?.toString()?.toBoolean() == true)
@@ -62,6 +64,11 @@ android {
                 "proguard-rules.pro"
             )
         }
+        create("offlineTest") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".offlinetest"
+            matchingFallbacks += listOf("debug")
+        }
     }
 
     compileOptions {
@@ -75,8 +82,20 @@ android {
 
     sourceSets {
         getByName("main") {
-            java.srcDir(generatedKotlinDir)
-            jniLibs.srcDir(jniLibsDir)
+            // Isolate native .so per buildType so normal debug/release and offlineTest never mix.
+            jniLibs.setSrcDirs(emptyList<File>())
+        }
+        getByName("debug") {
+            java.srcDir(generatedNormalKotlinDir)
+            jniLibs.srcDir(normalJniLibsDir)
+        }
+        getByName("release") {
+            java.srcDir(generatedNormalKotlinDir)
+            jniLibs.srcDir(normalJniLibsDir)
+        }
+        getByName("offlineTest") {
+            java.srcDir(generatedOfflineKotlinDir)
+            jniLibs.srcDir(offlineJniLibsDir)
         }
     }
 
@@ -89,11 +108,12 @@ android {
 
 dependencies {
     implementation("net.java.dev.jna:jna:5.14.0@aar")
+    testImplementation("junit:junit:4.13.2")
 }
 
 val buildHostCoreForBindgen by tasks.registering(Exec::class) {
     group = "rust"
-    description = "Builds host agentdroid_core cdylib so uniffi-bindgen can inspect scaffolding metadata."
+    description = "Builds default host agentdroid_core cdylib (without offline test provider)."
     workingDir = coreDir
     commandLine("cargo", "build", "--lib", "--locked", "-j", "2")
     onlyIf { !skipRustBuild }
@@ -101,11 +121,12 @@ val buildHostCoreForBindgen by tasks.registering(Exec::class) {
 
 val generateUniFFIBindings by tasks.registering(Exec::class) {
     group = "rust"
-    description = "Generates Kotlin UniFFI bindings via host uniffi-bindgen binary."
+    description = "Generates normal Kotlin UniFFI bindings via host uniffi-bindgen binary."
     dependsOn(buildHostCoreForBindgen)
     workingDir = coreDir
-    val outDir = generatedKotlinDir.get().asFile
+    val outDir = generatedNormalKotlinDir.get().asFile
     doFirst {
+        outDir.deleteRecursively()
         outDir.mkdirs()
     }
     commandLine(
@@ -135,9 +156,9 @@ val generateUniFFIBindings by tasks.registering(Exec::class) {
 
 val buildRustAndroidLibs by tasks.registering(Exec::class) {
     group = "rust"
-    description = "Cross-compiles agentdroid_core release .so for Android via cargo-ndk."
+    description = "Cross-compiles default agentdroid_core release .so for Android via cargo-ndk."
     workingDir = coreDir
-    val outJni = jniLibsDir.asFile
+    val outJni = normalJniLibsDir.asFile
     doFirst {
         outJni.mkdirs()
     }
@@ -167,7 +188,104 @@ val buildRustAndroidLibs by tasks.registering(Exec::class) {
     onlyIf { !skipRustBuild && !skipCargoNdk }
 }
 
-tasks.named("preBuild") {
-    dependsOn(generateUniFFIBindings)
-    dependsOn(buildRustAndroidLibs)
+val buildOfflineTestHostCoreForBindgen by tasks.registering(Exec::class) {
+    group = "rust"
+    description = "Builds offlineTest host agentdroid_core cdylib with offline-test-provider feature."
+    workingDir = coreDir
+    commandLine(
+        "cargo",
+        "build",
+        "--lib",
+        "--locked",
+        "--features",
+        "offline-test-provider",
+        "-j",
+        "2"
+    )
+    onlyIf { !skipRustBuild }
+}
+
+val generateOfflineTestUniFFIBindings by tasks.registering(Exec::class) {
+    group = "rust"
+    description = "Generates offlineTest Kotlin UniFFI bindings (with offline-test-provider)."
+    dependsOn(buildOfflineTestHostCoreForBindgen)
+    workingDir = coreDir
+    val outDir = generatedOfflineKotlinDir.get().asFile
+    doFirst {
+        outDir.deleteRecursively()
+        outDir.mkdirs()
+    }
+    commandLine(
+        "cargo",
+        "run",
+        "--locked",
+        "-j",
+        "2",
+        "--features",
+        "bindgen-cli,offline-test-provider",
+        "--bin",
+        "uniffi-bindgen",
+        "--",
+        "generate",
+        "--library",
+        hostCdylibFile().absolutePath,
+        "--language",
+        "kotlin",
+        "--config",
+        coreDir.resolve("uniffi.toml").absolutePath,
+        "--no-format",
+        "--out-dir",
+        outDir.absolutePath
+    )
+    onlyIf { !skipRustBuild }
+}
+
+val buildOfflineTestRustAndroidLibs by tasks.registering(Exec::class) {
+    group = "rust"
+    description = "Cross-compiles offlineTest agentdroid_core .so with offline-test-provider."
+    workingDir = coreDir
+    val outJni = offlineJniLibsDir.get().asFile
+    doFirst {
+        outJni.deleteRecursively()
+        outJni.mkdirs()
+    }
+    val args = mutableListOf(
+        "cargo",
+        "ndk",
+        "-t",
+        "arm64-v8a"
+    )
+    if (includeX8664) {
+        args.addAll(listOf("-t", "x86_64"))
+    }
+    args.addAll(
+        listOf(
+            "--platform",
+            "29",
+            "-o",
+            outJni.absolutePath,
+            "build",
+            "--release",
+            "--locked",
+            "--features",
+            "offline-test-provider",
+            "-j",
+            "2"
+        )
+    )
+    commandLine(args)
+    onlyIf { !skipRustBuild && !skipCargoNdk }
+}
+
+tasks.configureEach {
+    when (name) {
+        "preDebugBuild", "preReleaseBuild" -> {
+            dependsOn(generateUniFFIBindings)
+            dependsOn(buildRustAndroidLibs)
+        }
+        "preOfflineTestBuild" -> {
+            dependsOn(generateOfflineTestUniFFIBindings)
+            dependsOn(buildOfflineTestRustAndroidLibs)
+        }
+    }
 }

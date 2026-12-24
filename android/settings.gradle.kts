@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "AgentDroid"
 include(":app")
+include(":fixture-target")

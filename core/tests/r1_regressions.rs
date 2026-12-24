@@ -609,7 +609,13 @@ fn r1_p0_2_privacy_ime_statusbar_credential_truncated_and_window_swap() {
         make_node(3, None, "com.notes.app", "Regular Button", app_rect, true),
     ];
 
-    let snap = UiSnapshot::build_with_meta(1, raw, DEFAULT_SELF_PACKAGE, None, UiTreeMeta::default());
+    let snap = UiSnapshot::build_with_meta(
+        1,
+        raw,
+        DEFAULT_SELF_PACKAGE,
+        None,
+        UiTreeMeta::verified_for(1, 0, "com.notes.app"),
+    );
     let prompt = snap.render_for_prompt();
     assert!(!prompt.contains("991234"), "notification text must not enter prompt");
     assert!(!prompt.contains("SecretKeyPress"), "IME text must not enter prompt");

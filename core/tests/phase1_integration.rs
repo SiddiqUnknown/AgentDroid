@@ -200,6 +200,8 @@ fn test_rgba_padded_validation_overflow_downscale_and_masking() {
             content_visible: true,
             geometry_verified: true,
             display_id: 0,
+            frame_generation: 0,
+            frame_timestamp_ns: 0,
         },
     )
     .expect("cropped ingest succeeds");

@@ -71,12 +71,12 @@ class MainActivity : Activity() {
         super.onResume()
         SessionService.statusListener = { status ->
             runOnUiThread {
-                statusBanner.text = "Phase 1 MVP · Gemini HTTP · $status"
+                statusBanner.text = "Phase 1 · ${SessionFactory.MODE_LABEL} · $status"
                 sessionLogText.text = status
             }
         }
         refreshChecklist()
-        statusBanner.text = "Phase 1 MVP · Gemini HTTP · ${SessionService.latestStatus()}"
+        statusBanner.text = "Phase 1 · ${SessionFactory.MODE_LABEL} · ${SessionService.latestStatus()}"
     }
 
     override fun onPause() {
@@ -132,6 +132,16 @@ class MainActivity : Activity() {
         }
         inputModel.setText(savedModel.ifBlank { fallbackModel })
         inputMaxSteps.setText(KeyStoreVault.loadMaxSteps(this).toString())
+        if (SessionFactory.IS_OFFLINE_TEST_VARIANT) {
+            inputApiKey.isEnabled = false
+            btnSaveKey.isEnabled = false
+            btnTestKey.isEnabled = false
+            btnClearKey.isEnabled = false
+            apiTestOutput.text = "OfflineTest build: INTERNET permission removed; scripted provider scoped to dev.agentdroid.fixturetarget."
+            if (inputCommand.text.isNullOrBlank()) {
+                inputCommand.setText("Run offline fixture verification")
+            }
+        }
     }
 
     @SuppressLint("BatteryLife")
@@ -273,7 +283,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Allow Display over other apps (HUD) first.", Toast.LENGTH_LONG).show()
             return
         }
-        if (!KeyStoreVault.hasApiKey(this)) {
+        if (!SessionFactory.IS_OFFLINE_TEST_VARIANT && !KeyStoreVault.hasApiKey(this)) {
             Toast.makeText(this, "Save your Gemini API key in Keystore first.", Toast.LENGTH_LONG).show()
             return
         }
@@ -362,13 +372,18 @@ class MainActivity : Activity() {
         statusBattery.text = if (batteryOk) "Exempted" else "Not exempted (recommended on Infinix/HiOS)"
         statusBattery.setTextColor(if (batteryOk) 0xFF4ADE80.toInt() else 0xFF94A3B8.toInt())
 
-        val keySaved = KeyStoreVault.hasApiKey(this)
-        statusApiKey.text = if (keySaved) {
-            "Encrypted key saved in Android Keystore (AES-256-GCM)"
+        if (SessionFactory.IS_OFFLINE_TEST_VARIANT) {
+            statusApiKey.text = "Offline fixture mode (no API key or INTERNET permission)"
+            statusApiKey.setTextColor(0xFF4ADE80.toInt())
         } else {
-            "No API key stored in Keystore"
+            val keySaved = KeyStoreVault.hasApiKey(this)
+            statusApiKey.text = if (keySaved) {
+                "Encrypted key saved in Android Keystore (AES-256-GCM)"
+            } else {
+                "No API key stored in Keystore"
+            }
+            statusApiKey.setTextColor(if (keySaved) 0xFF4ADE80.toInt() else 0xFFFBBF24.toInt())
         }
-        statusApiKey.setTextColor(if (keySaved) 0xFF4ADE80.toInt() else 0xFFFBBF24.toInt())
     }
 
     private fun requestNotificationPermissionIfNeeded() {

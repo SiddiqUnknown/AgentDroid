@@ -132,10 +132,13 @@ pub struct UiTreeMeta {
     pub active_window_id: i32,
     pub active_display_id: i32,
     pub active_package: String,
+    pub active_app_window_count: u32,
     pub tree_truncated: bool,
     pub windows_inspected: u32,
     pub window_enumeration_complete: bool,
     pub provenance_verified: bool,
+    pub frame_generation: u64,
+    pub frame_timestamp_ns: i64,
     pub protected_window_detected: bool,
     pub protected_window_reason: String,
     pub sensitive_overlay_rects: Vec<UiRect>,
@@ -148,14 +151,34 @@ impl Default for UiTreeMeta {
             active_window_id: -1,
             active_display_id: 0,
             active_package: String::new(),
+            active_app_window_count: 1,
             tree_truncated: false,
             windows_inspected: 1,
             window_enumeration_complete: true,
             provenance_verified: true,
+            frame_generation: 0,
+            frame_timestamp_ns: 0,
             protected_window_detected: false,
             protected_window_reason: String::new(),
             sensitive_overlay_rects: Vec::new(),
             window_changed_during_capture: false,
+        }
+    }
+}
+
+impl UiTreeMeta {
+    /// Helper for Rust unit tests constructing valid verified metadata bound to a single
+    /// active application window.
+    pub fn verified_for(window_id: i32, display_id: i32, package_name: &str) -> Self {
+        Self {
+            active_window_id: window_id,
+            active_display_id: display_id,
+            active_package: package_name.to_string(),
+            active_app_window_count: 1,
+            windows_inspected: 1,
+            window_enumeration_complete: true,
+            provenance_verified: true,
+            ..Self::default()
         }
     }
 }
@@ -494,6 +517,27 @@ fn sanitize_raw_node(mut node: RawUiNode) -> RawUiNode {
     node
 }
 
+/// Convenience metadata inference for Rust unit tests calling `UiSnapshot::build(...)` or
+/// `SessionCore::step(...)` without explicit `UiTreeMeta`. Production paths ALWAYS pass explicit
+/// `UiTreeMeta` via `build_with_meta` / `step_with_meta`.
+pub fn infer_verified_meta_for_test_nodes(nodes: &[RawUiNode], self_package: &str) -> UiTreeMeta {
+    if let Some(first_active) = nodes.iter().find(|n| {
+        n.window_kind == UiWindowKind::Application
+            && n.window_active
+            && n.window_id >= 0
+            && !n.package_name.trim().is_empty()
+            && !is_self_package(&n.package_name, self_package)
+    }) {
+        UiTreeMeta::verified_for(
+            first_active.window_id,
+            first_active.display_id,
+            &first_active.package_name,
+        )
+    } else {
+        UiTreeMeta::verified_for(1, 0, "com.test.fixture")
+    }
+}
+
 impl UiSnapshot {
     pub fn build(
         snapshot_id: u64,
@@ -501,12 +545,13 @@ impl UiSnapshot {
         self_package: &str,
         hud_bounds: Option<UiRect>,
     ) -> Self {
+        let inferred_meta = infer_verified_meta_for_test_nodes(&raw_nodes, self_package);
         Self::build_with_meta(
             snapshot_id,
             raw_nodes,
             self_package,
             hud_bounds,
-            UiTreeMeta::default(),
+            inferred_meta,
         )
     }
 
@@ -532,7 +577,9 @@ impl UiSnapshot {
             }
         }
 
-        // Detect protected window / incomplete enumeration / unverified provenance / truncated / swap.
+        // Strict provenance & single verified active application window validation.
+        // Rejects invalid metadata (windowId < 0, empty/self package, displayId < 0, active count != 1)
+        // EVEN WHEN `window_enumeration_complete == true` AND `provenance_verified == true`.
         let mut protected_reason = if meta.protected_window_detected {
             Some(if meta.protected_window_reason.trim().is_empty() {
                 "Protected or sensitive system/credential window active.".to_string()
@@ -542,6 +589,28 @@ impl UiSnapshot {
         } else if !meta.window_enumeration_complete || meta.windows_inspected == 0 {
             Some(
                 "Accessibility interactive window enumeration failed or was partial; pausing fail-closed."
+                    .to_string(),
+            )
+        } else if meta.active_app_window_count != 1 {
+            Some(format!(
+                "Expected exactly 1 verified active application window, got {}; pausing fail-closed.",
+                meta.active_app_window_count
+            ))
+        } else if meta.active_window_id < 0 {
+            Some(
+                "Active application window ID is missing/negative; pausing fail-closed."
+                    .to_string(),
+            )
+        } else if meta.active_display_id < 0 {
+            Some(
+                "Active application display ID is invalid; pausing fail-closed."
+                    .to_string(),
+            )
+        } else if meta.active_package.trim().is_empty()
+            || is_self_package(&meta.active_package, self_package)
+        {
+            Some(
+                "Active application package is empty or targets self; pausing fail-closed."
                     .to_string(),
             )
         } else if !meta.provenance_verified {
@@ -557,11 +626,14 @@ impl UiSnapshot {
             None
         };
 
-        // Pass 1: identify directly sensitive nodes and windows with OTP/credential context.
+        // Pass 1: identify directly sensitive nodes, verify active-window consistency, and compute
+        // active application window bounds strictly from the verified active window.
         let mut direct_sensitive: HashSet<u32> = HashSet::new();
         let mut sensitive_windows: HashSet<i32> = HashSet::new();
         let mut sensitive_parent_groups: HashSet<(i32, Option<u32>)> = HashSet::new();
         let mut active_window_bounds: Option<UiRect> = None;
+        let mut visible_non_self_app_nodes = 0usize;
+        let mut matched_active_app_nodes = 0usize;
 
         for node in &raw_nodes {
             if protected_reason.is_none() {
@@ -576,21 +648,24 @@ impl UiSnapshot {
                 continue;
             }
 
-            // Track active application window bounds as the union of visible nodes in the active app window.
-            if node.window_kind == UiWindowKind::Application
-                && (node.window_active
-                    || (meta.active_window_id >= 0 && node.window_id == meta.active_window_id)
-                    || meta.active_window_id < 0)
-            {
-                active_window_bounds = Some(match active_window_bounds {
-                    None => node.bounds,
-                    Some(prev) => UiRect {
-                        left: prev.left.min(node.bounds.left),
-                        top: prev.top.min(node.bounds.top),
-                        right: prev.right.max(node.bounds.right),
-                        bottom: prev.bottom.max(node.bounds.bottom),
-                    },
-                });
+            if node.window_kind == UiWindowKind::Application {
+                visible_non_self_app_nodes += 1;
+                if node.window_active
+                    && node.window_id == meta.active_window_id
+                    && node.display_id == meta.active_display_id
+                    && !node.package_name.trim().is_empty()
+                {
+                    matched_active_app_nodes += 1;
+                    active_window_bounds = Some(match active_window_bounds {
+                        None => node.bounds,
+                        Some(prev) => UiRect {
+                            left: prev.left.min(node.bounds.left),
+                            top: prev.top.min(node.bounds.top),
+                            right: prev.right.max(node.bounds.right),
+                            bottom: prev.bottom.max(node.bounds.bottom),
+                        },
+                    });
+                }
             }
 
             if is_raw_node_sensitive(node) {
@@ -601,6 +676,19 @@ impl UiSnapshot {
                     sensitive_parent_groups.insert((node.window_id, Some(node.index)));
                 }
             }
+        }
+
+        // If visible application nodes exist yet NONE belong to the verified active application
+        // window (e.g. only inactive/other-window nodes were supplied), fail closed — NEVER leak
+        // another window's nodes or fall back to an alternative region!
+        if protected_reason.is_none()
+            && visible_non_self_app_nodes > 0
+            && matched_active_app_nodes == 0
+        {
+            protected_reason = Some(
+                "No visible nodes matched the verified active application window; refusing inactive/other-window content."
+                    .to_string(),
+            );
         }
 
         // Pass 2: propagate cross-node sensitivity (siblings, parent/child, and window-wide OTP/code values).
@@ -663,9 +751,12 @@ impl UiSnapshot {
             }
 
             // Never expose System (status bar / notifications / heads-up), IME (keyboard),
-            // or overlay windows in the pruned UI tree sent to Gemini.
-            if node.window_kind != UiWindowKind::Application {
-                if !sensitive {
+            // overlay windows, or non-active application windows in the pruned UI tree sent to Gemini.
+            if node.window_kind != UiWindowKind::Application
+                || node.window_id != meta.active_window_id
+                || node.display_id != meta.active_display_id
+            {
+                if !sensitive && node.window_kind != UiWindowKind::Application {
                     sensitive_rects.push(node.bounds);
                 }
                 continue;
