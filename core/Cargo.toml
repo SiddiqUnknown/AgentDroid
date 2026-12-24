@@ -1,0 +1,41 @@
+[package]
+name = "agentdroid_core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+
+[lib]
+name = "agentdroid_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+offline-test-provider = []
+
+[dependencies]
+base64 = "0.22"
+jni = "0.21"
+jpeg-encoder = "0.7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
+webpki-roots = "1.0"
+zeroize = "1.8"
+
+[profile.release]
+lto = "fat"
+opt-level = "s"
+strip = true
+codegen-units = 1
+
+[profile.release.package.jpeg-encoder]
+opt-level = 3

@@ -1,0 +1,344 @@
+name: Build AgentDroid Phase 1
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-arm64:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      ANDROID_NDK_VERSION: "27.2.12479018"
+      ANDROID_BUILD_TOOLS_VERSION: "35.0.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Verify Android SDK/NDK paths and Linux gradlew readiness
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ANDROID_SDK_ROOT / ANDROID_HOME is not set!"
+            exit 1
+          fi
+          NDK_HOME="${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}"
+          BUILD_TOOLS="${SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+          test -d "$NDK_HOME"
+          test -x "${BUILD_TOOLS}/aapt2"
+          test -x "${BUILD_TOOLS}/zipalign"
+          test -x "${BUILD_TOOLS}/apksigner"
+          test -x android/gradlew
+          if grep -q $'\r' android/gradlew; then
+            echo "android/gradlew contains CRLF line endings!"
+            exit 1
+          fi
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_HOME}" >> "$GITHUB_ENV"
+
+      - name: Set up Rust toolchain (1.99.1 + aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk (pinned 4.1.2)
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Run Rust core host tests (default & offline-test-provider)
+        working-directory: core
+        run: |
+          set -euo pipefail
+          cargo test --locked -j 2
+          cargo test --locked --features offline-test-provider -j 2
+
+      - name: Verify zero openssl / native-tls dependencies
+        working-directory: core
+        run: |
+          set -euo pipefail
+          if cargo tree --locked | grep -E "openssl|native-tls"; then
+            echo "Forbidden TLS dependency found in default build!"
+            exit 1
+          fi
+          if cargo tree --locked --features offline-test-provider | grep -E "openssl|native-tls"; then
+            echo "Forbidden TLS dependency found in offline-test-provider build!"
+            exit 1
+          fi
+
+      - name: Run Kotlin JVM unit tests (skip cargo-ndk)
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest -PskipCargoNdk=true --no-daemon
+
+      - name: Build normal arm64-v8a release .so & normal UniFFI Kotlin bindings
+        working-directory: core
+        run: |
+          set -euo pipefail
+          TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+          rm -rf ../android/app/src/main/jniLibs ../android/app/build/generated/uniffi/normal/kotlin
+          mkdir -p ../android/app/src/main/jniLibs ../android/app/build/generated/uniffi/normal/kotlin
+          cargo ndk -t arm64-v8a --platform 29 -o ../android/app/src/main/jniLibs build --release --locked -j 2
+          cargo build --lib --locked -j 2
+          cargo run --locked -j 2 --features bindgen-cli --bin uniffi-bindgen -- \
+            generate --library "${TARGET_DIR}/debug/libagentdroid_core.so" \
+            --language kotlin \
+            --config uniffi.toml \
+            --no-format \
+            --out-dir ../android/app/build/generated/uniffi/normal/kotlin
+
+      - name: Build offlineTest arm64-v8a release .so & offlineTest UniFFI Kotlin bindings (isolated dirs)
+        working-directory: core
+        run: |
+          set -euo pipefail
+          TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+          rm -rf ../android/app/build/generated/rustJni/offlineTest ../android/app/build/generated/uniffi/offlineTest/kotlin
+          mkdir -p ../android/app/build/generated/rustJni/offlineTest ../android/app/build/generated/uniffi/offlineTest/kotlin
+          cargo ndk -t arm64-v8a --platform 29 -o ../android/app/build/generated/rustJni/offlineTest build --release --locked --features offline-test-provider -j 2
+          cargo build --lib --locked --features offline-test-provider -j 2
+          cargo run --locked -j 2 --features bindgen-cli,offline-test-provider --bin uniffi-bindgen -- \
+            generate --library "${TARGET_DIR}/debug/libagentdroid_core.so" \
+            --language kotlin \
+            --config uniffi.toml \
+            --no-format \
+            --out-dir ../android/app/build/generated/uniffi/offlineTest/kotlin
+          test -f ../android/app/src/main/jniLibs/arm64-v8a/libagentdroid_core.so
+          test -f ../android/app/build/generated/rustJni/offlineTest/arm64-v8a/libagentdroid_core.so
+          ! grep -q "newOfflineFixtureSession" ../android/app/build/generated/uniffi/normal/kotlin/dev/agentdroid/uniffi/agentdroid_core.kt
+          grep -q "newOfflineFixtureSession" ../android/app/build/generated/uniffi/offlineTest/kotlin/dev/agentdroid/uniffi/agentdroid_core.kt
+
+      - name: Assemble normal debug, offlineTest, and fixture-target APKs (reuse built native & UniFFI)
+        working-directory: android
+        run: ./gradlew :app:assembleDebug :app:assembleOfflineTest :fixture-target:assembleDebug -PskipRustBuild=true --no-daemon
+
+      - name: Verify Normal Debug APK (dev.agentdroid)
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/AgentDroid-debug.apk"
+          BUILD_TOOLS="${ANDROID_SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+          test -f "$APK"
+          ls -lh "$APK"
+          BADGING="$("${BUILD_TOOLS}/aapt2" dump badging "$APK")"
+          echo "$BADGING" | grep -q "^package: name='dev\.agentdroid' "
+          PERMS="$("${BUILD_TOOLS}/aapt2" dump permissions "$APK")"
+          echo "$PERMS" | grep -qx "package: dev.agentdroid"
+          ENTRIES="$(unzip -Z1 "$APK")"
+          echo "$ENTRIES" | grep -qx "AndroidManifest.xml"
+          echo "$ENTRIES" | grep -qx "classes.dex"
+          echo "$ENTRIES" | grep -qx "lib/arm64-v8a/libagentdroid_core.so"
+          echo "$ENTRIES" | grep -qx "lib/arm64-v8a/libjnidispatch.so"
+          BAD_ABIS="$(echo "$ENTRIES" | grep '^lib/' | grep -v '^lib/arm64-v8a/' || true)"
+          if [ -n "$BAD_ABIS" ]; then
+            echo "Unexpected ABI entries packaged: $BAD_ABIS"
+            exit 1
+          fi
+          python3 - "$APK" <<'PY'
+          import struct, sys, zipfile
+          apk = sys.argv[1]
+          data = open(apk, "rb").read()
+          markers = [
+              b"new_offline_fixture_session",
+              b"newOfflineFixtureSession",
+              b"offline_fixture",
+              b"OfflineFixtureBrain",
+              b"dev.agentdroid.fixturetarget",
+          ]
+          with zipfile.ZipFile(apk) as z:
+              bad_crc = z.testzip()
+              assert bad_crc is None, f"CRC mismatch: {bad_crc}"
+              eocd = data.rfind(b"PK\x05\x06")
+              assert eocd != -1, "Missing ZIP EOCD"
+              cd_offset = struct.unpack_from("<I", data, eocd + 16)[0]
+              infos = sorted(z.infolist(), key=lambda i: i.header_offset)
+              prev_end = 0
+              unnamed = 0
+              for info in infos:
+                  off = info.header_offset
+                  gap = data[prev_end:off]
+                  if b"PK\x03\x04" in gap:
+                      unnamed += gap.count(b"PK\x03\x04")
+                  assert data[off:off + 4] == b"PK\x03\x04", f"Bad LFH at {off}"
+                  name_len, extra_len = struct.unpack_from("<HH", data, off + 26)
+                  assert name_len > 0, f"Unnamed LFH at {off}"
+                  prev_end = off + 30 + name_len + extra_len + info.compress_size
+              tail = data[prev_end:cd_offset]
+              if b"PK\x03\x04" in tail:
+                  unnamed += tail.count(b"PK\x03\x04")
+              assert unnamed == 0, f"Found {unnamed} orphaned/unnamed local ZIP headers"
+              hits = []
+              for name in z.namelist():
+                  if name == "lib/arm64-v8a/libagentdroid_core.so" or (name.startswith("classes") and name.endswith(".dex")):
+                      blob = z.read(name)
+                      for m in markers:
+                          if m in blob:
+                              hits.append((name, m.decode()))
+              assert not hits, f"Forbidden offline markers in normal APK: {hits}"
+          print("Normal APK ZIP & marker isolation check PASSED")
+          PY
+          "${BUILD_TOOLS}/zipalign" -c -P 16 4 "$APK"
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$APK"
+
+      - name: Verify OfflineTest APK (dev.agentdroid.offlinetest)
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/offlineTest/AgentDroid-offlineTest.apk"
+          BUILD_TOOLS="${ANDROID_SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+          test -f "$APK"
+          ls -lh "$APK"
+          BADGING="$("${BUILD_TOOLS}/aapt2" dump badging "$APK")"
+          echo "$BADGING" | grep -q "^package: name='dev\.agentdroid\.offlinetest' "
+          PERMS="$("${BUILD_TOOLS}/aapt2" dump permissions "$APK")"
+          echo "$PERMS" | grep -qx "package: dev.agentdroid.offlinetest"
+          if echo "$PERMS" | grep -q "android\.permission\.INTERNET"; then
+            echo "OfflineTest APK must NOT hold INTERNET permission!"
+            exit 1
+          fi
+          ENTRIES="$(unzip -Z1 "$APK")"
+          echo "$ENTRIES" | grep -qx "AndroidManifest.xml"
+          echo "$ENTRIES" | grep -qx "classes.dex"
+          echo "$ENTRIES" | grep -qx "lib/arm64-v8a/libagentdroid_core.so"
+          echo "$ENTRIES" | grep -qx "lib/arm64-v8a/libjnidispatch.so"
+          BAD_ABIS="$(echo "$ENTRIES" | grep '^lib/' | grep -v '^lib/arm64-v8a/' || true)"
+          if [ -n "$BAD_ABIS" ]; then
+            echo "Unexpected ABI entries packaged: $BAD_ABIS"
+            exit 1
+          fi
+          python3 - "$APK" <<'PY'
+          import struct, sys, zipfile
+          apk = sys.argv[1]
+          data = open(apk, "rb").read()
+          with zipfile.ZipFile(apk) as z:
+              bad_crc = z.testzip()
+              assert bad_crc is None, f"CRC mismatch: {bad_crc}"
+              eocd = data.rfind(b"PK\x05\x06")
+              assert eocd != -1, "Missing ZIP EOCD"
+              cd_offset = struct.unpack_from("<I", data, eocd + 16)[0]
+              infos = sorted(z.infolist(), key=lambda i: i.header_offset)
+              prev_end = 0
+              unnamed = 0
+              for info in infos:
+                  off = info.header_offset
+                  gap = data[prev_end:off]
+                  if b"PK\x03\x04" in gap:
+                      unnamed += gap.count(b"PK\x03\x04")
+                  assert data[off:off + 4] == b"PK\x03\x04", f"Bad LFH at {off}"
+                  name_len, extra_len = struct.unpack_from("<HH", data, off + 26)
+                  assert name_len > 0, f"Unnamed LFH at {off}"
+                  prev_end = off + 30 + name_len + extra_len + info.compress_size
+              tail = data[prev_end:cd_offset]
+              if b"PK\x03\x04" in tail:
+                  unnamed += tail.count(b"PK\x03\x04")
+              assert unnamed == 0, f"Found {unnamed} orphaned/unnamed local ZIP headers"
+              so_blob = z.read("lib/arm64-v8a/libagentdroid_core.so")
+              assert b"new_offline_fixture_session" in so_blob, "Missing offline fixture symbol in .so"
+              dex_blob = b"".join(z.read(n) for n in z.namelist() if n.startswith("classes") and n.endswith(".dex"))
+              assert b"newOfflineFixtureSession" in dex_blob, "Missing newOfflineFixtureSession in DEX"
+              assert b"dev.agentdroid.fixturetarget" in dex_blob, "Missing fixture target scope in DEX"
+          print("OfflineTest APK ZIP & marker check PASSED")
+          PY
+          "${BUILD_TOOLS}/zipalign" -c -P 16 4 "$APK"
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$APK"
+
+      - name: Verify FixtureTarget APK (dev.agentdroid.fixturetarget)
+        run: |
+          set -euo pipefail
+          APK="android/fixture-target/build/outputs/apk/debug/AgentDroid-FixtureTarget-debug.apk"
+          BUILD_TOOLS="${ANDROID_SDK_ROOT}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+          test -f "$APK"
+          ls -lh "$APK"
+          BADGING="$("${BUILD_TOOLS}/aapt2" dump badging "$APK")"
+          echo "$BADGING" | grep -q "^package: name='dev\.agentdroid\.fixturetarget' "
+          PERMS="$("${BUILD_TOOLS}/aapt2" dump permissions "$APK")"
+          echo "$PERMS" | grep -qx "package: dev.agentdroid.fixturetarget"
+          if echo "$PERMS" | grep -q "uses-permission"; then
+            echo "FixtureTarget APK must NOT declare any permissions!"
+            echo "$PERMS"
+            exit 1
+          fi
+          ENTRIES="$(unzip -Z1 "$APK")"
+          echo "$ENTRIES" | grep -qx "AndroidManifest.xml"
+          echo "$ENTRIES" | grep -qx "classes.dex"
+          if echo "$ENTRIES" | grep -q '^lib/'; then
+            echo "Unexpected native lib entries in FixtureTarget APK!"
+            exit 1
+          fi
+          python3 - "$APK" <<'PY'
+          import struct, sys, zipfile
+          apk = sys.argv[1]
+          data = open(apk, "rb").read()
+          with zipfile.ZipFile(apk) as z:
+              bad_crc = z.testzip()
+              assert bad_crc is None, f"CRC mismatch: {bad_crc}"
+              eocd = data.rfind(b"PK\x05\x06")
+              assert eocd != -1, "Missing ZIP EOCD"
+              cd_offset = struct.unpack_from("<I", data, eocd + 16)[0]
+              infos = sorted(z.infolist(), key=lambda i: i.header_offset)
+              prev_end = 0
+              unnamed = 0
+              for info in infos:
+                  off = info.header_offset
+                  gap = data[prev_end:off]
+                  if b"PK\x03\x04" in gap:
+                      unnamed += gap.count(b"PK\x03\x04")
+                  assert data[off:off + 4] == b"PK\x03\x04", f"Bad LFH at {off}"
+                  name_len, extra_len = struct.unpack_from("<HH", data, off + 26)
+                  assert name_len > 0, f"Unnamed LFH at {off}"
+                  prev_end = off + 30 + name_len + extra_len + info.compress_size
+              tail = data[prev_end:cd_offset]
+              if b"PK\x03\x04" in tail:
+                  unnamed += tail.count(b"PK\x03\x04")
+              assert unnamed == 0, f"Found {unnamed} orphaned/unnamed local ZIP headers"
+          print("FixtureTarget APK ZIP check PASSED")
+          PY
+          "${BUILD_TOOLS}/zipalign" -c -P 16 4 "$APK"
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$APK"
+
+      - name: Stage release-ready artifact directories & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          rm -rf dist/normal dist/offline
+          mkdir -p dist/normal dist/offline
+
+          cp android/app/build/outputs/apk/debug/AgentDroid-debug.apk dist/normal/AgentDroid-debug.apk
+          (cd dist/normal && sha256sum AgentDroid-debug.apk > SHA256SUMS.txt)
+
+          cp android/app/build/outputs/apk/offlineTest/AgentDroid-offlineTest.apk dist/offline/AgentDroid-offlineTest.apk
+          cp android/fixture-target/build/outputs/apk/debug/AgentDroid-FixtureTarget-debug.apk dist/offline/AgentDroid-FixtureTarget-debug.apk
+          cp docs/OFFLINE_TEST_GUIDE.md dist/offline/OFFLINE_TEST_GUIDE.md
+          (cd dist/offline && sha256sum AgentDroid-offlineTest.apk AgentDroid-FixtureTarget-debug.apk > SHA256SUMS.txt)
+
+          ls -la dist/normal dist/offline
+          cat dist/normal/SHA256SUMS.txt
+          cat dist/offline/SHA256SUMS.txt
+
+      - name: Upload normal debug arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentdroid-normal-debug-arm64
+          path: dist/normal/
+          if-no-files-found: error
+
+      - name: Upload offline test arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentdroid-offline-test-arm64
+          path: dist/offline/
+          if-no-files-found: error

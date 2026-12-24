@@ -1,0 +1,371 @@
+package dev.agentdroid
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.ArrayDeque
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Deterministic JVM unit tests executing production `SessionLoopCoordinator` logic
+ * across all 8 scenarios (6 original R3 + 2 new pre-side-effect generation gate scenarios).
+ */
+class SessionCoordinatorTest {
+
+    private class FakeTimer(val delayMs: Long, val task: () -> Unit) : SessionLoopCoordinator.Cancellable {
+        var cancelled: Boolean = false
+        var fired: Boolean = false
+
+        override fun cancel() {
+            cancelled = true
+        }
+
+        fun fireIfActive() {
+            if (!cancelled && !fired) {
+                fired = true
+                task()
+            }
+        }
+    }
+
+    private class TestPort : SessionLoopCoordinator.Port {
+        val workerQueue = ArrayDeque<() -> Unit>()
+        val timers = mutableListOf<FakeTimer>()
+        val hudUpdates = CopyOnWriteArrayList<Triple<String, Boolean, String>>()
+        val confirmShown = CopyOnWriteArrayList<String>()
+        val confirmResolved = CopyOnWriteArrayList<Triple<String, Boolean, Boolean>>()
+        val sideEffectsExecuted = CopyOnWriteArrayList<Pair<String, Long>>()
+        val hideConfirmCalls = AtomicInteger(0)
+        val resumeCoreCalls = AtomicInteger(0)
+        val geometryNotifyCalls = AtomicInteger(0)
+        val stepCalls = AtomicInteger(0)
+        val terminalStops = CopyOnWriteArrayList<String>()
+
+        var consentGranted: Boolean = true
+        var durationExceeded: Boolean = false
+        var liveGeometry = SessionLoopCoordinator.LiveGeometry(contentVisible = true, geometryVerified = true)
+        var coreStateOnGeometry = SessionLoopCoordinator.CoreState.LISTENING
+        var showConfirmSucceeds: Boolean = true
+        var resumeCoreSucceeds: Boolean = true
+        var nextStepHandler: () -> SessionLoopCoordinator.StepResult = {
+            SessionLoopCoordinator.StepResult.ReadyToExecute("act-1", "payload")
+        }
+        var executeHandler: (String, Any?, Long) -> SessionLoopCoordinator.ExecutionResult = { id, _, seq ->
+            sideEffectsExecuted.add(id to seq)
+            SessionLoopCoordinator.ExecutionResult.CompletedContinue
+        }
+        var resolveHandler: (String, Boolean, Boolean) -> SessionLoopCoordinator.ResolveResult = { id, approved, exp ->
+            if (approved) SessionLoopCoordinator.ResolveResult.ApprovedReadyToExecute(id, "approved-payload")
+            else SessionLoopCoordinator.ResolveResult.Denied(exp)
+        }
+
+        override fun submitWorker(task: () -> Unit): Boolean {
+            workerQueue.addLast(task)
+            return true
+        }
+
+        override fun scheduleTimer(delayMs: Long, task: () -> Unit): SessionLoopCoordinator.Cancellable {
+            val t = FakeTimer(delayMs, task)
+            timers.add(t)
+            return t
+        }
+
+        override fun isConsentGranted(): Boolean = consentGranted
+        override fun isSessionDurationExceeded(): Boolean = durationExceeded
+        override fun readLiveGeometry(): SessionLoopCoordinator.LiveGeometry = liveGeometry
+
+        override fun notifyCoreGeometryChanged(reason: String): SessionLoopCoordinator.CoreState {
+            geometryNotifyCalls.incrementAndGet()
+            return coreStateOnGeometry
+        }
+
+        override fun runSingleStep(): SessionLoopCoordinator.StepResult {
+            stepCalls.incrementAndGet()
+            return nextStepHandler()
+        }
+
+        override fun executeAndReportAction(
+            actionId: String,
+            payload: Any?,
+            expectedGeomSeq: Long,
+        ): SessionLoopCoordinator.ExecutionResult = executeHandler(actionId, payload, expectedGeomSeq)
+
+        override fun showConfirmationCardSync(confirmId: String, summary: String, reason: String): Boolean {
+            confirmShown.add(confirmId)
+            return showConfirmSucceeds
+        }
+
+        override fun hideConfirmationCard() {
+            hideConfirmCalls.incrementAndGet()
+        }
+
+        override fun resolveConfirmation(
+            confirmId: String,
+            approved: Boolean,
+            expiredByTimer: Boolean,
+        ): SessionLoopCoordinator.ResolveResult {
+            confirmResolved.add(Triple(confirmId, approved, expiredByTimer))
+            return resolveHandler(confirmId, approved, expiredByTimer)
+        }
+
+        override fun resumeCore(): Boolean {
+            resumeCoreCalls.incrementAndGet()
+            return resumeCoreSucceeds
+        }
+
+        override fun updateHud(status: String, showActionButton: Boolean, actionButtonLabel: String) {
+            hudUpdates.add(Triple(status, showActionButton, actionButtonLabel))
+        }
+
+        override fun updateNotification(text: String) = Unit
+        override fun emitStatus(status: String) = Unit
+        override fun onTerminalStop(reason: String) {
+            terminalStops.add(reason)
+        }
+
+        fun drainWorker() {
+            while (workerQueue.isNotEmpty()) {
+                workerQueue.removeFirst().invoke()
+            }
+        }
+
+        fun activeTimers(): List<FakeTimer> = timers.filter { !it.cancelled && !it.fired }
+    }
+
+    @Test
+    fun scenario1_outOfOrderGeometryEventsDoNotStopAlreadyRecoveredSession() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port)
+
+        port.liveGeometry = SessionLoopCoordinator.LiveGeometry(contentVisible = true, geometryVerified = true)
+        coord.onGeometryOrVisibilityChanged("stale-unverified-mid-rotation")
+        coord.onGeometryOrVisibilityChanged("recovered-verified-display")
+
+        port.drainWorker()
+
+        assertFalse("Session MUST NOT stop when latest live geometry is verified", coord.isStopped())
+        assertEquals(0, port.terminalStops.size)
+        assertEquals(1, port.geometryNotifyCalls.get())
+        assertEquals(1, port.activeTimers().size)
+    }
+
+    @Test
+    fun scenario2_rotationDuringHttpInFlightDiscardsStaleConfirmAndCleansCard() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port)
+
+        port.nextStepHandler = {
+            coord.onGeometryOrVisibilityChanged("rotated-during-http")
+            SessionLoopCoordinator.StepResult.NeedsConfirmation(
+                confirmId = "stale-confirm-1",
+                summary = "Delete item",
+                reason = "Risky",
+            )
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+
+        assertFalse(coord.isStopped())
+        assertFalse(coord.waitingForConfirm)
+        assertEquals(0, port.confirmShown.size)
+        assertTrue(port.confirmResolved.any { it.first == "stale-confirm-1" && !it.second })
+        assertEquals(1, port.activeTimers().size)
+        assertEquals(0, port.sideEffectsExecuted.size)
+    }
+
+    @Test
+    fun scenario3_rotationDuringWaitingConfirmInvalidatesCardAndSchedulesExactlyOneStep() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port)
+
+        port.nextStepHandler = {
+            SessionLoopCoordinator.StepResult.NeedsConfirmation(
+                confirmId = "confirm-rot-1",
+                summary = "Send message",
+                reason = "Risky send",
+            )
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+        assertTrue(coord.waitingForConfirm)
+        assertEquals(listOf("confirm-rot-1"), port.confirmShown)
+        assertEquals(1, port.activeTimers().size)
+
+        coord.onGeometryOrVisibilityChanged("rotation-90")
+        port.drainWorker()
+
+        assertFalse(coord.waitingForConfirm)
+        assertTrue(port.hideConfirmCalls.get() >= 1)
+        coord.onConfirmationDecision("confirm-rot-1", approved = true)
+        port.drainWorker()
+        assertEquals(0, port.confirmResolved.size)
+        assertEquals(0, port.sideEffectsExecuted.size)
+
+        assertEquals(1, port.activeTimers().size)
+        assertEquals(250L, port.activeTimers()[0].delayMs)
+    }
+
+    @Test
+    fun scenario4_visibilityLostThenRecoveredArmsTimerThenResumesSingleStep() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port, visibilityRecoveryTimeoutMs = 10_000L)
+
+        port.liveGeometry = SessionLoopCoordinator.LiveGeometry(contentVisible = false, geometryVerified = false)
+        coord.onGeometryOrVisibilityChanged("occluded")
+        port.drainWorker()
+
+        assertTrue(coord.waitingForVisibility)
+        assertFalse(coord.isStopped())
+        assertEquals(1, port.activeTimers().size)
+        assertEquals(10_000L, port.activeTimers()[0].delayMs)
+
+        port.liveGeometry = SessionLoopCoordinator.LiveGeometry(contentVisible = true, geometryVerified = true)
+        coord.onGeometryOrVisibilityChanged("visibility-restored")
+        port.drainWorker()
+
+        assertFalse(coord.waitingForVisibility)
+        assertFalse(coord.isStopped())
+        assertEquals(1, port.activeTimers().size)
+        assertEquals(250L, port.activeTimers()[0].delayMs)
+    }
+
+    @Test
+    fun scenario5_localHudHandoffFailureUsesLocalRetryWithoutCallingRustResume() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port)
+
+        var first = true
+        port.nextStepHandler = {
+            if (first) {
+                first = false
+                SessionLoopCoordinator.StepResult.LocalHudHandoffFailed("HUD hide timed out")
+            } else {
+                SessionLoopCoordinator.StepResult.Done("completed after local retry")
+            }
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+
+        assertEquals(SessionLoopCoordinator.PauseOrigin.LOCAL_HUD_RETRY, coord.pauseOrigin)
+        assertFalse(coord.isStopped())
+        val lastHud = port.hudUpdates.last()
+        assertTrue(lastHud.second)
+        assertEquals("Retry", lastHud.third)
+
+        coord.onHudActionButtonPressed()
+        port.drainWorker()
+        assertEquals(0, port.resumeCoreCalls.get())
+        assertEquals(SessionLoopCoordinator.PauseOrigin.NONE, coord.pauseOrigin)
+        assertEquals(1, port.activeTimers().size)
+
+        port.activeTimers()[0].fireIfActive()
+        port.drainWorker()
+        assertEquals(2, port.stepCalls.get())
+        assertTrue(coord.isStopped())
+        assertTrue(port.terminalStops.last().contains("completed after local retry"))
+    }
+
+    @Test
+    fun scenario6_stopAndSingleScheduleSlotPreventDuplicateLoops() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port)
+
+        coord.startInitialLoop(delayMs = 300L)
+        coord.startInitialLoop(delayMs = 300L)
+        port.drainWorker()
+        assertEquals(1, port.activeTimers().size)
+
+        val t1 = port.activeTimers()[0]
+        t1.fireIfActive()
+        port.drainWorker()
+        assertEquals(1, port.stepCalls.get())
+        assertEquals(1, port.sideEffectsExecuted.size)
+        assertEquals(1, port.activeTimers().size)
+        assertEquals(400L, port.activeTimers()[0].delayMs)
+
+        val t2 = port.activeTimers()[0]
+        coord.requestStop("User tapped Stop")
+        assertTrue(coord.isStopped())
+        assertTrue(t2.cancelled)
+        assertEquals(0, port.activeTimers().size)
+
+        t2.fireIfActive()
+        coord.onGeometryOrVisibilityChanged("late-rotation")
+        coord.onHudActionButtonPressed()
+        port.drainWorker()
+        assertEquals(1, port.stepCalls.get())
+        assertEquals(1, port.sideEffectsExecuted.size)
+        assertEquals(1, port.terminalStops.size)
+    }
+
+    @Test
+    fun scenario7_generationChangeBeforeSideEffectOnNormalActionBlocksExecution() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port)
+
+        port.nextStepHandler = {
+            // Simulate rotation/visibility event arriving right as runSingleStep returns ReadyToExecute.
+            coord.onGeometryOrVisibilityChanged("rotated-before-dispatch")
+            SessionLoopCoordinator.StepResult.ReadyToExecute("act-stale-normal", "payload")
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+
+        assertFalse(coord.isStopped())
+        assertEquals(
+            "Normal action MUST execute ZERO side effects when generation changed before dispatch",
+            0,
+            port.sideEffectsExecuted.size,
+        )
+        assertEquals(1, port.geometryNotifyCalls.get())
+        assertEquals(1, port.activeTimers().size)
+    }
+
+    @Test
+    fun scenario8_generationChangeAndStaleCallbackPostConfirmBlockSideEffects() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port)
+
+        port.nextStepHandler = {
+            SessionLoopCoordinator.StepResult.NeedsConfirmation(
+                confirmId = "cfm-live-1",
+                summary = "Delete Fixture Item",
+                reason = "Risky",
+            )
+        }
+        port.resolveHandler = { id, approved, exp ->
+            // Simulate rotation/visibility changing while Rust resolve() is running!
+            coord.onGeometryOrVisibilityChanged("rotated-during-resolve")
+            if (approved) SessionLoopCoordinator.ResolveResult.ApprovedReadyToExecute(id, "payload")
+            else SessionLoopCoordinator.ResolveResult.Denied(exp)
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+        assertTrue(coord.waitingForConfirm)
+
+        // Wrong/stale confirmId MUST be rejected before resolveConfirmation() is even invoked.
+        coord.onConfirmationDecision("cfm-old-wrong", approved = true)
+        port.drainWorker()
+        assertEquals(0, port.confirmResolved.size)
+        assertEquals(0, port.sideEffectsExecuted.size)
+
+        // Matching confirmId hits rotation during resolve -> ZERO side effects executed!
+        coord.onConfirmationDecision("cfm-live-1", approved = true)
+        port.drainWorker()
+        assertEquals(1, port.confirmResolved.size)
+        assertEquals(
+            "Approved confirmation MUST execute ZERO side effects when generation changed during resolve",
+            0,
+            port.sideEffectsExecuted.size,
+        )
+        assertEquals(1, port.geometryNotifyCalls.get())
+        assertEquals(1, port.activeTimers().size)
+    }
+}

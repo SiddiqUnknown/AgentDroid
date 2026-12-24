@@ -1,0 +1,34 @@
+# Rust build artifacts
+/core/target/
+**/*.rs.bk
+
+# Android / Gradle build artifacts
+/android/.gradle/
+/android/local.properties
+/android/build/
+/android/app/build/
+/android/fixture-target/build/
+/android/app/src/main/jniLibs/
+/android/app/src/main/java/dev/agentdroid/uniffi/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# CI staging & local signing/secret files
+/dist/
+*.jks
+*.keystore
+*.p12
+*.pem
+keystore.properties
+.env
+.env.*
