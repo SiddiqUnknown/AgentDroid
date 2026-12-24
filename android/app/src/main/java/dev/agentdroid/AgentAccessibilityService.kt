@@ -89,7 +89,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     val isPwd = node.isPassword || passwordVariation
                     val isSens = isPwd || (
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-                            node.isRequestInitialAccessibilityFocus
+                            node.isAccessibilityDataSensitive
                         )
 
                     result.add(

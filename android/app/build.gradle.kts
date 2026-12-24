@@ -150,7 +150,7 @@ val buildRustAndroidLibs by tasks.registering(Exec::class) {
     }
     args.addAll(
         listOf(
-            "-p",
+            "--platform",
             "29",
             "-o",
             outJni.absolutePath,
