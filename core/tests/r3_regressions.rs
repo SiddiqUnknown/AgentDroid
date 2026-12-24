@@ -6,7 +6,8 @@ use agentdroid_core::brain::{
 };
 use agentdroid_core::frame::{self, FrameError, FrameMetadata};
 use agentdroid_core::session::{
-    ActionExecutionResult, AgentError, AgentState, SessionConfig, SessionCore, StepOutcome,
+    ActionExecutionResult, AgentError, AgentState, ResolveOutcome, SessionConfig, SessionCore,
+    StepOutcome,
 };
 use agentdroid_core::tree::{RawUiNode, UiRect, UiTreeMeta, UiWindowKind, DEFAULT_SELF_PACKAGE};
 use serde_json::json;
@@ -212,6 +213,8 @@ fn r3_p0_missing_active_window_with_other_window_fails_closed_zero_provider_call
         protected_window_detected: false,
         protected_window_reason: String::new(),
         sensitive_overlay_rects: vec![],
+        active_window_bounds: None,
+        foreign_window_rects: vec![],
         window_changed_during_capture: false,
         frame_generation: 1,
         frame_timestamp_ns: 100_000_000,
@@ -686,4 +689,366 @@ fn r3_offline_fixture_provider_is_strictly_scoped_and_preserves_safety_confirm()
         matches!(out3, StepOutcome::NeedsConfirmation { .. }),
         "offline fixture risky button MUST require real Confirm, got {out3:?}"
     );
+}
+
+// ============================================================================
+// R3 follow-up: Full-segment trajectory containment & strict offline scope
+// ============================================================================
+
+#[cfg(feature = "offline-test-provider")]
+#[test]
+fn r3_scope_probe_offline_scroll_foreign_endpoint_blocked_before_dispatch() {
+    use agentdroid_core::brain::offline_fixture::{
+        OfflineFixtureBrain, OFFLINE_FIXTURE_TARGET_PACKAGE as P,
+    };
+
+    // Sub-case A: exact scope_probe.rs geometry -> rejected immediately at step_with_meta.
+    let s = SessionCore::with_provider(
+        SessionConfig::default(),
+        "synthetic-placeholder".into(),
+        Arc::new(OfflineFixtureBrain::new()),
+    )
+    .unwrap();
+    s.start("scroll".into()).unwrap();
+
+    let mut main = make_node(1, None, 1, 0, true, P, "Synthetic list", rect(0, 0, 320, 640), false);
+    main.scrollable = true;
+    let mut foreign = make_node(
+        2,
+        None,
+        2,
+        0,
+        false,
+        "fixture.other",
+        "Synthetic secondary pane",
+        rect(120, 290, 200, 325),
+        false,
+    );
+    foreign.window_layer = 2;
+
+    let meta = meta_for(1, 0, P, 1, 10_000);
+    let fid = ingest_with_provenance(&s, 1, 0, 1, 10_000).unwrap();
+    let res = s.step_with_meta(fid, vec![main.clone(), foreign.clone()], meta.clone());
+    assert!(
+        matches!(res, Err(AgentError::SafetyBlocked { .. })),
+        "offline scroll crossing foreign pane must be blocked before dispatch, got {res:?}"
+    );
+
+    // Sub-case B: clean step plans Scroll, then foreign window appears before verify_before_execute.
+    let s2 = SessionCore::with_provider(
+        SessionConfig::default(),
+        "synthetic-placeholder".into(),
+        Arc::new(OfflineFixtureBrain::new()),
+    )
+    .unwrap();
+    s2.start("scroll".into()).unwrap();
+    let fid2 = ingest_with_provenance(&s2, 2, 0, 1, 20_000).unwrap();
+    let meta2 = meta_for(1, 0, P, 1, 20_000);
+    let StepOutcome::ExecuteAction { action_id, .. } =
+        s2.step_with_meta(fid2, vec![main.clone()], meta2.clone()).unwrap()
+    else {
+        panic!("expected clean ExecuteAction(Scroll) without foreign window");
+    };
+    let verify = s2.verify_before_execute(
+        action_id,
+        vec![main, foreign],
+        meta2,
+        320,
+        640,
+        0,
+        0,
+    );
+    assert!(
+        matches!(verify, Err(AgentError::SafetyBlocked { .. })),
+        "verify_before_execute must block scroll when foreign window appears at endpoint, got {verify:?}"
+    );
+}
+
+#[test]
+fn r3_trajectory_foreign_window_or_overlay_between_anchors_and_window_exit_rejected() {
+    use agentdroid_core::brain::ScrollDirection;
+
+    // 1. Scroll start=(160,464), mid=(160,384), end=(160,304) with thin foreign window
+    //    at y=340..360 strictly BETWEEN mid and end (none of the 3 anchors hit it!).
+    let make_scroll_brain = || {
+        ScriptedBrain::new(vec![decision(RawToolCall::Scroll {
+            direction: ScrollDirection::Down,
+            x: Some(160),
+            y: Some(384),
+            distance_px: Some(160),
+        })])
+    };
+    let mut main = make_node(1, None, 1, 0, true, "fixture.app", "List", rect(0, 0, 320, 640), false);
+    main.scrollable = true;
+    let mut between_foreign = make_node(
+        2,
+        None,
+        2,
+        0,
+        false,
+        "floating.other",
+        "Thin strip",
+        rect(120, 340, 200, 360),
+        false,
+    );
+    between_foreign.window_layer = 2;
+    assert!(!between_foreign.bounds.contains_point(160, 464));
+    assert!(!between_foreign.bounds.contains_point(160, 384));
+    assert!(!between_foreign.bounds.contains_point(160, 304));
+
+    let s = SessionCore::with_provider(SessionConfig::default(), "k".into(), make_scroll_brain()).unwrap();
+    s.start("scroll".into()).unwrap();
+    let fid = ingest_with_provenance(&s, 1, 0, 1, 10_000).unwrap();
+    let res = s.step_with_meta(
+        fid,
+        vec![main.clone(), between_foreign.clone()],
+        meta_for(1, 0, "fixture.app", 1, 10_000),
+    );
+    assert!(
+        matches!(res, Err(AgentError::SafetyBlocked { .. })),
+        "Scroll crossing thin foreign window between anchors must be blocked, got {res:?}"
+    );
+
+    // Same thin foreign window appearing only at verify_before_execute for Swipe -> blocked!
+    let swipe_brain = ScriptedBrain::new(vec![decision(RawToolCall::Swipe {
+        start_x: 160,
+        start_y: 464,
+        end_x: 160,
+        end_y: 304,
+        duration_ms: 300,
+    })]);
+    let s2 = SessionCore::with_provider(SessionConfig::default(), "k".into(), swipe_brain).unwrap();
+    s2.start("swipe".into()).unwrap();
+    let fid2 = ingest_with_provenance(&s2, 2, 0, 1, 20_000).unwrap();
+    let m2 = meta_for(1, 0, "fixture.app", 1, 20_000);
+    let StepOutcome::ExecuteAction { action_id: sw_id, .. } =
+        s2.step_with_meta(fid2, vec![main.clone()], m2.clone()).unwrap()
+    else {
+        panic!("expected clean Swipe ExecuteAction");
+    };
+    let verify_sw = s2.verify_before_execute(
+        sw_id,
+        vec![main.clone(), between_foreign],
+        m2,
+        320,
+        640,
+        0,
+        0,
+    );
+    assert!(
+        matches!(verify_sw, Err(AgentError::SafetyBlocked { .. })),
+        "Swipe crossing thin foreign window between anchors at verify_before_execute must be blocked, got {verify_sw:?}"
+    );
+
+    // 2. Overlay in meta.sensitive_overlay_rects AND meta.foreign_window_rects between anchors -> blocked!
+    for use_foreign_rect in [false, true] {
+        let s3 = SessionCore::with_provider(SessionConfig::default(), "k".into(), make_scroll_brain()).unwrap();
+        s3.start("scroll".into()).unwrap();
+        let fid3 = ingest_with_provenance(&s3, 3, 0, 1, 30_000).unwrap();
+        let mut m3 = meta_for(1, 0, "fixture.app", 1, 30_000);
+        if use_foreign_rect {
+            m3.foreign_window_rects = vec![rect(120, 340, 200, 360)];
+        } else {
+            m3.sensitive_overlay_rects = vec![rect(120, 340, 200, 360)];
+        }
+        assert!(matches!(
+            s3.step_with_meta(fid3, vec![main.clone()], m3),
+            Err(AgentError::SafetyBlocked { .. })
+        ));
+    }
+
+    // 3. Split-screen window exit: active window covers y=320..640, scroll tries y=480->y=200 -> blocked!
+    let split_brain = ScriptedBrain::new(vec![decision(RawToolCall::Scroll {
+        direction: ScrollDirection::Down,
+        x: Some(160),
+        y: Some(340),
+        distance_px: Some(280),
+    })]);
+    let s4 = SessionCore::with_provider(SessionConfig::default(), "k".into(), split_brain).unwrap();
+    s4.start("scroll".into()).unwrap();
+    let fid4 = ingest_with_provenance(&s4, 4, 0, 1, 40_000).unwrap();
+    let mut split_main = main;
+    split_main.bounds = rect(0, 320, 320, 640);
+    let mut m4 = meta_for(1, 0, "fixture.app", 1, 40_000);
+    m4.active_window_bounds = Some(rect(0, 320, 320, 640));
+    assert!(
+        matches!(
+            s4.step_with_meta(fid4, vec![split_main], m4),
+            Err(AgentError::SafetyBlocked { .. })
+        ),
+        "Gesture exiting split-screen active window bounds must be blocked"
+    );
+}
+
+#[cfg(feature = "offline-test-provider")]
+#[test]
+fn r3_offline_scope_allows_initial_open_app_and_rejects_foreign_actions_through_verify() {
+    use agentdroid_core::brain::offline_fixture::OFFLINE_FIXTURE_TARGET_PACKAGE as P;
+
+    struct ScopedScriptedBrain {
+        responses: Mutex<Vec<Result<BrainDecision, BrainError>>>,
+    }
+    impl BrainProvider for ScopedScriptedBrain {
+        fn decide(
+            &self,
+            _req: &BrainRequest,
+            _cancel: &CancelSignal,
+            _expected_epoch: u64,
+        ) -> Result<BrainDecision, BrainError> {
+            self.responses.lock().unwrap().remove(0)
+        }
+        fn allowed_target_package(&self) -> Option<&'static str> {
+            Some(P)
+        }
+    }
+
+    // 1. Explicit open_app(dev.agentdroid.fixturetarget) allowed from launcher through verify_before_execute.
+    let s = SessionCore::with_provider(
+        SessionConfig::default(),
+        "offline".into(),
+        Arc::new(ScopedScriptedBrain {
+            responses: Mutex::new(vec![decision(RawToolCall::OpenApp {
+                package_name: P.to_string(),
+            })]),
+        }),
+    )
+    .unwrap();
+    s.start("launch".into()).unwrap();
+    let launcher = make_node(1, None, 5, 0, true, "com.android.launcher3", "Home", rect(0, 0, 320, 640), true);
+    let m1 = meta_for(5, 0, "com.android.launcher3", 1, 10_000);
+    let fid1 = ingest_with_provenance(&s, 1, 0, 1, 10_000).unwrap();
+    let StepOutcome::ExecuteAction { action_id, .. } =
+        s.step_with_meta(fid1, vec![launcher.clone()], m1.clone()).unwrap()
+    else {
+        panic!("expected OpenApp ExecuteAction");
+    };
+    assert!(s.verify_before_execute(action_id, vec![launcher], m1, 320, 640, 0, 0).is_ok());
+
+    // 2. open_app("com.other.app") rejected.
+    let s2 = SessionCore::with_provider(
+        SessionConfig::default(),
+        "offline".into(),
+        Arc::new(ScopedScriptedBrain {
+            responses: Mutex::new(vec![decision(RawToolCall::OpenApp {
+                package_name: "com.other.app".to_string(),
+            })]),
+        }),
+    )
+    .unwrap();
+    s2.start("launch other".into()).unwrap();
+    let fid2 = ingest_with_provenance(&s2, 2, 0, 1, 20_000).unwrap();
+    let fix = make_node(1, None, 1, 0, true, P, "Ok", rect(0, 0, 320, 640), true);
+    assert!(matches!(
+        s2.step_with_meta(fid2, vec![fix.clone()], meta_for(1, 0, P, 1, 20_000)),
+        Err(AgentError::SafetyBlocked { .. })
+    ));
+
+    // 3. TapNode planned in fixture target, switched to foreign package before verify_before_execute -> rejected!
+    let s3 = SessionCore::with_provider(
+        SessionConfig::default(),
+        "offline".into(),
+        Arc::new(ScopedScriptedBrain {
+            responses: Mutex::new(vec![decision(RawToolCall::TapNode {
+                node_id: "#1".to_string(),
+            })]),
+        }),
+    )
+    .unwrap();
+    s3.start("tap fixture".into()).unwrap();
+    let fid3 = ingest_with_provenance(&s3, 3, 0, 1, 30_000).unwrap();
+    let m3 = meta_for(1, 0, P, 1, 30_000);
+    let StepOutcome::ExecuteAction { action_id: tap_id, .. } =
+        s3.step_with_meta(fid3, vec![fix], m3).unwrap()
+    else {
+        panic!("expected TapNode ExecuteAction");
+    };
+    let foreign_btn = make_node(1, None, 9, 0, true, "com.other.app", "Ok", rect(0, 0, 320, 640), true);
+    assert!(matches!(
+        s3.verify_before_execute(tap_id, vec![foreign_btn], meta_for(9, 0, "com.other.app", 1, 30_000), 320, 640, 0, 0),
+        Err(AgentError::SafetyBlocked { .. })
+    ));
+}
+
+#[cfg(feature = "offline-test-provider")]
+#[test]
+fn r3_positive_offline_scroll_swipe_tap_and_confirm_inside_fixture_target() {
+    use agentdroid_core::brain::offline_fixture::{
+        OfflineFixtureBrain, OFFLINE_FIXTURE_TARGET_PACKAGE as P,
+    };
+
+    // 1. Clean fullscreen Scroll via OfflineFixtureBrain passes step AND verify_before_execute.
+    let s1 = SessionCore::with_provider(
+        SessionConfig::default(),
+        "offline".into(),
+        Arc::new(OfflineFixtureBrain::new()),
+    )
+    .unwrap();
+    s1.start("scroll".into()).unwrap();
+    let mut list = make_node(1, None, 1, 0, true, P, "Fixture list", rect(0, 0, 320, 640), false);
+    list.scrollable = true;
+    let m1 = meta_for(1, 0, P, 1, 10_000);
+    let f1 = ingest_with_provenance(&s1, 1, 0, 1, 10_000).unwrap();
+    let StepOutcome::ExecuteAction { action_id: scroll_id, .. } =
+        s1.step_with_meta(f1, vec![list.clone()], m1.clone()).unwrap()
+    else {
+        panic!("expected Scroll ExecuteAction");
+    };
+    assert!(s1.verify_before_execute(scroll_id, vec![list.clone()], m1.clone(), 320, 640, 0, 0).is_ok());
+
+    // HUD overlapping the same scroll trajectory STILL blocks!
+    let s_hud = SessionCore::with_provider(
+        SessionConfig::default(),
+        "offline".into(),
+        Arc::new(OfflineFixtureBrain::new()),
+    )
+    .unwrap();
+    s_hud.set_hud_bounds(Some(rect(140, 340, 180, 370)));
+    s_hud.start("scroll".into()).unwrap();
+    let f_hud = ingest_with_provenance(&s_hud, 2, 0, 1, 20_000).unwrap();
+    assert!(matches!(
+        s_hud.step_with_meta(f_hud, vec![list], meta_for(1, 0, P, 1, 20_000)),
+        Err(AgentError::SafetyBlocked { .. })
+    ));
+
+    // 2. Default Open profile TapNode passes cleanly.
+    let s2 = SessionCore::with_provider(
+        SessionConfig::default(),
+        "offline".into(),
+        Arc::new(OfflineFixtureBrain::new()),
+    )
+    .unwrap();
+    s2.start("Run offline fixture verification".into()).unwrap();
+    let profile = make_node(1, None, 1, 0, true, P, "Open profile", rect(20, 120, 300, 220), true);
+    let m2 = meta_for(1, 0, P, 1, 30_000);
+    let f2 = ingest_with_provenance(&s2, 3, 0, 1, 30_000).unwrap();
+    let StepOutcome::ExecuteAction { action_id: tap_id, .. } =
+        s2.step_with_meta(f2, vec![profile.clone()], m2.clone()).unwrap()
+    else {
+        panic!("expected TapNode ExecuteAction");
+    };
+    assert!(s2.verify_before_execute(tap_id, vec![profile], m2, 320, 640, 0, 0).is_ok());
+
+    // 3. Risky Delete Fixture Item triggers Confirm -> Approve -> verify_before_execute Ok.
+    let s3 = SessionCore::with_provider(
+        SessionConfig::default(),
+        "offline".into(),
+        Arc::new(OfflineFixtureBrain::new()),
+    )
+    .unwrap();
+    s3.start("confirm".into()).unwrap();
+    let del = make_node(1, None, 1, 0, true, P, "Delete Fixture Item", rect(20, 240, 300, 340), true);
+    let m3 = meta_for(1, 0, P, 1, 40_000);
+    let f3 = ingest_with_provenance(&s3, 4, 0, 1, 40_000).unwrap();
+    let StepOutcome::NeedsConfirmation { confirmation } =
+        s3.step_with_meta(f3, vec![del.clone()], m3.clone()).unwrap()
+    else {
+        panic!("expected NeedsConfirmation");
+    };
+    s3.refresh_snapshot_with_meta(vec![del.clone()], m3.clone());
+    let ResolveOutcome::Approved { action_id: del_id, .. } =
+        s3.resolve(confirmation.confirm_id, true).unwrap()
+    else {
+        panic!("expected Approved");
+    };
+    assert!(s3.verify_before_execute(del_id, vec![del], m3, 320, 640, 0, 0).is_ok());
 }

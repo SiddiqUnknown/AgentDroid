@@ -148,4 +148,8 @@ impl BrainProvider for OfflineFixtureBrain {
             req.step_index,
         ))
     }
+
+    fn allowed_target_package(&self) -> Option<&'static str> {
+        Some(OFFLINE_FIXTURE_TARGET_PACKAGE)
+    }
 }

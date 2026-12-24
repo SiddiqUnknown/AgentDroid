@@ -99,6 +99,77 @@ impl UiRect {
             && (self.right - other.right).abs() <= max_delta
             && (self.bottom - other.bottom).abs() <= max_delta
     }
+
+    /// Exact integer intersection test between a closed line segment `(x0, y0) -> (x1, y1)`
+    /// and this closed rectangle (zero floating-point rounding error).
+    pub fn intersects_segment(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+        if !self.is_valid_area() {
+            return false;
+        }
+        if x0.max(x1) < self.left
+            || x0.min(x1) > self.right
+            || y0.max(y1) < self.top
+            || y0.min(y1) > self.bottom
+        {
+            return false;
+        }
+        if self.contains_point(x0, y0) || self.contains_point(x1, y1) {
+            return true;
+        }
+        let ax = x0 as i64;
+        let ay = y0 as i64;
+        let bx = x1 as i64;
+        let by = y1 as i64;
+        let l = self.left as i64;
+        let t = self.top as i64;
+        let r = self.right as i64;
+        let b = self.bottom as i64;
+        segments_intersect(ax, ay, bx, by, l, t, r, t)
+            || segments_intersect(ax, ay, bx, by, r, t, r, b)
+            || segments_intersect(ax, ay, bx, by, r, b, l, b)
+            || segments_intersect(ax, ay, bx, by, l, b, l, t)
+    }
+}
+
+fn orient_i64(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i128 {
+    ((bx - ax) as i128) * ((cy - ay) as i128) - ((by - ay) as i128) * ((cx - ax) as i128)
+}
+
+fn point_on_segment_i64(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> bool {
+    px >= ax.min(bx) && px <= ax.max(bx) && py >= ay.min(by) && py <= ay.max(by)
+}
+
+fn segments_intersect(
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    cx: i64,
+    cy: i64,
+    dx: i64,
+    dy: i64,
+) -> bool {
+    let o1 = orient_i64(ax, ay, bx, by, cx, cy);
+    let o2 = orient_i64(ax, ay, bx, by, dx, dy);
+    let o3 = orient_i64(cx, cy, dx, dy, ax, ay);
+    let o4 = orient_i64(cx, cy, dx, dy, bx, by);
+
+    if ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)) {
+        return true;
+    }
+    if o1 == 0 && point_on_segment_i64(cx, cy, ax, ay, bx, by) {
+        return true;
+    }
+    if o2 == 0 && point_on_segment_i64(dx, dy, ax, ay, bx, by) {
+        return true;
+    }
+    if o3 == 0 && point_on_segment_i64(ax, ay, cx, cy, dx, dy) {
+        return true;
+    }
+    if o4 == 0 && point_on_segment_i64(bx, by, cx, cy, dx, dy) {
+        return true;
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -142,6 +213,8 @@ pub struct UiTreeMeta {
     pub protected_window_detected: bool,
     pub protected_window_reason: String,
     pub sensitive_overlay_rects: Vec<UiRect>,
+    pub active_window_bounds: Option<UiRect>,
+    pub foreign_window_rects: Vec<UiRect>,
     pub window_changed_during_capture: bool,
 }
 
@@ -161,6 +234,8 @@ impl Default for UiTreeMeta {
             protected_window_detected: false,
             protected_window_reason: String::new(),
             sensitive_overlay_rects: Vec::new(),
+            active_window_bounds: None,
+            foreign_window_rects: Vec::new(),
             window_changed_during_capture: false,
         }
     }
@@ -211,6 +286,7 @@ pub struct UiSnapshot {
     pub meta: UiTreeMeta,
     pub protected_reason: Option<String>,
     pub active_window_bounds: Option<UiRect>,
+    pub active_window_layer: i32,
     pub pruned: Vec<PrunedNode>,
     pub raw_nodes: Vec<RawUiNode>,
     pub sensitive_rects: Vec<UiRect>,
@@ -632,6 +708,7 @@ impl UiSnapshot {
         let mut sensitive_windows: HashSet<i32> = HashSet::new();
         let mut sensitive_parent_groups: HashSet<(i32, Option<u32>)> = HashSet::new();
         let mut active_window_bounds: Option<UiRect> = None;
+        let mut active_window_layer: i32 = 0;
         let mut visible_non_self_app_nodes = 0usize;
         let mut matched_active_app_nodes = 0usize;
 
@@ -655,6 +732,11 @@ impl UiSnapshot {
                     && node.display_id == meta.active_display_id
                     && !node.package_name.trim().is_empty()
                 {
+                    if matched_active_app_nodes == 0 {
+                        active_window_layer = node.window_layer;
+                    } else {
+                        active_window_layer = active_window_layer.max(node.window_layer);
+                    }
                     matched_active_app_nodes += 1;
                     active_window_bounds = Some(match active_window_bounds {
                         None => node.bounds,
@@ -843,13 +925,20 @@ impl UiSnapshot {
             tree_hash = fnv1a_update(tree_hash, &[flags]);
         }
 
+        // Prefer explicit verified active window bounds when provided by AccessibilityWindowInfo.
+        let resolved_active_bounds = meta
+            .active_window_bounds
+            .filter(UiRect::is_valid_area)
+            .or(active_window_bounds);
+
         Self {
             snapshot_id,
             self_package: self_package.to_string(),
             hud_bounds,
             meta,
             protected_reason,
-            active_window_bounds,
+            active_window_bounds: resolved_active_bounds,
+            active_window_layer,
             pruned,
             raw_nodes,
             sensitive_rects,

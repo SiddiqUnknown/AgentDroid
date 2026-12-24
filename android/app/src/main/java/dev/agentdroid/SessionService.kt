@@ -404,6 +404,18 @@ class SessionService : Service() {
                 override fun runSingleStep(): SessionLoopCoordinator.StepResult =
                     executeSingleStepOnWorker(controller)
 
+                override fun executeAndReportAction(
+                    actionId: String,
+                    payload: Any?,
+                    expectedGeomSeq: Long,
+                ): SessionLoopCoordinator.ExecutionResult {
+                    val p = payload as? PendingActionPayload
+                        ?: return SessionLoopCoordinator.ExecutionResult.FatalError("Missing action payload")
+                    val a11y = AgentAccessibilityService.current()
+                        ?: return SessionLoopCoordinator.ExecutionResult.FatalError("Accessibility Service disconnected")
+                    return executeAndReportOnWorker(controller, a11y, actionId, p.action, p.target, expectedGeomSeq)
+                }
+
                 override fun showConfirmationCardSync(
                     confirmId: String,
                     summary: String,
@@ -564,9 +576,10 @@ class SessionService : Service() {
         if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
 
         return when (outcome) {
-            is StepOutcome.ExecuteAction -> {
-                executeAndReport(controller, a11y, outcome.actionId, outcome.action, outcome.target)
-            }
+            is StepOutcome.ExecuteAction -> SessionLoopCoordinator.StepResult.ReadyToExecute(
+                actionId = outcome.actionId,
+                payload = PendingActionPayload(outcome.action, outcome.target),
+            )
             is StepOutcome.NeedsConfirmation -> SessionLoopCoordinator.StepResult.NeedsConfirmation(
                 confirmId = outcome.confirmation.confirmId,
                 summary = outcome.confirmation.summary,
@@ -578,6 +591,11 @@ class SessionService : Service() {
             is StepOutcome.Stopped -> SessionLoopCoordinator.StepResult.Stopped
         }
     }
+
+    private data class PendingActionPayload(
+        val action: AgentAction,
+        val target: ActionTargetBinding,
+    )
 
     private fun resolveConfirmationOnWorker(
         controller: SessionController,
@@ -618,34 +636,28 @@ class SessionService : Service() {
         }
 
         return when (res) {
-            is ResolveOutcome.Approved -> {
-                if (a11y == null) {
-                    SessionLoopCoordinator.ResolveResult.FatalError("Accessibility Service disconnected")
-                } else {
-                    when (val execRes = executeAndReport(controller, a11y, res.actionId, res.action, res.target)) {
-                        is SessionLoopCoordinator.StepResult.ActionCompletedContinue ->
-                            SessionLoopCoordinator.ResolveResult.ApprovedAndCompleted
-                        is SessionLoopCoordinator.StepResult.FatalError ->
-                            SessionLoopCoordinator.ResolveResult.FatalError(execRes.message)
-                        else -> SessionLoopCoordinator.ResolveResult.FatalError("Stopped")
-                    }
-                }
-            }
+            is ResolveOutcome.Approved -> SessionLoopCoordinator.ResolveResult.ApprovedReadyToExecute(
+                actionId = res.actionId,
+                payload = PendingActionPayload(res.action, res.target),
+            )
             is ResolveOutcome.Denied -> SessionLoopCoordinator.ResolveResult.Denied(expiredByTimer)
             is ResolveOutcome.RejectedStale -> SessionLoopCoordinator.ResolveResult.RejectedStale(res.reason)
         }
     }
 
-    private fun executeAndReport(
+    private fun executeAndReportOnWorker(
         controller: SessionController,
         a11y: AgentAccessibilityService,
         actionId: String,
         action: AgentAction,
         target: ActionTargetBinding,
-    ): SessionLoopCoordinator.StepResult {
-        if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
+        expectedGeomSeq: Long,
+    ): SessionLoopCoordinator.ExecutionResult {
+        if (!isCurrent(controller) || !controller.coordinator.isGenerationCurrent(expectedGeomSeq)) {
+            return SessionLoopCoordinator.ExecutionResult.AbortedStale
+        }
         if (!KeyStoreVault.isConsentGranted(this)) {
-            return SessionLoopCoordinator.StepResult.FatalError("Stopped: privacy consent revoked")
+            return SessionLoopCoordinator.ExecutionResult.FatalError("Stopped: privacy consent revoked")
         }
 
         val freshHud = controller.hud.refreshBoundsSync()
@@ -659,7 +671,9 @@ class SessionService : Service() {
             displayHeightPx = liveGeom.height,
             expectedDisplayId = liveGeom.displayId,
         )
-        if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
+        if (!isCurrent(controller) || !controller.coordinator.isGenerationCurrent(expectedGeomSeq)) {
+            return SessionLoopCoordinator.ExecutionResult.AbortedStale
+        }
 
         val preVerifyError: String? = if (!liveGeom.contentVisible || !liveGeom.geometryVerified) {
             "Capture geometry/visibility unverified before execution"
@@ -680,6 +694,29 @@ class SessionService : Service() {
             }
         }
 
+        val preDispatchGuard: () -> String? = {
+            val layout = a11y.peekLiveWindowLayout(expectedDisplayId = liveGeom.displayId)
+            val foreignAndOverlays = ArrayList<dev.agentdroid.uniffi.UiRect>(
+                layout.foreignWindowRects.size + liveTree.meta.sensitiveOverlayRects.size,
+            )
+            foreignAndOverlays.addAll(layout.foreignWindowRects)
+            foreignAndOverlays.addAll(liveTree.meta.sensitiveOverlayRects)
+            DispatchGuard.validateBeforeSideEffect(
+                action = action,
+                target = target,
+                stopped = controller.isStopped(),
+                sessionGenerationMatches = activeControllerRef.get() === controller,
+                coordinatorGenerationMatches = controller.coordinator.isGenerationCurrent(expectedGeomSeq),
+                consentGranted = KeyStoreVault.isConsentGranted(this),
+                liveGeometry = controller.screenCapture.currentGeometry(),
+                liveSignature = layout.signature,
+                activeWindowBounds = layout.activeWindowBounds,
+                foreignWindowAndOverlayRects = foreignAndOverlays,
+                hudBounds = controller.hud.currentBounds(),
+                requiredTargetPackage = SessionFactory.REQUIRED_TARGET_PACKAGE,
+            )
+        }
+
         val result = if (preVerifyError != null) {
             emitStatus("Blocked before execution: $preVerifyError")
             ActionExecutionResult(
@@ -687,18 +724,37 @@ class SessionService : Service() {
                 message = "Pre-execution live verification rejected action: $preVerifyError",
             )
         } else {
-            controller.hud.updateStatus("Acting...")
-            updateNotification(controller, "Acting...")
-            a11y.executeAction(action, target) { !isCurrent(controller) }
+            val guardError = preDispatchGuard()
+            if (guardError != null) {
+                emitStatus("Blocked at dispatch boundary: $guardError")
+                if (!isCurrent(controller) || !controller.coordinator.isGenerationCurrent(expectedGeomSeq)) {
+                    return SessionLoopCoordinator.ExecutionResult.AbortedStale
+                }
+                ActionExecutionResult(
+                    success = false,
+                    message = "Dispatch guard rejected action: $guardError",
+                )
+            } else {
+                controller.hud.updateStatus("Acting...")
+                updateNotification(controller, "Acting...")
+                a11y.executeAction(
+                    action = action,
+                    target = target,
+                    isCancelled = { !isCurrent(controller) || !controller.coordinator.isGenerationCurrent(expectedGeomSeq) },
+                    preDispatchGuard = preDispatchGuard,
+                )
+            }
         }
 
-        if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
+        if (!isCurrent(controller) || !controller.coordinator.isGenerationCurrent(expectedGeomSeq)) {
+            return SessionLoopCoordinator.ExecutionResult.AbortedStale
+        }
 
         return try {
             controller.session.report(actionId, result)
-            SessionLoopCoordinator.StepResult.ActionCompletedContinue
+            SessionLoopCoordinator.ExecutionResult.CompletedContinue
         } catch (e: Exception) {
-            SessionLoopCoordinator.StepResult.FatalError("Report error: ${e.message}")
+            SessionLoopCoordinator.ExecutionResult.FatalError("Report error: ${e.message}")
         }
     }
 

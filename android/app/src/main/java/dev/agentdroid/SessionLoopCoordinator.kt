@@ -13,8 +13,9 @@ import java.util.concurrent.atomic.AtomicReference
  *   Rust `AgentState::Paused` (`PauseOrigin.RUST_CORE_PAUSED`) so local HUD failures never
  *   invoke `session.resume()`.
  * - All UI/card/timer/state transitions serialized on a single worker thread.
- * - Stale HTTP outcomes invalidated whenever geometry/visibility changed during HTTP in-flight
- *   (including hiding/resolving any confirmation card returned by the stale HTTP call).
+ * - Planning/confirmation resolution is strictly separated from side-effect dispatch so
+ *   `geometryEventSeq` and `stopped` are ALWAYS checked immediately before ANY side effect runs
+ *   on both normal actions and post-Confirm paths.
  * - Monotonic geometry event generation + live geometry inspection so out-of-order
  *   `geometryReady=false` callbacks cannot stop an already-recovered session.
  * - Single-owner schedule token (`activeScheduleToken`) preventing double-release and
@@ -49,7 +50,7 @@ class SessionLoopCoordinator(
     }
 
     sealed class StepResult {
-        object ActionCompletedContinue : StepResult()
+        data class ReadyToExecute(val actionId: String, val payload: Any?) : StepResult()
         object SkipUnchanged : StepResult()
         object NoFrameYet : StepResult()
         data class LocalHudHandoffFailed(val reason: String) : StepResult()
@@ -66,10 +67,16 @@ class SessionLoopCoordinator(
     }
 
     sealed class ResolveResult {
-        object ApprovedAndCompleted : ResolveResult()
+        data class ApprovedReadyToExecute(val actionId: String, val payload: Any?) : ResolveResult()
         data class Denied(val expiredByTimer: Boolean) : ResolveResult()
         data class RejectedStale(val reason: String) : ResolveResult()
         data class FatalError(val message: String) : ResolveResult()
+    }
+
+    sealed class ExecutionResult {
+        object CompletedContinue : ExecutionResult()
+        object AbortedStale : ExecutionResult()
+        data class FatalError(val message: String) : ExecutionResult()
     }
 
     interface Port {
@@ -80,6 +87,7 @@ class SessionLoopCoordinator(
         fun readLiveGeometry(): LiveGeometry
         fun notifyCoreGeometryChanged(reason: String): CoreState
         fun runSingleStep(): StepResult
+        fun executeAndReportAction(actionId: String, payload: Any?, expectedGeomSeq: Long): ExecutionResult
         fun showConfirmationCardSync(confirmId: String, summary: String, reason: String): Boolean
         fun hideConfirmationCard()
         fun resolveConfirmation(confirmId: String, approved: Boolean, expiredByTimer: Boolean): ResolveResult
@@ -112,9 +120,20 @@ class SessionLoopCoordinator(
     var waitingForVisibility: Boolean = false
         private set
 
+    @Volatile
+    private var workerConfirmId: String? = null
+
+    @Volatile
+    private var activeConfirmGeomSeq: Long = -1L
+
     private var emptyFrameRetries: Int = 0
 
     fun isStopped(): Boolean = stopped.get()
+
+    fun currentGeometryGeneration(): Long = geometryEventSeq.get()
+
+    fun isGenerationCurrent(expectedGeomSeq: Long): Boolean =
+        !stopped.get() && geometryEventSeq.get() == expectedGeomSeq
 
     fun startInitialLoop(delayMs: Long = 300L) {
         if (stopped.get()) return
@@ -149,26 +168,46 @@ class SessionLoopCoordinator(
                 terminateOnWorker("Stopped: privacy consent revoked")
                 return@submitWorker
             }
-            if (!waitingForConfirm) {
-                // Already cancelled/invalidated by geometry change or stop.
+            val expectedSeq = activeConfirmGeomSeq
+            if (!waitingForConfirm ||
+                expectedSeq < 0L ||
+                workerConfirmId != confirmId ||
+                geometryEventSeq.get() != expectedSeq
+            ) {
+                // Stale click/timer callback after geometry change, consume, or stop.
                 return@submitWorker
             }
 
-            val geomSeqBefore = geometryEventSeq.get()
-            val res = port.resolveConfirmation(confirmId, approved, expiredByTimer)
             waitingForConfirm = false
+            workerConfirmId = null
+            activeConfirmGeomSeq = -1L
 
-            if (stopped.get()) return@submitWorker
-            if (geometryEventSeq.get() != geomSeqBefore) {
-                // Geometry changed while resolving; the queued geometry handler will recover.
+            val res = port.resolveConfirmation(confirmId, approved, expiredByTimer)
+
+            // Check generation & stop BEFORE dispatching any approved OS side effect!
+            if (stopped.get() || geometryEventSeq.get() != expectedSeq) {
                 return@submitWorker
             }
 
             when (res) {
-                is ResolveResult.ApprovedAndCompleted -> {
-                    port.updateHud("Listening")
-                    port.updateNotification("Listening · Tap Stop or Volume key to abort")
-                    scheduleNextStepOnWorker(400L)
+                is ResolveResult.ApprovedReadyToExecute -> {
+                    val exec = port.executeAndReportAction(
+                        res.actionId,
+                        res.payload,
+                        expectedGeomSeq = expectedSeq,
+                    )
+                    if (stopped.get() || geometryEventSeq.get() != expectedSeq) {
+                        return@submitWorker
+                    }
+                    when (exec) {
+                        is ExecutionResult.CompletedContinue -> {
+                            port.updateHud("Listening")
+                            port.updateNotification("Listening · Tap Stop or Volume key to abort")
+                            scheduleNextStepOnWorker(400L)
+                        }
+                        is ExecutionResult.AbortedStale -> Unit
+                        is ExecutionResult.FatalError -> terminateOnWorker(exec.message)
+                    }
                 }
                 is ResolveResult.Denied -> {
                     port.updateHud("Listening")
@@ -235,6 +274,8 @@ class SessionLoopCoordinator(
         if (!stopped.compareAndSet(false, true)) return
         cancelAllTimers()
         activeConfirmId.set(null)
+        workerConfirmId = null
+        activeConfirmGeomSeq = -1L
         activeScheduleToken.set(0L)
         waitingForConfirm = false
         waitingForVisibility = false
@@ -253,6 +294,8 @@ class SessionLoopCoordinator(
         // Always clear pending confirmation state on geometry transitions.
         cancelConfirmTimer()
         activeConfirmId.set(null)
+        workerConfirmId = null
+        activeConfirmGeomSeq = -1L
         waitingForConfirm = false
         port.hideConfirmationCard()
 
@@ -302,7 +345,6 @@ class SessionLoopCoordinator(
 
         val token = scheduleSeq.incrementAndGet()
         if (!activeScheduleToken.compareAndSet(0L, token)) {
-            // Exactly one step is already scheduled; never duplicate.
             return
         }
 
@@ -332,9 +374,6 @@ class SessionLoopCoordinator(
     }
 
     private fun executeScheduledTokenOnWorker(token: Long) {
-        // Only the single owner of `token` may release it, BEFORE running the step so a
-        // subsequent `scheduleNextStepOnWorker` inside `runOneStepOnWorker` acquires a fresh
-        // token that can never be clobbered by a `finally` block.
         if (!activeScheduleToken.compareAndSet(token, 0L)) {
             return
         }
@@ -371,7 +410,8 @@ class SessionLoopCoordinator(
         val result = port.runSingleStep()
         if (stopped.get()) return
 
-        // If geometry/visibility changed while HTTP/capture was in-flight, discard stale outcome!
+        // If geometry/visibility changed while HTTP/capture was in-flight, discard stale outcome
+        // BEFORE executing any side effect or displaying any confirmation card!
         if (geometryEventSeq.get() != geomSeqBeforeStep) {
             if (result is StepResult.NeedsConfirmation) {
                 port.hideConfirmationCard()
@@ -380,16 +420,29 @@ class SessionLoopCoordinator(
                 } catch (_: Exception) {
                 }
             }
-            // The queued `handleGeometryOnWorker` task owns recovery/scheduling next.
             return
         }
 
         when (result) {
-            is StepResult.ActionCompletedContinue -> {
+            is StepResult.ReadyToExecute -> {
                 emptyFrameRetries = 0
-                port.updateHud("Listening", showActionButton = false)
-                port.updateNotification("Listening · Tap Stop or Volume key to abort")
-                scheduleNextStepOnWorker(400L)
+                val exec = port.executeAndReportAction(
+                    result.actionId,
+                    result.payload,
+                    expectedGeomSeq = geomSeqBeforeStep,
+                )
+                if (stopped.get() || geometryEventSeq.get() != geomSeqBeforeStep) {
+                    return
+                }
+                when (exec) {
+                    is ExecutionResult.CompletedContinue -> {
+                        port.updateHud("Listening", showActionButton = false)
+                        port.updateNotification("Listening · Tap Stop or Volume key to abort")
+                        scheduleNextStepOnWorker(400L)
+                    }
+                    is ExecutionResult.AbortedStale -> Unit
+                    is ExecutionResult.FatalError -> terminateOnWorker(exec.message)
+                }
             }
             is StepResult.SkipUnchanged -> {
                 emptyFrameRetries = 0
@@ -405,7 +458,6 @@ class SessionLoopCoordinator(
                 scheduleNextStepOnWorker(250L)
             }
             is StepResult.LocalHudHandoffFailed -> {
-                // Local HUD failure only — Rust core is NOT paused, so show Retry (NOT Resume!).
                 emptyFrameRetries = 0
                 pauseOrigin = PauseOrigin.LOCAL_HUD_RETRY
                 port.updateHud("HUD Retry", showActionButton = true, actionButtonLabel = "Retry")
@@ -415,20 +467,27 @@ class SessionLoopCoordinator(
             is StepResult.NeedsConfirmation -> {
                 emptyFrameRetries = 0
                 waitingForConfirm = true
+                workerConfirmId = result.confirmId
+                activeConfirmGeomSeq = geomSeqBeforeStep
                 activeConfirmId.set(result.confirmId)
                 val displayed = port.showConfirmationCardSync(
                     result.confirmId,
                     result.summary,
                     result.reason,
                 )
-                if (!displayed) {
+                if (!displayed || geometryEventSeq.get() != geomSeqBeforeStep || stopped.get()) {
                     waitingForConfirm = false
+                    workerConfirmId = null
+                    activeConfirmGeomSeq = -1L
                     activeConfirmId.set(null)
+                    port.hideConfirmationCard()
                     try {
                         port.resolveConfirmation(result.confirmId, approved = false, expiredByTimer = false)
                     } catch (_: Exception) {
                     }
-                    terminateOnWorker("Stopped fail-closed: confirmation HUD could not be displayed")
+                    if (!displayed && !stopped.get() && geometryEventSeq.get() == geomSeqBeforeStep) {
+                        terminateOnWorker("Stopped fail-closed: confirmation HUD could not be displayed")
+                    }
                     return
                 }
                 scheduleConfirmTimeoutOnWorker(result.confirmId)

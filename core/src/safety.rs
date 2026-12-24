@@ -474,10 +474,132 @@ fn evaluate_gesture_trajectory(
         };
     }
 
+    // 1. Bind full gesture segment strictly inside the verified active target window.
+    if snapshot.meta.active_window_id < 0
+        || snapshot.meta.active_display_id < 0
+        || snapshot.meta.active_package.trim().is_empty()
+    {
+        return SafetyDecision::Block {
+            reason: format!("{verb} blocked: missing verified active target window metadata"),
+        };
+    }
+    if let Some(g) = geom {
+        if snapshot.meta.active_display_id != g.display_id {
+            return SafetyDecision::Block {
+                reason: format!(
+                    "{verb} blocked: active window displayId ({}) != display ({})",
+                    snapshot.meta.active_display_id, g.display_id
+                ),
+            };
+        }
+    }
+    let Some(win_bounds) = snapshot.active_window_bounds else {
+        return SafetyDecision::Block {
+            reason: format!("{verb} blocked: active target window bounds unavailable"),
+        };
+    };
+    if !win_bounds.contains_point(start_x, start_y) || !win_bounds.contains_point(end_x, end_y) {
+        return SafetyDecision::Block {
+            reason: format!(
+                "{verb} trajectory ({start_x},{start_y})->({end_x},{end_y}) leaves active target window bounds ({},{},{},{})",
+                win_bounds.left, win_bounds.top, win_bounds.right, win_bounds.bottom
+            ),
+        };
+    }
+
+    // 2. Exact segment intersection against HUD and self-package nodes (including between anchors).
+    if snapshot
+        .hud_bounds
+        .is_some_and(|hud| hud.intersects_segment(start_x, start_y, end_x, end_y))
+    {
+        return SafetyDecision::Block {
+            reason: format!("{verb} trajectory intersects AgentDroid HUD bounds"),
+        };
+    }
+    for node in &snapshot.raw_nodes {
+        if node.visible
+            && is_self_package(&node.package_name, &snapshot.self_package)
+            && node.bounds.intersects_segment(start_x, start_y, end_x, end_y)
+        {
+            return SafetyDecision::Block {
+                reason: format!(
+                    "{verb} trajectory intersects AgentDroid self window ({})",
+                    snapshot.self_package
+                ),
+            };
+        }
+    }
+
+    // 3. Exact segment intersection against foreign windows & overlays (including between anchors).
+    for ov in &snapshot.meta.sensitive_overlay_rects {
+        if ov.intersects_segment(start_x, start_y, end_x, end_y) {
+            return SafetyDecision::Block {
+                reason: format!(
+                    "{verb} trajectory intersects sensitive/system overlay ({},{},{},{})",
+                    ov.left, ov.top, ov.right, ov.bottom
+                ),
+            };
+        }
+    }
+    for fw in &snapshot.meta.foreign_window_rects {
+        if fw.intersects_segment(start_x, start_y, end_x, end_y) {
+            return SafetyDecision::Block {
+                reason: format!(
+                    "{verb} trajectory intersects foreign window ({},{},{},{})",
+                    fw.left, fw.top, fw.right, fw.bottom
+                ),
+            };
+        }
+    }
+    for node in &snapshot.raw_nodes {
+        if !node.visible || !node.bounds.is_valid_area() {
+            continue;
+        }
+        let same_target_win = node.window_kind == UiWindowKind::Application
+            && node.window_id == snapshot.meta.active_window_id
+            && node.display_id == snapshot.meta.active_display_id
+            && node
+                .package_name
+                .eq_ignore_ascii_case(&snapshot.meta.active_package);
+        if !same_target_win
+            && (node.window_kind != UiWindowKind::Application
+                || node.window_layer >= snapshot.active_window_layer)
+            && node.bounds.intersects_segment(start_x, start_y, end_x, end_y)
+        {
+            return SafetyDecision::Block {
+                reason: format!(
+                    "{verb} trajectory crosses foreign window/overlay `{}` (kind={:?}, win={})",
+                    node.package_name, node.window_kind, node.window_id
+                ),
+            };
+        }
+    }
+
+    let mid_x = start_x.saturating_add((end_x - start_x) / 2);
+    let mid_y = start_y.saturating_add((end_y - start_y) / 2);
     let points = sample_segment_points(start_x, start_y, end_x, end_y);
-    for &(px, py) in &points {
+    for &(px, py) in [(start_x, start_y), (mid_x, mid_y), (end_x, end_y)]
+        .iter()
+        .chain(points.iter())
+    {
         if let Some(reason) = check_self_or_hud_coords(px, py, snapshot) {
             return SafetyDecision::Block { reason };
+        }
+        if let Some(top) = snapshot.hit_test_raw(px, py).first().copied() {
+            if top.window_kind != UiWindowKind::Application
+                || top.window_id != snapshot.meta.active_window_id
+                || top.display_id != snapshot.meta.active_display_id
+                || !top
+                    .package_name
+                    .eq_ignore_ascii_case(&snapshot.meta.active_package)
+            {
+                return SafetyDecision::Block {
+                    reason: format!(
+                        "{verb} trajectory hits foreign window/overlay `{}` at ({px},{py})",
+                        top.package_name
+                    ),
+                };
+            }
         }
     }
 
@@ -1189,19 +1311,24 @@ pub fn verify_action_binding_against_live(
         };
     }
 
-    // 2. Verify live active window & package before resolving control identity.
-    if binding.window_id >= 0
-        && live_snapshot.meta.active_window_id >= 0
-        && live_snapshot.meta.active_window_id != binding.window_id
-    {
+    // 2. Verify live active window, display, and package strictly before resolving control identity.
+    if binding.window_id < 0 || live_snapshot.meta.active_window_id != binding.window_id {
         return Err(format!(
             "Active window changed before execution (expected {}, live {})",
             binding.window_id, live_snapshot.meta.active_window_id
         ));
     }
-    if !binding.package_name.is_empty()
-        && !live_snapshot.meta.active_package.is_empty()
-        && live_snapshot.meta.active_package != binding.package_name
+    if live_snapshot.meta.active_display_id != binding.display_id {
+        return Err(format!(
+            "Active display changed before execution (expected {}, live {})",
+            binding.display_id, live_snapshot.meta.active_display_id
+        ));
+    }
+    if binding.package_name.is_empty()
+        || !live_snapshot
+            .meta
+            .active_package
+            .eq_ignore_ascii_case(&binding.package_name)
     {
         return Err(format!(
             "Active package changed before execution (expected `{}`, live `{}`)",
@@ -1402,9 +1529,35 @@ pub fn verify_action_binding_against_live(
                 );
             }
 
-            // Re-validate all captured trajectory anchors (start, midpoint, end).
+            // Re-validate all captured trajectory anchors (start, midpoint, end) and their target ownership.
             for anchor in trajectory_anchors {
+                if anchor.window_id.is_some_and(|w| w != binding.window_id)
+                    || anchor.display_id.is_some_and(|d| d != binding.display_id)
+                    || anchor
+                        .package_name
+                        .as_deref()
+                        .is_some_and(|p| !p.eq_ignore_ascii_case(&binding.package_name))
+                {
+                    return Err(format!(
+                        "Swipe/Scroll trajectory anchor at ({}, {}) belongs to a foreign window/package",
+                        anchor.x, anchor.y
+                    ));
+                }
                 let live_hits = live_snapshot.hit_test_raw(anchor.x, anchor.y);
+                if let Some(top_hit) = live_hits.first().copied() {
+                    if top_hit.window_kind != UiWindowKind::Application
+                        || top_hit.window_id != binding.window_id
+                        || top_hit.display_id != binding.display_id
+                        || !top_hit
+                            .package_name
+                            .eq_ignore_ascii_case(&binding.package_name)
+                    {
+                        return Err(format!(
+                            "Swipe/Scroll trajectory hit foreign window/overlay `{}` at ({}, {})",
+                            top_hit.package_name, anchor.x, anchor.y
+                        ));
+                    }
+                }
                 if anchor.bounds.is_some() {
                     let Some(top_hit) = live_hits.first().copied() else {
                         return Err(format!(
@@ -1428,6 +1581,145 @@ pub fn verify_action_binding_against_live(
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+/// Enforces an optional strict target-package scope (used by the isolated offline test provider)
+/// across action planning, confirmation resolution, and live pre-execution verification.
+/// Allows explicit `open_app(allowed_pkg)` to launch the fixture target; all other UI/nav actions
+/// require the active window, binding, anchors, and entire gesture segment to stay strictly inside
+/// `allowed_pkg`.
+pub fn enforce_allowed_target_package(
+    action: &AgentAction,
+    snapshot: &UiSnapshot,
+    binding: Option<&ActionTargetBinding>,
+    anchors: Option<&[TrajectoryAnchor]>,
+    allowed_pkg: &str,
+) -> Result<(), String> {
+    match action {
+        AgentAction::Done { .. } | AgentAction::Wait { .. } => Ok(()),
+        AgentAction::OpenApp { package_name } => {
+            if package_name.eq_ignore_ascii_case(allowed_pkg) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Offline scope blocked open_app(`{package_name}`); only `{allowed_pkg}` is permitted"
+                ))
+            }
+        }
+        _ => {
+            if snapshot.meta.active_window_id < 0
+                || !snapshot.meta.active_package.eq_ignore_ascii_case(allowed_pkg)
+            {
+                return Err(format!(
+                    "Offline scope refused action on active package `{}` (restricted to `{allowed_pkg}`)",
+                    snapshot.meta.active_package
+                ));
+            }
+            if let Some(b) = binding {
+                if !b.package_name.eq_ignore_ascii_case(allowed_pkg)
+                    || b.window_id != snapshot.meta.active_window_id
+                    || b.display_id != snapshot.meta.active_display_id
+                {
+                    return Err(format!(
+                        "Offline scope rejected action binding outside `{allowed_pkg}` active window"
+                    ));
+                }
+            }
+            if let Some(ancs) = anchors {
+                for a in ancs {
+                    if a.package_name
+                        .as_deref()
+                        .is_some_and(|p| !p.eq_ignore_ascii_case(allowed_pkg))
+                        || a.window_id
+                            .is_some_and(|w| w != snapshot.meta.active_window_id)
+                    {
+                        return Err(format!(
+                            "Offline scope rejected trajectory anchor at ({}, {}) outside `{allowed_pkg}`",
+                            a.x, a.y
+                        ));
+                    }
+                }
+            }
+            match action {
+                AgentAction::Swipe {
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                    ..
+                }
+                | AgentAction::Scroll {
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                    ..
+                } => {
+                    let Some(win_bounds) = snapshot.active_window_bounds else {
+                        return Err(format!(
+                            "Offline scope blocked gesture: `{allowed_pkg}` window bounds missing"
+                        ));
+                    };
+                    if !win_bounds.contains_point(*start_x, *start_y)
+                        || !win_bounds.contains_point(*end_x, *end_y)
+                    {
+                        return Err(format!(
+                            "Offline scope blocked gesture exiting `{allowed_pkg}` window bounds"
+                        ));
+                    }
+                    for ov in &snapshot.meta.sensitive_overlay_rects {
+                        if ov.intersects_segment(*start_x, *start_y, *end_x, *end_y) {
+                            return Err(format!(
+                                "Offline scope blocked gesture intersecting overlay outside `{allowed_pkg}`"
+                            ));
+                        }
+                    }
+                    for fw in &snapshot.meta.foreign_window_rects {
+                        if fw.intersects_segment(*start_x, *start_y, *end_x, *end_y) {
+                            return Err(format!(
+                                "Offline scope blocked gesture intersecting foreign window outside `{allowed_pkg}`"
+                            ));
+                        }
+                    }
+                    for node in &snapshot.raw_nodes {
+                        if !node.visible || !node.bounds.is_valid_area() {
+                            continue;
+                        }
+                        if (!node.package_name.eq_ignore_ascii_case(allowed_pkg)
+                            || node.window_kind != UiWindowKind::Application)
+                            && (node.window_kind != UiWindowKind::Application
+                                || node.window_layer >= snapshot.active_window_layer)
+                            && node
+                                .bounds
+                                .intersects_segment(*start_x, *start_y, *end_x, *end_y)
+                        {
+                            return Err(format!(
+                                "Offline scope blocked gesture crossing `{}` outside `{allowed_pkg}`",
+                                node.package_name
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
+                AgentAction::Tap { x, y }
+                | AgentAction::LongPress { x, y, .. }
+                | AgentAction::TapNode { x, y, .. } => {
+                    if let Some(top) = snapshot.hit_test_raw(*x, *y).first().copied() {
+                        if top.window_kind != UiWindowKind::Application
+                            || !top.package_name.eq_ignore_ascii_case(allowed_pkg)
+                        {
+                            return Err(format!(
+                                "Offline scope blocked tap on `{}` outside `{allowed_pkg}`",
+                                top.package_name
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
     }
 }
 

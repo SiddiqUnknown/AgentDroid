@@ -10,13 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Deterministic JVM unit tests executing production `SessionLoopCoordinator` logic
- * across all 6 required R3 P1-3 scenarios:
- * 1. Out-of-order geometry events (stale geometryReady=false does not stop recovered session)
- * 2. Rotation / geometry change during HTTP in-flight (discards stale HTTP result & cleans card)
- * 3. Rotation / geometry change during WaitingConfirm (invalidates card/timer, schedules exactly 1 new step)
- * 4. Visibility lost -> recovered (bounded timer armed, cancelled on recovery, single step resumed)
- * 5. Local HUD handoff failure -> local Retry button (does NOT call Rust resume(), recovers cleanly)
- * 6. Stop (cancels timers/cards, prevents any further work or duplicate schedules)
+ * across all 8 scenarios (6 original R3 + 2 new pre-side-effect generation gate scenarios).
  */
 class SessionCoordinatorTest {
 
@@ -42,6 +36,7 @@ class SessionCoordinatorTest {
         val hudUpdates = CopyOnWriteArrayList<Triple<String, Boolean, String>>()
         val confirmShown = CopyOnWriteArrayList<String>()
         val confirmResolved = CopyOnWriteArrayList<Triple<String, Boolean, Boolean>>()
+        val sideEffectsExecuted = CopyOnWriteArrayList<Pair<String, Long>>()
         val hideConfirmCalls = AtomicInteger(0)
         val resumeCoreCalls = AtomicInteger(0)
         val geometryNotifyCalls = AtomicInteger(0)
@@ -55,10 +50,14 @@ class SessionCoordinatorTest {
         var showConfirmSucceeds: Boolean = true
         var resumeCoreSucceeds: Boolean = true
         var nextStepHandler: () -> SessionLoopCoordinator.StepResult = {
-            SessionLoopCoordinator.StepResult.ActionCompletedContinue
+            SessionLoopCoordinator.StepResult.ReadyToExecute("act-1", "payload")
         }
-        var resolveHandler: (String, Boolean, Boolean) -> SessionLoopCoordinator.ResolveResult = { _, approved, exp ->
-            if (approved) SessionLoopCoordinator.ResolveResult.ApprovedAndCompleted
+        var executeHandler: (String, Any?, Long) -> SessionLoopCoordinator.ExecutionResult = { id, _, seq ->
+            sideEffectsExecuted.add(id to seq)
+            SessionLoopCoordinator.ExecutionResult.CompletedContinue
+        }
+        var resolveHandler: (String, Boolean, Boolean) -> SessionLoopCoordinator.ResolveResult = { id, approved, exp ->
+            if (approved) SessionLoopCoordinator.ResolveResult.ApprovedReadyToExecute(id, "approved-payload")
             else SessionLoopCoordinator.ResolveResult.Denied(exp)
         }
 
@@ -86,6 +85,12 @@ class SessionCoordinatorTest {
             stepCalls.incrementAndGet()
             return nextStepHandler()
         }
+
+        override fun executeAndReportAction(
+            actionId: String,
+            payload: Any?,
+            expectedGeomSeq: Long,
+        ): SessionLoopCoordinator.ExecutionResult = executeHandler(actionId, payload, expectedGeomSeq)
 
         override fun showConfirmationCardSync(confirmId: String, summary: String, reason: String): Boolean {
             confirmShown.add(confirmId)
@@ -129,14 +134,11 @@ class SessionCoordinatorTest {
         fun activeTimers(): List<FakeTimer> = timers.filter { !it.cancelled && !it.fired }
     }
 
-    // 1. Out-of-order geometry events: stale unverified event followed by recovered live geometry
     @Test
     fun scenario1_outOfOrderGeometryEventsDoNotStopAlreadyRecoveredSession() {
         val port = TestPort()
         val coord = SessionLoopCoordinator(port)
 
-        // Two rapid geometry events arrive before worker drains:
-        // first was unverified (e.g. mid-rotation), second recovered live geometry to verified=true.
         port.liveGeometry = SessionLoopCoordinator.LiveGeometry(contentVisible = true, geometryVerified = true)
         coord.onGeometryOrVisibilityChanged("stale-unverified-mid-rotation")
         coord.onGeometryOrVisibilityChanged("recovered-verified-display")
@@ -145,19 +147,16 @@ class SessionCoordinatorTest {
 
         assertFalse("Session MUST NOT stop when latest live geometry is verified", coord.isStopped())
         assertEquals(0, port.terminalStops.size)
-        // Only the latest geometry event notifies Rust and schedules AT MOST ONE step timer.
         assertEquals(1, port.geometryNotifyCalls.get())
         assertEquals(1, port.activeTimers().size)
     }
 
-    // 2. Rotation during HTTP in-flight: stale NeedsConfirmation discarded and cleaned up
     @Test
     fun scenario2_rotationDuringHttpInFlightDiscardsStaleConfirmAndCleansCard() {
         val port = TestPort()
         val coord = SessionLoopCoordinator(port)
 
         port.nextStepHandler = {
-            // While HTTP step is in-flight, a display rotation event arrives!
             coord.onGeometryOrVisibilityChanged("rotated-during-http")
             SessionLoopCoordinator.StepResult.NeedsConfirmation(
                 confirmId = "stale-confirm-1",
@@ -170,16 +169,13 @@ class SessionCoordinatorTest {
         port.drainWorker()
 
         assertFalse(coord.isStopped())
-        assertFalse("Stale HTTP NeedsConfirmation MUST NOT leave coordinator in waitingForConfirm", coord.waitingForConfirm)
-        assertEquals("Stale confirm card MUST NOT be displayed", 0, port.confirmShown.size)
-        assertTrue(
-            "Stale confirm token returned by in-flight HTTP must be denied/cleaned up",
-            port.confirmResolved.any { it.first == "stale-confirm-1" && !it.second },
-        )
-        assertEquals("Exactly one recovery step timer should be scheduled", 1, port.activeTimers().size)
+        assertFalse(coord.waitingForConfirm)
+        assertEquals(0, port.confirmShown.size)
+        assertTrue(port.confirmResolved.any { it.first == "stale-confirm-1" && !it.second })
+        assertEquals(1, port.activeTimers().size)
+        assertEquals(0, port.sideEffectsExecuted.size)
     }
 
-    // 3. Rotation during WaitingConfirm: invalidates card/timer, rejects stale approve, schedules 1 step
     @Test
     fun scenario3_rotationDuringWaitingConfirmInvalidatesCardAndSchedulesExactlyOneStep() {
         val port = TestPort()
@@ -197,31 +193,27 @@ class SessionCoordinatorTest {
         port.drainWorker()
         assertTrue(coord.waitingForConfirm)
         assertEquals(listOf("confirm-rot-1"), port.confirmShown)
-        assertEquals(1, port.activeTimers().size) // Confirm TTL timer
+        assertEquals(1, port.activeTimers().size)
 
-        // Display rotates cleanly while WaitingConfirm
         coord.onGeometryOrVisibilityChanged("rotation-90")
         port.drainWorker()
 
         assertFalse(coord.waitingForConfirm)
         assertTrue(port.hideConfirmCalls.get() >= 1)
-        // Late user tap on stale confirmation MUST be ignored without calling resolve!
         coord.onConfirmationDecision("confirm-rot-1", approved = true)
         port.drainWorker()
         assertEquals(0, port.confirmResolved.size)
+        assertEquals(0, port.sideEffectsExecuted.size)
 
-        // Exactly ONE new step timer active (confirm TTL timer was cancelled).
         assertEquals(1, port.activeTimers().size)
         assertEquals(250L, port.activeTimers()[0].delayMs)
     }
 
-    // 4. Visibility lost -> recovered: bounded timer armed, cancelled on recovery, single step resumed
     @Test
     fun scenario4_visibilityLostThenRecoveredArmsTimerThenResumesSingleStep() {
         val port = TestPort()
         val coord = SessionLoopCoordinator(port, visibilityRecoveryTimeoutMs = 10_000L)
 
-        // Visibility becomes false
         port.liveGeometry = SessionLoopCoordinator.LiveGeometry(contentVisible = false, geometryVerified = false)
         coord.onGeometryOrVisibilityChanged("occluded")
         port.drainWorker()
@@ -231,18 +223,16 @@ class SessionCoordinatorTest {
         assertEquals(1, port.activeTimers().size)
         assertEquals(10_000L, port.activeTimers()[0].delayMs)
 
-        // Visibility returns and geometry is re-verified
         port.liveGeometry = SessionLoopCoordinator.LiveGeometry(contentVisible = true, geometryVerified = true)
         coord.onGeometryOrVisibilityChanged("visibility-restored")
         port.drainWorker()
 
         assertFalse(coord.waitingForVisibility)
         assertFalse(coord.isStopped())
-        assertEquals("Only the single recovery step timer should remain active", 1, port.activeTimers().size)
+        assertEquals(1, port.activeTimers().size)
         assertEquals(250L, port.activeTimers()[0].delayMs)
     }
 
-    // 5. Local HUD handoff failure -> local Retry button (NEVER calls Rust resume())
     @Test
     fun scenario5_localHudHandoffFailureUsesLocalRetryWithoutCallingRustResume() {
         val port = TestPort()
@@ -264,17 +254,15 @@ class SessionCoordinatorTest {
         assertEquals(SessionLoopCoordinator.PauseOrigin.LOCAL_HUD_RETRY, coord.pauseOrigin)
         assertFalse(coord.isStopped())
         val lastHud = port.hudUpdates.last()
-        assertTrue("Action button must be visible for local retry", lastHud.second)
+        assertTrue(lastHud.second)
         assertEquals("Retry", lastHud.third)
 
-        // User taps Retry button -> MUST NOT call Rust session.resume()!
         coord.onHudActionButtonPressed()
         port.drainWorker()
-        assertEquals("Local HUD retry MUST NOT call Rust session.resume()", 0, port.resumeCoreCalls.get())
+        assertEquals(0, port.resumeCoreCalls.get())
         assertEquals(SessionLoopCoordinator.PauseOrigin.NONE, coord.pauseOrigin)
         assertEquals(1, port.activeTimers().size)
 
-        // Fire the single scheduled retry timer -> completes cleanly!
         port.activeTimers()[0].fireIfActive()
         port.drainWorker()
         assertEquals(2, port.stepCalls.get())
@@ -282,39 +270,102 @@ class SessionCoordinatorTest {
         assertTrue(port.terminalStops.last().contains("completed after local retry"))
     }
 
-    // 6. Stop + no duplicate schedules under concurrent triggers
     @Test
     fun scenario6_stopAndSingleScheduleSlotPreventDuplicateLoops() {
         val port = TestPort()
         val coord = SessionLoopCoordinator(port)
 
-        // Attempt to start twice before timer fires -> strictly ONE schedule timer created!
         coord.startInitialLoop(delayMs = 300L)
         coord.startInitialLoop(delayMs = 300L)
         port.drainWorker()
-        assertEquals("Single-owner schedule slot must allow at most 1 active timer", 1, port.activeTimers().size)
+        assertEquals(1, port.activeTimers().size)
 
-        // Fire step 1 (ActionCompletedContinue schedules step 2 with 400ms timer).
         val t1 = port.activeTimers()[0]
         t1.fireIfActive()
         port.drainWorker()
         assertEquals(1, port.stepCalls.get())
+        assertEquals(1, port.sideEffectsExecuted.size)
         assertEquals(1, port.activeTimers().size)
         assertEquals(400L, port.activeTimers()[0].delayMs)
 
-        // Emergency Stop cancels active timer and ignores any further events/clicks.
         val t2 = port.activeTimers()[0]
         coord.requestStop("User tapped Stop")
         assertTrue(coord.isStopped())
-        assertTrue("Pending step timer must be cancelled on Stop", t2.cancelled)
+        assertTrue(t2.cancelled)
         assertEquals(0, port.activeTimers().size)
 
-        // Late timer fire or late geometry/resume callbacks after Stop execute ZERO steps.
         t2.fireIfActive()
         coord.onGeometryOrVisibilityChanged("late-rotation")
         coord.onHudActionButtonPressed()
         port.drainWorker()
         assertEquals(1, port.stepCalls.get())
+        assertEquals(1, port.sideEffectsExecuted.size)
         assertEquals(1, port.terminalStops.size)
+    }
+
+    @Test
+    fun scenario7_generationChangeBeforeSideEffectOnNormalActionBlocksExecution() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port)
+
+        port.nextStepHandler = {
+            // Simulate rotation/visibility event arriving right as runSingleStep returns ReadyToExecute.
+            coord.onGeometryOrVisibilityChanged("rotated-before-dispatch")
+            SessionLoopCoordinator.StepResult.ReadyToExecute("act-stale-normal", "payload")
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+
+        assertFalse(coord.isStopped())
+        assertEquals(
+            "Normal action MUST execute ZERO side effects when generation changed before dispatch",
+            0,
+            port.sideEffectsExecuted.size,
+        )
+        assertEquals(1, port.geometryNotifyCalls.get())
+        assertEquals(1, port.activeTimers().size)
+    }
+
+    @Test
+    fun scenario8_generationChangeAndStaleCallbackPostConfirmBlockSideEffects() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port)
+
+        port.nextStepHandler = {
+            SessionLoopCoordinator.StepResult.NeedsConfirmation(
+                confirmId = "cfm-live-1",
+                summary = "Delete Fixture Item",
+                reason = "Risky",
+            )
+        }
+        port.resolveHandler = { id, approved, exp ->
+            // Simulate rotation/visibility changing while Rust resolve() is running!
+            coord.onGeometryOrVisibilityChanged("rotated-during-resolve")
+            if (approved) SessionLoopCoordinator.ResolveResult.ApprovedReadyToExecute(id, "payload")
+            else SessionLoopCoordinator.ResolveResult.Denied(exp)
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+        assertTrue(coord.waitingForConfirm)
+
+        // Wrong/stale confirmId MUST be rejected before resolveConfirmation() is even invoked.
+        coord.onConfirmationDecision("cfm-old-wrong", approved = true)
+        port.drainWorker()
+        assertEquals(0, port.confirmResolved.size)
+        assertEquals(0, port.sideEffectsExecuted.size)
+
+        // Matching confirmId hits rotation during resolve -> ZERO side effects executed!
+        coord.onConfirmationDecision("cfm-live-1", approved = true)
+        port.drainWorker()
+        assertEquals(1, port.confirmResolved.size)
+        assertEquals(
+            "Approved confirmation MUST execute ZERO side effects when generation changed during resolve",
+            0,
+            port.sideEffectsExecuted.size,
+        )
+        assertEquals(1, port.geometryNotifyCalls.get())
+        assertEquals(1, port.activeTimers().size)
     }
 }

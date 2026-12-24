@@ -919,8 +919,13 @@ fn r1_p1_5_two_turn_wire_http_denied_pairing_and_test_api_key() {
 #[test]
 fn r1_p1_6_scroll_trajectory_and_typetext_strict_editable() {
     let hud = UiRect { left: 100, top: 100, right: 200, bottom: 200 };
-    let non_edit = make_node(1, None, "com.app", "Submit", UiRect { left: 10, top: 300, right: 200, bottom: 360 }, true);
-    let snap = UiSnapshot::build(1, vec![non_edit], DEFAULT_SELF_PACKAGE, Some(hud));
+    let container = RawUiNode {
+        class_name: "android.widget.FrameLayout".to_string(),
+        view_id: String::new(),
+        ..make_node(0, None, "com.app", "", UiRect { left: 0, top: 0, right: 300, bottom: 500 }, false)
+    };
+    let non_edit = make_node(1, Some(0), "com.app", "Submit", UiRect { left: 10, top: 300, right: 200, bottom: 360 }, true);
+    let snap = UiSnapshot::build(1, vec![container, non_edit], DEFAULT_SELF_PACKAGE, Some(hud));
 
     // Scroll trajectory crossing HUD -> HARD BLOCKED!
     let scroll_hud = AgentAction::Scroll {

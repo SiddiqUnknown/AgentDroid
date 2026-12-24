@@ -13,8 +13,8 @@ use crate::brain::{
 };
 use crate::frame::{self, ContentLuminanceAssessment, FrameGeometry, DEFAULT_JPEG_QUALITY};
 use crate::safety::{
-    build_action_target_binding, capture_trajectory_anchors, evaluate_action_with_geometry,
-    generate_confirm_id, verify_action_binding_against_live,
+    build_action_target_binding, capture_trajectory_anchors, enforce_allowed_target_package,
+    evaluate_action_with_geometry, generate_confirm_id, verify_action_binding_against_live,
     verify_pending_against_latest_with_geometry, ActionTargetBinding, ConfirmationRequest,
     PendingConfirmation, SafetyDecision, TargetFingerprint, TrajectoryAnchor,
     DEFAULT_CONFIRM_TTL_MS,
@@ -467,6 +467,20 @@ impl SessionCore {
                 inner.state = AgentState::Listening;
             }
         }
+        if let Some(pending_act) = inner.pending_action.take() {
+            push_history_turn(
+                &mut inner.history,
+                pending_act,
+                json!({
+                    "status": "cancelled_geometry_changed",
+                    "message": truncate_utf8_bytes(&reason, MAX_REPORT_MSG_BYTES)
+                }),
+            );
+            inner.pending_result_for_model = true;
+            if inner.state == AgentState::Acting {
+                inner.state = AgentState::Listening;
+            }
+        }
         inner.latest_geometry = None;
         inner.last_frame_hash = None;
         inner.last_tree_hash = None;
@@ -896,6 +910,48 @@ impl SessionCore {
         // `step_count` was already incremented atomically before calling the provider.
         let _ = cap_exhausted;
 
+        if let Some(allowed_pkg) = self.brain.allowed_target_package() {
+            if let Err(reason) = enforce_allowed_target_package(
+                &resolved_action,
+                &prepared.snapshot,
+                None,
+                None,
+                allowed_pkg,
+            ) {
+                let target_binding = build_action_target_binding(
+                    self.session_id,
+                    inner.epoch,
+                    &resolved_action,
+                    &prepared.snapshot,
+                    &prepared.frame.geometry,
+                    "blocked",
+                );
+                push_history_turn(
+                    &mut inner.history,
+                    PendingAction {
+                        action_id: String::new(),
+                        call_id: decision.call_id,
+                        tool_name: decision.tool_call.tool_name().to_string(),
+                        step_index: current_step,
+                        model_parts: decision.model_parts,
+                        thought_signature: decision.thought_signature,
+                        action: resolved_action,
+                        target_binding,
+                        trajectory_anchors: Vec::new(),
+                        confirmed_risk_category: None,
+                        confirmed_fingerprint: None,
+                    },
+                    json!({
+                        "status": "blocked_by_safety",
+                        "message": truncate_utf8_bytes(&reason, MAX_REPORT_MSG_BYTES)
+                    }),
+                );
+                inner.pending_result_for_model = true;
+                finish_error_state(&mut inner, &self.cancel, self.session_id, false);
+                return Err(AgentError::SafetyBlocked { msg: reason });
+            }
+        }
+
         match evaluate_action_with_geometry(
             &resolved_action,
             &prepared.snapshot,
@@ -1131,6 +1187,32 @@ impl SessionCore {
             });
         };
 
+        if let Some(allowed_pkg) = self.brain.allowed_target_package() {
+            if let Err(reason) = enforce_allowed_target_package(
+                &pending.action,
+                latest,
+                Some(&pending.target_binding),
+                None,
+                allowed_pkg,
+            ) {
+                if let Some(turn) = pending_turn {
+                    push_history_turn(
+                        &mut inner.history,
+                        turn,
+                        json!({
+                            "status": "rejected_stale",
+                            "message": truncate_utf8_bytes(&reason, MAX_REPORT_MSG_BYTES)
+                        }),
+                    );
+                    inner.pending_result_for_model = true;
+                }
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
+                inner.state = AgentState::Listening;
+                return Ok(ResolveOutcome::RejectedStale { reason });
+            }
+        }
+
         if let Err(reason) = verify_pending_against_latest_with_geometry(
             &pending,
             latest,
@@ -1237,7 +1319,20 @@ impl SessionCore {
             pending.confirmed_fingerprint.as_ref(),
             &live_snapshot,
             &live_geom,
-        );
+        )
+        .and_then(|()| {
+            if let Some(allowed_pkg) = self.brain.allowed_target_package() {
+                enforce_allowed_target_package(
+                    &pending.action,
+                    &live_snapshot,
+                    Some(&pending.target_binding),
+                    Some(&pending.trajectory_anchors),
+                    allowed_pkg,
+                )
+            } else {
+                Ok(())
+            }
+        });
         inner.latest_snapshot = Some(live_snapshot);
 
         verify_res.map_err(|msg| AgentError::SafetyBlocked { msg })

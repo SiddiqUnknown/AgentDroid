@@ -287,4 +287,10 @@ pub trait BrainProvider: Send + Sync {
         cancel: &CancelSignal,
         expected_epoch: u64,
     ) -> Result<BrainDecision, BrainError>;
+
+    /// Optional hard target-package restriction enforced across planning, confirmation, and
+    /// live pre-execution verification (used by the isolated offline test provider).
+    fn allowed_target_package(&self) -> Option<&'static str> {
+        None
+    }
 }

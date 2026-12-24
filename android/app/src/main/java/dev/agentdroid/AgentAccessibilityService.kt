@@ -20,6 +20,7 @@ import dev.agentdroid.uniffi.ActionTargetBinding
 import dev.agentdroid.uniffi.AgentAction
 import dev.agentdroid.uniffi.GlobalNavAction
 import dev.agentdroid.uniffi.RawUiNode
+import dev.agentdroid.uniffi.ScrollDirection
 import dev.agentdroid.uniffi.UiRect
 import dev.agentdroid.uniffi.UiTreeMeta
 import dev.agentdroid.uniffi.UiWindowKind
@@ -32,6 +33,12 @@ data class WindowSignature(
     val windowId: Int,
     val displayId: Int,
     val packageName: String,
+)
+
+data class LiveWindowLayout(
+    val signature: WindowSignature?,
+    val activeWindowBounds: UiRect?,
+    val foreignWindowRects: List<UiRect>,
 )
 
 data class CapturedTree(
@@ -140,6 +147,110 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Lightweight point-in-time snapshot of the verified active window signature, its screen
+     * bounds, and all non-self foreign/overlay window rects used right before every OS side effect.
+     */
+    fun peekLiveWindowLayout(expectedDisplayId: Int = Display.DEFAULT_DISPLAY): LiveWindowLayout {
+        val winList = try {
+            windows
+        } catch (_: Exception) {
+            null
+        }
+        if (winList.isNullOrEmpty()) {
+            return LiveWindowLayout(null, null, emptyList())
+        }
+
+        data class WinEntry(
+            val kind: UiWindowKind,
+            val id: Int,
+            val dispId: Int,
+            val layer: Int,
+            val rect: UiRect,
+            val isSelf: Boolean,
+        )
+
+        val entries = ArrayList<WinEntry>(winList.size)
+        var found: WindowSignature? = null
+        var activeBounds: UiRect? = null
+        var activeLayer = 0
+        var activeAppCount = 0
+
+        for (w in winList) {
+            try {
+                val kind = mapWindowKind(w.type)
+                val winId = w.id
+                val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    w.displayId
+                } else {
+                    Display.DEFAULT_DISPLAY
+                }
+                val layer = w.layer
+                val wr = Rect()
+                w.getBoundsInScreen(wr)
+                val uiRect = UiRect(wr.left, wr.top, wr.right, wr.bottom)
+                val root = try {
+                    w.root
+                } catch (_: Exception) {
+                    null
+                }
+                val pkg = try {
+                    root?.packageName?.toString().orEmpty().trim()
+                } finally {
+                    @Suppress("DEPRECATION")
+                    try {
+                        root?.recycle()
+                    } catch (_: Exception) {
+                    }
+                }
+                val isSelf = pkg.equals(packageName, ignoreCase = true)
+                if (wr.width() > 0 && wr.height() > 0) {
+                    entries.add(WinEntry(kind, winId, dispId, layer, uiRect, isSelf))
+                }
+                if (w.isActive && kind == UiWindowKind.APPLICATION) {
+                    activeAppCount += 1
+                    if (activeAppCount == 1 &&
+                        root != null &&
+                        winId >= 0 &&
+                        dispId == expectedDisplayId &&
+                        pkg.isNotEmpty() &&
+                        !isSelf
+                    ) {
+                        found = WindowSignature(windowId = winId, displayId = dispId, packageName = pkg)
+                        activeBounds = if (wr.width() > 0 && wr.height() > 0) uiRect else null
+                        activeLayer = layer
+                    } else {
+                        found = null
+                        activeBounds = null
+                    }
+                }
+            } finally {
+                @Suppress("DEPRECATION")
+                try {
+                    w.recycle()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        val activeId = if (activeAppCount == 1) found?.windowId ?: -1 else -1
+        val activeDisp = if (activeAppCount == 1) found?.displayId ?: -1 else -1
+        val foreign = ArrayList<UiRect>()
+        for (e in entries) {
+            if (e.isSelf) continue
+            val isForeign = e.kind != UiWindowKind.APPLICATION ||
+                (activeId >= 0 && e.id != activeId && (e.layer >= activeLayer || e.dispId != activeDisp))
+            if (isForeign) {
+                foreign.add(e.rect)
+            }
+        }
+        return if (activeAppCount == 1) {
+            LiveWindowLayout(found, activeBounds, foreign)
+        } else {
+            LiveWindowLayout(null, null, foreign)
+        }
+    }
+
+    /**
      * Captures ALL interactive windows (not just a truncated 240-node `rootInActiveWindow`) so
      * status bar, heads-up notifications, IME soft keyboard, credential/autofill overlays, and
      * multi-window layers are inspected, masked, or fail-closed paused cleanly.
@@ -151,6 +262,15 @@ class AgentAccessibilityService : AccessibilityService() {
     ): CapturedTree {
         val result = ArrayList<RawUiNode>(128)
         val sensitiveOverlayRects = ArrayList<UiRect>()
+        data class WindowRecord(
+            val kind: UiWindowKind,
+            val id: Int,
+            val dispId: Int,
+            val layer: Int,
+            val rect: UiRect,
+            val isSelf: Boolean,
+        )
+        val windowRecords = ArrayList<WindowRecord>()
         var nextIndex = 0u
         var treeTruncated = false
         var protectedWindowDetected = false
@@ -158,6 +278,8 @@ class AgentAccessibilityService : AccessibilityService() {
         var activeWindowId = -1
         var activeDisplayId = -1
         var activePackage = ""
+        var activeWindowBounds: UiRect? = null
+        var activeWindowLayer = 0
         var activeAppWindowCount = 0u
         var windowsInspected = 0u
 
@@ -217,12 +339,15 @@ class AgentAccessibilityService : AccessibilityService() {
                             activeWindowId = winId
                             activeDisplayId = dispId
                             activePackage = rootPkg
+                            activeWindowLayer = winLayer
+                            activeWindowBounds = if (wRect.width() > 0 && wRect.height() > 0) uiWinRect else null
                         } else {
                             // Ambiguous multiple active application windows -> fail closed.
                             windowEnumerationComplete = false
                             activeWindowId = -1
                             activeDisplayId = -1
                             activePackage = ""
+                            activeWindowBounds = null
                         }
                         if (root == null ||
                             winId < 0 ||
@@ -236,6 +361,11 @@ class AgentAccessibilityService : AccessibilityService() {
 
                     // Skip our own app/HUD window from protected detection; HUD bounds are masked separately.
                     val isSelfWin = rootPkg.equals(packageName, ignoreCase = true)
+                    if (wRect.width() > 0 && wRect.height() > 0) {
+                        windowRecords.add(
+                            WindowRecord(winKind, winId, dispId, winLayer, uiWinRect, isSelfWin),
+                        )
+                    }
 
                     if (!isSelfWin && wRect.width() > 0 && wRect.height() > 0) {
                         when (winKind) {
@@ -309,6 +439,17 @@ class AgentAccessibilityService : AccessibilityService() {
             windowEnumerationComplete = false
         }
 
+        val foreignWindowRects = ArrayList<UiRect>()
+        for (rec in windowRecords) {
+            if (rec.isSelf) continue
+            val isForeign = rec.kind != UiWindowKind.APPLICATION ||
+                (activeWindowId >= 0 && rec.id != activeWindowId &&
+                    (rec.layer >= activeWindowLayer || rec.dispId != activeDisplayId))
+            if (isForeign) {
+                foreignWindowRects.add(rec.rect)
+            }
+        }
+
         val meta = UiTreeMeta(
             activeWindowId = activeWindowId,
             activeDisplayId = activeDisplayId,
@@ -321,6 +462,8 @@ class AgentAccessibilityService : AccessibilityService() {
             protectedWindowDetected = protectedWindowDetected,
             protectedWindowReason = protectedWindowReason,
             sensitiveOverlayRects = sensitiveOverlayRects,
+            activeWindowBounds = activeWindowBounds,
+            foreignWindowRects = foreignWindowRects,
             windowChangedDuringCapture = false,
             frameGeneration = 0uL,
             frameTimestampNs = 0L,
@@ -436,18 +579,23 @@ class AgentAccessibilityService : AccessibilityService() {
         action: AgentAction,
         target: ActionTargetBinding,
         isCancelled: () -> Boolean,
+        preDispatchGuard: () -> String? = { null },
     ): ActionExecutionResult {
         if (isCancelled()) {
             return ActionExecutionResult(success = false, message = "Cancelled before execution")
         }
+        preDispatchGuard()?.let { reason ->
+            return ActionExecutionResult(success = false, message = "Blocked before dispatch: $reason")
+        }
         return when (action) {
-            is AgentAction.Tap -> dispatchPointGesture(action.x, action.y, 70L, isCancelled)
-            is AgentAction.TapNode -> executeTapNode(action, target, isCancelled)
+            is AgentAction.Tap -> dispatchPointGesture(action.x, action.y, 70L, isCancelled, preDispatchGuard)
+            is AgentAction.TapNode -> executeTapNode(action, target, isCancelled, preDispatchGuard)
             is AgentAction.LongPress -> dispatchPointGesture(
                 action.x,
                 action.y,
                 action.durationMs.toLong().coerceIn(400L, 3000L),
                 isCancelled,
+                preDispatchGuard,
             )
             is AgentAction.Swipe -> dispatchSwipeGesture(
                 action.startX,
@@ -456,33 +604,107 @@ class AgentAccessibilityService : AccessibilityService() {
                 action.endY,
                 action.durationMs.toLong().coerceIn(100L, 2000L),
                 isCancelled,
+                preDispatchGuard,
             )
-            // Scroll uses the exact pre-computed & Rust-validated trajectory without recomputing coordinates.
-            is AgentAction.Scroll -> dispatchSwipeGesture(
-                action.startX,
-                action.startY,
-                action.endX,
-                action.endY,
-                action.durationMs.toLong().coerceIn(100L, 2000L),
-                isCancelled,
-            )
-            is AgentAction.TypeText -> executeTypeText(action, target, isCancelled)
-            is AgentAction.GlobalAction -> executeGlobalAction(action.action, isCancelled)
-            is AgentAction.OpenApp -> executeOpenApp(action.packageName, isCancelled)
+            is AgentAction.Scroll -> executeScroll(action, target, isCancelled, preDispatchGuard)
+            is AgentAction.TypeText -> executeTypeText(action, target, isCancelled, preDispatchGuard)
+            is AgentAction.GlobalAction -> executeGlobalAction(action.action, isCancelled, preDispatchGuard)
+            is AgentAction.OpenApp -> executeOpenApp(action.packageName, isCancelled, preDispatchGuard)
             is AgentAction.Wait -> executeWait(action.durationMs.toLong(), isCancelled)
             is AgentAction.Done -> ActionExecutionResult(success = true, message = action.summary)
         }
     }
 
     /**
+     * Prefers direct `ACTION_SCROLL_FORWARD` / `ACTION_SCROLL_BACKWARD` on a bound live scrollable
+     * node inside the exact verified target window/package, falling back to the Rust-validated
+     * gesture trajectory with a final `preDispatchGuard()` right before `dispatchGesture`.
+     */
+    private fun executeScroll(
+        action: AgentAction.Scroll,
+        target: ActionTargetBinding,
+        isCancelled: () -> Boolean,
+        preDispatchGuard: () -> String?,
+    ): ActionExecutionResult {
+        val scrollActionId = when (action.direction) {
+            ScrollDirection.DOWN -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            ScrollDirection.UP -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            else -> 0
+        }
+        if (scrollActionId != 0 && target.windowId >= 0 && target.packageName.isNotEmpty()) {
+            val liveNode = findBoundLiveNode(target, requireEditable = false)
+            if (liveNode != null) {
+                var cur: AccessibilityNodeInfo? = liveNode
+                var depth = 0
+                while (cur != null && depth < 4) {
+                    try {
+                        val sameWin = cur.windowId == target.windowId
+                        val samePkg = cur.packageName?.toString().orEmpty()
+                            .equals(target.packageName, ignoreCase = true)
+                        val supportsScroll = cur.isScrollable ||
+                            cur.actionList.any { it.id == scrollActionId }
+                        if (sameWin && samePkg && supportsScroll && !isNodeLiveSensitive(cur)) {
+                            if (isCancelled()) {
+                                return ActionExecutionResult(success = false, message = "Cancelled before ACTION_SCROLL")
+                            }
+                            preDispatchGuard()?.let { reason ->
+                                return ActionExecutionResult(success = false, message = "Blocked before ACTION_SCROLL: $reason")
+                            }
+                            if (cur.performAction(scrollActionId)) {
+                                return ActionExecutionResult(
+                                    success = true,
+                                    message = "Performed direct ACTION_SCROLL (${action.direction})",
+                                )
+                            }
+                            break
+                        }
+                        val next = cur.parent
+                        @Suppress("DEPRECATION")
+                        try {
+                            cur.recycle()
+                        } catch (_: Exception) {
+                        }
+                        cur = next
+                        depth += 1
+                    } catch (_: Exception) {
+                        @Suppress("DEPRECATION")
+                        try {
+                            cur.recycle()
+                        } catch (_: Exception) {
+                        }
+                        cur = null
+                    }
+                }
+                if (cur != null) {
+                    @Suppress("DEPRECATION")
+                    try {
+                        cur.recycle()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        return dispatchSwipeGesture(
+            action.startX,
+            action.startY,
+            action.endX,
+            action.endY,
+            action.durationMs.toLong().coerceIn(100L, 2000L),
+            isCancelled,
+            preDispatchGuard,
+        )
+    }
+
+    /**
      * Executes TapNode via direct `ACTION_CLICK` on the live validated AccessibilityNodeInfo when
      * supported, falling back to coordinate gesture ONLY if the live node exists, does not support
-     * ACTION_CLICK, and still passes cancellation + bounds checks.
+     * ACTION_CLICK, and still passes cancellation, `preDispatchGuard()`, and bounds checks.
      */
     private fun executeTapNode(
         action: AgentAction.TapNode,
         target: ActionTargetBinding,
         isCancelled: () -> Boolean,
+        preDispatchGuard: () -> String?,
     ): ActionExecutionResult {
         if (isCancelled()) {
             return ActionExecutionResult(success = false, message = "Cancelled before tap_node")
@@ -507,6 +729,9 @@ class AgentAccessibilityService : AccessibilityService() {
             val supportsClick = liveNode.isClickable ||
                 liveNode.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
             if (supportsClick) {
+                preDispatchGuard()?.let { reason ->
+                    return ActionExecutionResult(success = false, message = "Blocked before ACTION_CLICK: $reason")
+                }
                 if (liveNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                     return ActionExecutionResult(
                         success = true,
@@ -526,6 +751,9 @@ class AgentAccessibilityService : AccessibilityService() {
                     if (sameWindow && samePkg && !isNodeLiveSensitive(parent) && parent.isClickable) {
                         if (isCancelled()) {
                             return ActionExecutionResult(success = false, message = "Cancelled before parent ACTION_CLICK")
+                        }
+                        preDispatchGuard()?.let { reason ->
+                            return ActionExecutionResult(success = false, message = "Blocked before parent ACTION_CLICK: $reason")
                         }
                         if (parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                             return ActionExecutionResult(
@@ -569,7 +797,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     message = "Live node bounds shifted away from validated coordinates",
                 )
             }
-            return dispatchPointGesture(action.x, action.y, 70L, isCancelled)
+            return dispatchPointGesture(action.x, action.y, 70L, isCancelled, preDispatchGuard)
         } finally {
             @Suppress("DEPRECATION")
             try {
@@ -584,6 +812,7 @@ class AgentAccessibilityService : AccessibilityService() {
         y: Int,
         durationMs: Long,
         isCancelled: () -> Boolean,
+        preDispatchGuard: () -> String?,
     ): ActionExecutionResult {
         if (isCancelled()) {
             return ActionExecutionResult(success = false, message = "Cancelled before gesture dispatch")
@@ -597,6 +826,7 @@ class AgentAccessibilityService : AccessibilityService() {
             GestureDescription.Builder().addStroke(stroke).build(),
             durationMs + 1500L,
             isCancelled,
+            preDispatchGuard,
         )
     }
 
@@ -607,6 +837,7 @@ class AgentAccessibilityService : AccessibilityService() {
         endY: Int,
         durationMs: Long,
         isCancelled: () -> Boolean,
+        preDispatchGuard: () -> String?,
     ): ActionExecutionResult {
         if (isCancelled()) {
             return ActionExecutionResult(success = false, message = "Cancelled before swipe dispatch")
@@ -623,6 +854,7 @@ class AgentAccessibilityService : AccessibilityService() {
             GestureDescription.Builder().addStroke(stroke).build(),
             durationMs + 1500L,
             isCancelled,
+            preDispatchGuard,
         )
     }
 
@@ -636,9 +868,13 @@ class AgentAccessibilityService : AccessibilityService() {
         gesture: GestureDescription,
         timeoutMs: Long,
         isCancelled: () -> Boolean,
+        preDispatchGuard: () -> String?,
     ): ActionExecutionResult {
         if (isCancelled()) {
             return ActionExecutionResult(success = false, message = "Cancelled before dispatchGesture")
+        }
+        preDispatchGuard()?.let { reason ->
+            return ActionExecutionResult(success = false, message = "Blocked before dispatchGesture: $reason")
         }
         val latch = CountDownLatch(1)
         val completed = AtomicBoolean(false)
@@ -707,6 +943,7 @@ class AgentAccessibilityService : AccessibilityService() {
         action: AgentAction.TypeText,
         target: ActionTargetBinding,
         isCancelled: () -> Boolean,
+        preDispatchGuard: () -> String?,
     ): ActionExecutionResult {
         if (action.sensitiveTarget) {
             return ActionExecutionResult(
@@ -735,6 +972,9 @@ class AgentAccessibilityService : AccessibilityService() {
             if (!liveTarget.isFocused) {
                 if (isCancelled()) {
                     return ActionExecutionResult(success = false, message = "Cancelled before focus")
+                }
+                preDispatchGuard()?.let { reason ->
+                    return ActionExecutionResult(success = false, message = "Blocked before focus: $reason")
                 }
                 val focused = liveTarget.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ||
                     liveTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -768,6 +1008,9 @@ class AgentAccessibilityService : AccessibilityService() {
 
             if (isCancelled()) {
                 return ActionExecutionResult(success = false, message = "Cancelled before ACTION_SET_TEXT")
+            }
+            preDispatchGuard()?.let { reason ->
+                return ActionExecutionResult(success = false, message = "Blocked before ACTION_SET_TEXT: $reason")
             }
 
             val args = Bundle().apply {
@@ -922,9 +1165,13 @@ class AgentAccessibilityService : AccessibilityService() {
     private fun executeGlobalAction(
         action: GlobalNavAction,
         isCancelled: () -> Boolean,
+        preDispatchGuard: () -> String?,
     ): ActionExecutionResult {
         if (isCancelled()) {
             return ActionExecutionResult(success = false, message = "Cancelled before global action")
+        }
+        preDispatchGuard()?.let { reason ->
+            return ActionExecutionResult(success = false, message = "Blocked before global action: $reason")
         }
         val code = when (action) {
             GlobalNavAction.BACK -> GLOBAL_ACTION_BACK
@@ -942,6 +1189,7 @@ class AgentAccessibilityService : AccessibilityService() {
     private fun executeOpenApp(
         targetPackage: String,
         isCancelled: () -> Boolean,
+        preDispatchGuard: () -> String?,
     ): ActionExecutionResult {
         if (isCancelled()) {
             return ActionExecutionResult(success = false, message = "Cancelled before open_app")
@@ -960,6 +1208,9 @@ class AgentAccessibilityService : AccessibilityService() {
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (isCancelled()) {
             return ActionExecutionResult(success = false, message = "Cancelled before startActivity")
+        }
+        preDispatchGuard()?.let { reason ->
+            return ActionExecutionResult(success = false, message = "Blocked before startActivity: $reason")
         }
         return try {
             startActivity(launch)
