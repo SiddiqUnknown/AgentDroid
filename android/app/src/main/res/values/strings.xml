@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AgentDroid</string>
+    <string name="accessibility_service_label">AgentDroid UI Controller</string>
+    <string name="accessibility_service_description">Reads visible UI nodes and performs taps, swipes, typing, and navigation only while an explicit AgentDroid session is active. Press Volume Up or Volume Down at any time for emergency stop.</string>
+    <string name="privacy_disclosure">When you tap Start, AgentDroid sends a downscaled screen JPEG (max 1280 px, with password/OTP fields masked), a pruned UI tree, and your command directly to Google Gemini (generativelanguage.googleapis.com) using your own API key. Protected FLAG_SECURE screens are paused automatically. No data is sent while idle.</string>
+    <string name="sideload_hint">Android 13/14 Sideload (Infinix Hot 50): If Accessibility is greyed out, open Settings &gt; Apps &gt; AgentDroid &gt; top-right menu &gt; Allow restricted settings, then enable AgentDroid UI Controller.</string>
+    <string name="consent_checkbox">I understand and consent to sending masked screen snapshots and UI text to Google Gemini during active sessions.</string>
+</resources>

@@ -1,0 +1,3 @@
+[crates.agentdroid_core.bindings.kotlin]
+package_name = "dev.agentdroid.uniffi"
+cdylib_name = "agentdroid_core"
