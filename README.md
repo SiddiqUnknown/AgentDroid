@@ -2,7 +2,7 @@
 
 **AgentDroid** (`dev.agentdroid`) is a lightweight Android 14 non-root screen-automation agent built with a Rust core (`core/`) and a pure-platform Kotlin + XML Android shell (`android/`, zero Compose/Material3/WebView/Electron), communicating directly with Google's Gemini REST `generateContent` API over `rustls`.
 
-> **Phase 1 Scope:** Text command -> Screen capture + Accessibility UI tree -> Gemini HTTP (`gemini-3.8-flash` default) -> Deterministic safety gate -> Accessibility gesture/action execution. Phase 2 features (microphone, audio, WebSocket live streaming) are intentionally excluded until Phase 1 is verified on a real device.
+> **Phase 1 Scope:** Text command -> Screen capture + multi-window Accessibility UI tree -> Gemini HTTP (`gemini-3.8-flash` default) -> Deterministic safety gate & live pre-execution verification -> Accessibility action/gesture execution. Phase 2 features (microphone, audio, WebSocket live streaming) are intentionally excluded until Phase 1 is verified on a real device.
 
 ---
 
@@ -11,6 +11,7 @@
 | Component | Pinned Version |
 |---|---|
 | Rust toolchain (`rust-toolchain.toml`) | `1.99.1` (`aarch64-linux-android` target) |
+| `cargo-ndk` | `4.1.2` |
 | UniFFI | `0.33.0` (`bindgen-cli` host-only feature) |
 | Android `minSdk` / `compileSdk` / `targetSdk` | `29` / `35` / `35` |
 | Android NDK | `27.2.12479018` |
@@ -34,17 +35,17 @@ export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
 ```bash
 # 1. Run Rust host unit & integration tests (uses local fixtures, zero real API keys)
 cd core
-cargo test --locked
+cargo test --locked -j 2
 
 # 2. Verify zero OpenSSL / native-tls dependencies
 cargo tree --locked | grep -E "openssl|native-tls" || echo "Clean: rustls + webpki-roots only"
 
 # 3. Build Android Debug APK (Gradle preBuild generates UniFFI Kotlin bindings & runs cargo-ndk arm64-v8a)
 cd ../android
-./gradlew assembleDebug
+./gradlew assembleDebug --no-daemon
 
 # Optional: include x86_64 emulator ABI alongside arm64-v8a
-./gradlew assembleDebug -PincludeX86_64=true
+./gradlew assembleDebug -PincludeX86_64=true --no-daemon
 ```
 
 Output artifacts:
@@ -57,80 +58,81 @@ Output artifacts:
 
 ```text
 Android App (dev.agentdroid, Kotlin + Platform XML)
- ├── MainActivity            Checklist, sideload hint, privacy consent, KeyStoreVault, Test API Key, Start/Stop
+ ├── MainActivity            FLAG_SECURE onboarding/API key window, consent revocation -> immediate Stop,
+ │                           Android 14 default-display MediaProjectionConfig, KeyStoreVault, Test API Key
  ├── KeyStoreVault           Android Keystore AES-256-GCM (IV + ciphertext, allowBackup=false)
- ├── SessionService          Foreground mediaProjection service, background step loop, non-blocking Stop
- ├── ScreenCapture           Single VirtualDisplay + ImageReader(maxImages=2), immediate image.close()
- ├── Hud                     XML overlay status pill + STOP + Confirm/Cancel (filterTouchesWhenObscured=true)
- ├── AgentAccessibilityService  Real Accessibility tree capture, dispatchGesture(latch), ACTION_SET_TEXT, Volume Stop
+ ├── SessionService          Foreground mediaProjection service, generation-isolated SessionController,
+ │                           frame<->tree correlation, pre-execution live verifyBeforeExecute gate,
+ │                           confirmation display proof + TTL timer, non-blocking Stop
+ ├── ScreenCapture           Single VirtualDisplay (resize + setSurface on rotation), ImageReader(maxImages=2),
+ │                           serialized Image/DirectByteBuffer JNI lock, strict visibility/geometry reporting
+ ├── Hud                     XML overlay status pill + STOP + Confirm/Cancel (filterTouchesWhenObscured=true,
+ │                           synchronous display verification & fresh bounds refresh)
+ ├── AgentAccessibilityService  Multi-window interactive tree capture, direct TapNode ACTION_CLICK,
+ │                              strict bound editable TypeText (no clipboard fallback), exact Rust Scroll path,
+ │                              per-side-effect cancel gates, Volume Up/Down emergency Stop
  └── NativeFrame (JNI) ──► Rust Core (agentdroid_core, cdylib + rlib)
                             ├── frame_jni.rs   Zero-clone DirectByteBuffer borrow + checked overflow validation
-                            ├── frame.rs       Single-slot frame, <=1280px downscale, FLAG_SECURE black detect,
+                            ├── frame.rs       Atomic (session_id, epoch, !stopped) frame store, <=1280px downscale,
+                            │                  interior content FLAG_SECURE detection, strict geometry check,
                             │                  sensitive-rect pixel masking before native Rust JPEG encode
-                            ├── tree.rs        Prune invisible/zero-area/redundant/self/HUD, #1/#2 IDs, redact secrets
-                            ├── safety.rs      Deterministic EN+ID risk rules, coord/ancestor/descendant hit-test,
-                            │                  self/HUD hard block, single-use confirm token + stale re-verification
-                            ├── session.rs     Epoch/generation non-blocking HTTP cancel, fast diff skip, loop detect
+                            ├── tree.rs        Multi-window pruning, cross-node OTP/code redaction, IME/System masking,
+                            │                  credential/truncated/window-swap fail-closed detection, byte budgets
+                            ├── safety.rs      Deterministic EN+ID risk rules, full gesture trajectory checks,
+                            │                  fail-closed untagged taps, trigger+ancestor+TTL Confirm binding,
+                            │                  live pre-execution re-validation
+                            ├── session.rs     Epoch/generation non-blocking HTTP cancel, off-mutex JPEG encode,
+                            │                  bounded static-screen flush, monotonic budgets, deterministic step cap
                             └── brain/gemini_http.rs  rustls(ring)+webpki-roots, strict host guard for x-goog-api-key,
-                                                      thoughtSignature multi-turn preservation, 10 strict typed tools
+                                                      cancellable DNS/TCP connect, wire functionCall/Response `id` +
+                                                      thoughtSignature preservation, strict 10-tool parser
 ```
 
 ### FFI Contract
-- **UniFFI (`dev.agentdroid.uniffi`)**: `Session(config, apiKey)`, `start(command)`, `step(frameId, nodes)`, `resolve(confirmId, approved)`, `report(actionId, result)`, `stop()`, `resume()`, `refreshSnapshot(nodes)`, `setHudBounds(bounds)`, plus standalone `testGeminiApiKey(apiKey, model, timeoutMs)` (never starts a session).
-- **Direct JNI (`dev.agentdroid.NativeFrame`)**: `ingest(directByteBuffer, width, height, rowStride, pixelStride)` and `ingestForSession(...)` synchronously borrow the `ImageReader` `DirectByteBuffer` without cloning the entire buffer and release immediately before `image.close()` and before any network I/O.
+- **UniFFI (`dev.agentdroid.uniffi`)**: `Session(config, apiKey)`, `sessionId()`, `currentEpoch()`, `start(command)`, `step(frameId, nodes, meta)`, `verifyBeforeExecute(...)`, `resolve(confirmId, approved)`, `report(actionId, result)`, `stop()`, `resume()`, `refreshSnapshot(nodes, meta)`, `notifyGeometryChanged(reason)`, `setHudBounds(bounds)`, plus standalone `testGeminiApiKey(apiKey, model, timeoutMs)`.
+- **Direct JNI (`dev.agentdroid.NativeFrame`)**: `ingest(...)` and `ingestForSession(...)` synchronously borrow the `ImageReader` `DirectByteBuffer` under `ScreenCapture`'s capture lock and validate `(session_id, session_epoch, !stopped)` atomically under the Rust frame store mutex before publishing.
 
 ---
 
-## Privacy & Security Guarantees
+## Privacy & Security Guarantees (Honest Scope)
 
-1. **Explicit Consent & No Silent Control:** Nothing is captured or transmitted while idle. Starting a session requires checking the explicit privacy disclosure consent box and granting fresh Android 14 `MediaProjection` permission.
-2. **Key Protection:** API keys are encrypted at rest with Android Keystore AES-256-GCM (`allowBackup="false"`, `fullBackupContent="false"`, empty `dataExtractionRules`), excluded from `savedInstanceState` and Intent extras, never logged, and `zeroize`d in Rust memory on `stop()` / `Drop`.
-3. **Host-Locked Credential Header:** `x-goog-api-key` is sent **only** over HTTPS (`rustls` + `webpki-roots`) to `https://generativelanguage.googleapis.com` (never in query parameters, never to third-party hosts).
-4. **Sensitive Screen & Field Protection:** Password/OTP/PIN nodes are redacted to `[REDACTED_SENSITIVE]` in the UI tree and painted black in pixel buffers *before* JPEG encoding. Attempts to type into password/OTP fields pause the session for manual entry (no clipboard for sensitive data). Black/`FLAG_SECURE` frames pause immediately without sending to Gemini or retry-looping.
-5. **Deterministic High-Risk Gate (English & Indonesian):** Controls matching payment, transfer, purchase, checkout, send, submit, delete, uninstall, or factory reset (`bayar`, `kirim`, `beli`, `hapus`, `copot`, `reset pabrik`, etc.)—including coordinate-bypass taps on parent/child containers—require local HUD confirmation. `confirm_id` is single-use, bound to `(session, epoch, snapshot, action)`, re-verified against the latest live UI snapshot, never exposed as a Gemini tool or Android Intent, and protected against occluded touches (`filterTouchesWhenObscured` + `FLAG_WINDOW_IS_OBSCURED` / `FLAG_WINDOW_IS_PARTIALLY_OBSCURED`).
-6. **Instant Non-Blocking Emergency Stop:** Tapping **STOP** (HUD, foreground notification, or MainActivity) or pressing hardware **Volume Up / Volume Down** interrupts any pending HTTP socket immediately via lock-free cancellation + `TcpStream::shutdown`, discards late responses, and clears all in-memory session state.
-
----
-
-## Real-Device Test Checklist (Infinix Hot 50 · Android 14 / HiOS · Non-Root Sideload)
-
-1. **Sideload APK** onto the test device (do not auto-install from CI/agent).
-2. **Allow Restricted Settings (Android 13/14 Sideload Requirement):**
-   - Open **Settings > Apps > AgentDroid**.
-   - Tap the **3-dot menu** (top-right) -> **Allow restricted settings** (authenticate with PIN/fingerprint).
-   - Open **Settings > Accessibility > AgentDroid UI Controller** -> enable.
-3. **Grant Overlay & Battery Exemption:**
-   - Tap **Allow** on *Overlay HUD (`SYSTEM_ALERT_WINDOW`)*.
-   - Tap **Exempt** on *Battery Optimization Exemption* (important on HiOS to keep foreground service alive).
-4. **Verify API Key Independently:**
-   - Enter your Gemini API key -> tap **Save Key** -> tap **Test API Key** (verify HTTP 200 without starting a session).
-5. **Run Smoke & Safety Verification:**
-   - Check the Privacy Consent box, enter a benign command (e.g., *"Open Settings and navigate to About Phone"*), tap **Start Session**, and select **Entire screen** in the Android 14 screen-sharing prompt.
-   - Verify `MainActivity` can be backgrounded/closed while the HUD & foreground service keep running.
-   - Verify tapping a risky EN/ID button (e.g., *"Hapus"* / *"Send"* / *"Bayar"*) shows the HUD Confirm/Cancel card and does **not** execute until Confirm is tapped.
-   - Open a `FLAG_SECURE` app (e.g., banking app / incognito tab) and confirm AgentDroid transitions cleanly to **Paused** without retrying.
-   - Press **Volume Down** or tap **STOP** while the HUD displays **Thinking...** and verify immediate abort.
+1. **Explicit Consent & Immediate Revocation:** Nothing is captured or transmitted while idle. Starting a session requires explicit privacy consent and a fresh Android 14 `MediaProjection` grant (default display). Unchecking the consent box immediately triggers session stop. `MainActivity` sets `WindowManager.LayoutParams.FLAG_SECURE` to protect onboarding and API key entry.
+2. **Key & In-Memory State Handling:** API keys are encrypted at rest with Android Keystore AES-256-GCM (`allowBackup="false"`, `fullBackupContent="false"`, empty `dataExtractionRules`), excluded from `savedInstanceState` and Intent extras, and never logged. On `stop()` / `Drop`, Rust explicitly `zeroize`s the `SessionInner` API key, command string, and owned frame pixel buffers and clears session history. **Honest limit:** transient JVM `String` instances (e.g., during key load/FFI handoff) and short-lived Rust serialization buffers remain managed by the JVM garbage collector / allocator until reclaimed or overwritten; AgentDroid does not claim absolute zeroing of all transient heap copies.
+3. **Host-Locked Credential Header:** `x-goog-api-key` is sent **only** over HTTPS (`rustls` + `webpki-roots`) to `https://generativelanguage.googleapis.com` (never in URL queries or third-party hosts).
+4. **Sensitive Screen, Overlay & Field Protection:** Password/OTP/PIN nodes—including cross-node/sibling verification codes—are redacted to `[REDACTED_SENSITIVE]` in the UI tree and masked black in pixel buffers *before* JPEG encoding. Soft keyboards (`TYPE_INPUT_METHOD`), status bar/heads-up notifications (`TYPE_SYSTEM`), and overlays are masked out of JPEG and omitted from the prompt. Credential/autofill/biometric/keyguard overlays, truncated/unverified trees, window switches during capture, and `FLAG_SECURE` content regions (even with bright system chrome) pause fail-closed without calling Gemini. `TypeText` targets only verified live editable non-sensitive fields via `ACTION_SET_TEXT` without clipboard fallback.
+5. **Deterministic High-Risk Gate & Live Pre-Execution Re-Validation:** Controls matching EN/ID payment, send/submit, or destructive keywords (and untagged/ambiguous targets or gesture trajectories crossing risky controls) require local HUD confirmation. Confirmations are single-use, bound to `(session, epoch, snapshot, triggering control identity, risk category, ancestor context, window/display/package, bounds, geometry)`, guarded by a monotonic TTL, and require verifiable HUD display. Every action (normal and confirmed) is re-validated against the live UI tree and display geometry immediately before OS dispatch.
+6. **Emergency Stop Semantics:** Tapping **STOP** (HUD, foreground notification, or `MainActivity`) or pressing hardware **Volume Up / Volume Down** immediately flips the per-session generation stop state, shuts down active HTTP sockets, marks the Rust frame store stopped, and blocks subsequent sub-actions and steps. **Honest limit:** once a gesture has already been accepted by Android's OS `AccessibilityService.dispatchGesture()` pipeline, the OS may still finish that in-flight touch stroke even after Stop is triggered; all subsequent actions and steps are aborted.
 
 ---
 
-## PSS Memory Measurement Procedure
+## Real-Device Verification Checklist (Infinix Hot 50 · Android 14 / HiOS · Non-Root Sideload)
 
-> **Status:** The **35–55 MB PSS** target is **unproven** until measured on a real target device (e.g., Infinix Hot 50 Android 14).
+> **Important:** Automated host tests and static APK verification do **not** prove runtime safety on physical hardware. Run every item below on the target Infinix Hot 50 (Android 14 / HiOS) using synthetic/test screens first before any real account usage.
 
-Measure process PSS with `adb` at three lifecycle points:
-
-```bash
-# 1. Idle (app launched, no active session)
-adb shell dumpsys meminfo dev.agentdroid | grep "TOTAL PSS"
-
-# 2. Active session (while Thinking / Acting with VirtualDisplay + HUD running)
-adb shell dumpsys meminfo dev.agentdroid | grep "TOTAL PSS"
-
-# 3. After Stop / Done (10 seconds after session stopped; verify frame & native buffers released)
-adb shell dumpsys meminfo dev.agentdroid | grep "TOTAL PSS"
-```
-
-Record `TOTAL PSS`, `Native Heap`, `Dalvik Heap`, and `Graphics` across all three snapshots.
+1. **Sideload & Onboarding (Restricted Settings):**
+   - Sideload `AgentDroid-debug.apk` manually (never auto-install from CI/agent).
+   - Verify `MainActivity` blocks screenshots/screen recording (`FLAG_SECURE`).
+   - Open **Settings > Apps > AgentDroid** -> 3-dot menu -> **Allow restricted settings** -> enable **Accessibility > AgentDroid UI Controller**.
+   - Grant **Display over other apps** and **Battery optimization exemption** (important on HiOS).
+   - Test **Save Key** -> **Test API Key** (verify HTTP 200 and candidate evidence in output, without starting a session).
+2. **Projection Modes, Rotation & Coordinate Mapping:**
+   - Start a session; verify Android 14 requests **Entire screen** (default display).
+   - Verify corner/center tap accuracy in portrait, landscape rotation, and split-screen (confirm rotation resizes cleanly without crashing `SecurityException` and cancels pending confirmation).
+   - Test revoking capture or triggering app-only/invisible content -> verify clean fail-closed pause/stop.
+3. **Live Target Binding & Confirmation Integrity:**
+   - Trigger a risky EN/ID button (*Delete / Hapus / Send / Kirim / Bayar*) -> verify HUD Confirm/Cancel card displays and blocks obscured touches.
+   - Switch Activity/window or swap button semantics while network is delayed or while Confirm card is open -> verify action is rejected as stale and does NOT execute on the new screen.
+   - Wait past the 30s Confirm TTL -> verify card dismisses and action expires safely.
+4. **Privacy Fixtures:**
+   - Open a test screen with password field + separate `"Verification code"` caption and sibling 6-digit OTP -> verify masked/paused behavior.
+   - Open a `FLAG_SECURE` Activity (e.g., incognito tab or banking login with bright status/nav bars) -> verify clean **Paused** state without retry loop.
+   - Open soft keyboard (IME), pull down notification shade, trigger heads-up notification, or open credential/autofill sheet -> verify masking or fail-closed pause.
+   - Uncheck Privacy Consent in `MainActivity` while a session is running -> verify immediate session termination.
+5. **Emergency Stop & Rapid Restart Stress:**
+   - Test Stop via HUD button, notification action, `MainActivity` Stop, and hardware **Volume Up / Volume Down** (verify HiOS delivers volume key events to `onKeyEvent`) during DNS/HTTP Thinking, Waiting Confirm, Wait, and active gesture.
+   - Perform rapid **Stop -> Start** cycles and rotation during capture ingest; check `logcat` for zero crashes, zero JNI exceptions, and zero cross-session HUD interference.
+6. **PSS Memory Measurement (Unproven Until Measured on Device):**
+   - Measure `adb shell dumpsys meminfo dev.agentdroid | grep "TOTAL PSS"` at **Idle**, **Active (Thinking/Acting)**, and **10s after Stop/Done** (record `TOTAL PSS`, `Native Heap`, `Dalvik Heap`, `Graphics`).
 
 ---
 

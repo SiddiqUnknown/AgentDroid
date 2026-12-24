@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use jpeg_encoder::{ColorType, Encoder};
 use thiserror::Error;
@@ -28,6 +28,8 @@ pub enum FrameError {
     BufferTooSmall { required: usize, actual: usize },
     #[error("no active session registered for frame ingest")]
     NoActiveSession,
+    #[error("session stopped or frame epoch stale")]
+    SessionStoppedOrStale,
     #[error("jpeg encoding failed: {0}")]
     EncodeFailed(String),
 }
@@ -41,6 +43,9 @@ pub struct FrameMetadata {
     pub content_top: i32,
     pub content_width: u32,
     pub content_height: u32,
+    pub content_visible: bool,
+    pub geometry_verified: bool,
+    pub display_id: i32,
 }
 
 impl FrameMetadata {
@@ -53,11 +58,14 @@ impl FrameMetadata {
             content_top: 0,
             content_width: width,
             content_height: height,
+            content_visible: true,
+            geometry_verified: true,
+            display_id: 0,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameGeometry {
     pub capture_width: u32,
     pub capture_height: u32,
@@ -65,30 +73,35 @@ pub struct FrameGeometry {
     pub encoded_height: u32,
     pub display_width: u32,
     pub display_height: u32,
+    pub display_id: i32,
     pub rotation_degrees: i32,
     pub content_left: i32,
     pub content_top: i32,
     pub content_width: u32,
     pub content_height: u32,
+    pub content_visible: bool,
+    pub geometry_verified: bool,
     pub single_app_cropped: bool,
+    pub geometry_reject_reason: Option<String>,
 }
 
 impl FrameGeometry {
-    pub fn encoded_to_display(&self, ex: i32, ey: i32) -> (i32, i32) {
-        let ew = self.encoded_width.max(1) as f64;
-        let eh = self.encoded_height.max(1) as f64;
-        let dw = self.display_width.max(1) as f64;
-        let dh = self.display_height.max(1) as f64;
+    pub fn display_rect(&self) -> UiRect {
+        UiRect {
+            left: 0,
+            top: 0,
+            right: self.display_width as i32,
+            bottom: self.display_height as i32,
+        }
+    }
 
-        let clamped_x = (ex.max(0) as f64).min(ew - 1.0);
-        let clamped_y = (ey.max(0) as f64).min(eh - 1.0);
-
-        let dx = ((clamped_x / ew) * dw).round() as i32;
-        let dy = ((clamped_y / eh) * dh).round() as i32;
-        (
-            dx.clamp(0, self.display_width.saturating_sub(1) as i32),
-            dy.clamp(0, self.display_height.saturating_sub(1) as i32),
-        )
+    pub fn is_in_display_bounds(&self, x: i32, y: i32) -> bool {
+        self.display_width > 0
+            && self.display_height > 0
+            && x >= 0
+            && y >= 0
+            && (x as u32) < self.display_width
+            && (y as u32) < self.display_height
     }
 
     pub fn display_rect_to_encoded(&self, rect: &UiRect) -> Option<(u32, u32, u32, u32)> {
@@ -183,35 +196,83 @@ pub fn compute_downscaled_dims(width: u32, height: u32, max_edge: u32) -> (u32, 
     (new_w, new_h)
 }
 
-fn detect_single_app_crop(width: u32, height: u32, meta: &FrameMetadata) -> bool {
+/// Strictly validates capture/display geometry without loose swapped-dimension heuristics.
+/// Returns `Some(reason)` when the frame represents single-app cropped, invisible, rotated-mismatched,
+/// or otherwise unverified capture geometry.
+pub fn validate_capture_geometry(width: u32, height: u32, meta: &FrameMetadata) -> Option<String> {
+    if !meta.content_visible {
+        return Some(
+            "Captured content is not visible (single-app/occluded MediaProjection). Pausing fail-closed."
+                .to_string(),
+        );
+    }
+    if !meta.geometry_verified {
+        return Some(
+            "Capture geometry is unverified; refusing to map coordinates until full default display is verified."
+                .to_string(),
+        );
+    }
+    if !matches!(meta.rotation_degrees, 0 | 90 | 180 | 270) {
+        return Some(format!(
+            "Unsupported display rotation {} degrees",
+            meta.rotation_degrees
+        ));
+    }
     if meta.display_width == 0 || meta.display_height == 0 {
-        return false;
+        return Some("Display dimensions missing or zero".to_string());
     }
-    // Explicit Android 14 MediaProjection.Callback onCapturedContentResize mismatch:
     if meta.content_left != 0 || meta.content_top != 0 {
-        return true;
+        return Some(format!(
+            "Non-zero capture content offset ({}, {}) indicates cropped/partial window share",
+            meta.content_left, meta.content_top
+        ));
     }
-    if meta.content_width > 0 && meta.content_height > 0 {
-        let dw = meta.display_width;
-        let dh = meta.display_height;
-        let same_orient = (meta.content_width == dw && meta.content_height == dh)
-            || (meta.content_width == dh && meta.content_height == dw);
-        if !same_orient {
-            let w_diff = (meta.content_width as i64 - dw as i64).abs();
-            let h_diff = (meta.content_height as i64 - dh as i64).abs();
-            // Allow minor system-bar inset delta (<8%), reject single-app partial window share.
-            if w_diff * 100 > (dw as i64) * 8 || h_diff * 100 > (dh as i64) * 8 {
-                return true;
-            }
+    if meta.content_width == 0 || meta.content_height == 0 {
+        return Some("Captured content dimensions missing or unverified".to_string());
+    }
+
+    let dw = meta.display_width;
+    let dh = meta.display_height;
+
+    // Strictly reject orientation mismatches (swapped width/height must NOT pass!).
+    if dw != dh {
+        let disp_landscape = dw > dh;
+        if width != height && (width > height) != disp_landscape {
+            return Some(format!(
+                "Capture orientation ({width}x{height}) does not match display ({dw}x{dh})"
+            ));
+        }
+        if meta.content_width != meta.content_height
+            && (meta.content_width > meta.content_height) != disp_landscape
+        {
+            return Some(format!(
+                "Captured content orientation ({}x{}) does not match display ({dw}x{dh})",
+                meta.content_width, meta.content_height
+            ));
         }
     }
-    // Also detect severe aspect-ratio divergence between capture and display.
+
+    // Require content size to match full display within tight 2% tolerance (no partial/single-app share).
+    let cw_diff = (meta.content_width as i64 - dw as i64).abs();
+    let ch_diff = (meta.content_height as i64 - dh as i64).abs();
+    if cw_diff * 100 > (dw as i64) * 2 || ch_diff * 100 > (dh as i64) * 2 {
+        return Some(format!(
+            "Captured content ({}x{}) differs from full display ({dw}x{dh}); single-app/partial share rejected",
+            meta.content_width, meta.content_height
+        ));
+    }
+
+    // Require captured surface aspect ratio to match display aspect ratio within 3%.
     let cap_ratio = width as f64 / height.max(1) as f64;
-    let disp_ratio = meta.display_width as f64 / meta.display_height.max(1) as f64;
-    let inv_disp_ratio = meta.display_height as f64 / meta.display_width.max(1) as f64;
-    let ratio_err = ((cap_ratio - disp_ratio).abs() / disp_ratio)
-        .min((cap_ratio - inv_disp_ratio).abs() / inv_disp_ratio);
-    ratio_err > 0.15
+    let disp_ratio = dw as f64 / dh.max(1) as f64;
+    let ratio_err = (cap_ratio - disp_ratio).abs() / disp_ratio;
+    if ratio_err > 0.03 {
+        return Some(format!(
+            "Capture aspect ratio ({width}x{height}) diverges from display ({dw}x{dh})"
+        ));
+    }
+
+    None
 }
 
 /// Processes a borrowed RGBA slice directly into a compact downscaled RGB8 frame.
@@ -241,9 +302,22 @@ pub fn ingest_rgba_slice(
     let dst_w = enc_w as usize;
     let dst_h = enc_h as usize;
 
+    // Exclude top/bottom system chrome bands (status bar + nav bar) and narrow side edges
+    // when checking whether the application content surface is pure black (FLAG_SECURE).
+    let content_y_start = (dst_h * 12) / 100;
+    let content_y_end = (dst_h * 88) / 100;
+    let content_x_start = (dst_w * 4) / 100;
+    let content_x_end = (dst_w * 96) / 100;
+    let check_interior = content_y_end > content_y_start && content_x_end > content_x_start;
+
     let mut non_black_pixels: usize = 0;
     let mut non_zero_alpha: usize = 0;
     let mut max_channel: u8 = 0;
+
+    let mut interior_total: usize = 0;
+    let mut interior_non_black: usize = 0;
+    let mut interior_max_channel: u8 = 0;
+
     let mut hash: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x100000001b3;
 
@@ -251,6 +325,7 @@ pub fn ingest_rgba_slice(
         let sy = (dy * src_h) / dst_h;
         let row_base = sy * rs;
         let dst_row_base = dy * dst_w * 3;
+        let in_y = check_interior && dy >= content_y_start && dy < content_y_end;
         for dx in 0..dst_w {
             let sx = (dx * src_w) / dst_w;
             let off = row_base + sx * ps;
@@ -275,9 +350,18 @@ pub fn ingest_rgba_slice(
                 non_zero_alpha += 1;
             }
 
+            if in_y && dx >= content_x_start && dx < content_x_end {
+                interior_total += 1;
+                if mx > interior_max_channel {
+                    interior_max_channel = mx;
+                }
+                if mx > 4 {
+                    interior_non_black += 1;
+                }
+            }
+
             // Sample every 4th pixel on every 4th row for fast perceptual diff hash.
             if (dx & 3) == 0 && (dy & 3) == 0 {
-                // Quantize slightly (top 6 bits) to ignore harmless 1-bit dithering jitter.
                 for c in [r >> 2, g >> 2, b >> 2] {
                     hash ^= c as u64;
                     hash = hash.wrapping_mul(FNV_PRIME);
@@ -288,15 +372,27 @@ pub fn ingest_rgba_slice(
 
     let is_empty_alpha = non_zero_alpha == 0;
     let non_black_ratio_thousandths = non_black_pixels.saturating_mul(1000) / total_pixels.max(1);
-    let is_black = max_channel <= 4 || non_black_ratio_thousandths < 2;
-    let is_black_or_secure = is_empty_alpha || is_black;
+    let is_whole_black = max_channel <= 4 || non_black_ratio_thousandths < 2;
+    let is_interior_black = interior_total > 0
+        && (interior_max_channel <= 4
+            || (interior_non_black.saturating_mul(1000) / interior_total) < 3);
+
+    let is_black_or_secure = is_empty_alpha || is_whole_black || is_interior_black;
     let black_reason = if is_empty_alpha {
         Some("Empty/transparent frame received (capture unavailable or protected)".to_string())
-    } else if is_black {
+    } else if is_whole_black {
         Some("Black or FLAG_SECURE protected screen detected".to_string())
+    } else if is_interior_black {
+        Some(
+            "Protected/black application content region detected (FLAG_SECURE with visible system chrome)"
+                .to_string(),
+        )
     } else {
         None
     };
+
+    let geometry_reject_reason = validate_capture_geometry(width, height, &meta);
+    let single_app_cropped = geometry_reject_reason.is_some();
 
     let display_width = if meta.display_width > 0 {
         meta.display_width
@@ -308,7 +404,6 @@ pub fn ingest_rgba_slice(
     } else {
         height
     };
-    let single_app_cropped = detect_single_app_crop(width, height, &meta);
 
     Ok(SessionFrame {
         frame_id,
@@ -319,20 +414,16 @@ pub fn ingest_rgba_slice(
             encoded_height: enc_h,
             display_width,
             display_height,
+            display_id: meta.display_id,
             rotation_degrees: meta.rotation_degrees,
             content_left: meta.content_left,
             content_top: meta.content_top,
-            content_width: if meta.content_width > 0 {
-                meta.content_width
-            } else {
-                display_width
-            },
-            content_height: if meta.content_height > 0 {
-                meta.content_height
-            } else {
-                display_height
-            },
+            content_width: meta.content_width,
+            content_height: meta.content_height,
+            content_visible: meta.content_visible,
+            geometry_verified: meta.geometry_verified,
             single_app_cropped,
+            geometry_reject_reason,
         },
         rgb_pixels: rgb,
         frame_hash: hash,
@@ -342,47 +433,109 @@ pub fn ingest_rgba_slice(
 }
 
 impl SessionFrame {
+    /// Checks whether a specific display rectangle (such as the active application window bounds)
+    /// is virtually pure black in the captured RGB pixels (indicating a FLAG_SECURE window).
+    pub fn is_display_region_black(&self, display_rect: &UiRect) -> bool {
+        let Some((l, t, r, b)) = self.geometry.display_rect_to_encoded(display_rect) else {
+            return false;
+        };
+        let w = self.geometry.encoded_width as usize;
+        // Inset slightly to avoid window borders/chrome at exact edges.
+        let rw = r.saturating_sub(l);
+        let rh = b.saturating_sub(t);
+        if rw < 16 || rh < 16 {
+            return false;
+        }
+        let x0 = l + (rw / 10);
+        let x1 = r - (rw / 10);
+        let y0 = t + (rh / 10);
+        let y1 = b - (rh / 10);
+        if x1 <= x0 || y1 <= y0 {
+            return false;
+        }
+
+        let mut total = 0usize;
+        let mut non_black = 0usize;
+        let mut max_ch = 0u8;
+        for y in y0..y1 {
+            let row = (y as usize) * w * 3;
+            for x in x0..x1 {
+                let idx = row + (x as usize) * 3;
+                if idx + 2 < self.rgb_pixels.len() {
+                    let mx = self.rgb_pixels[idx]
+                        .max(self.rgb_pixels[idx + 1])
+                        .max(self.rgb_pixels[idx + 2]);
+                    total += 1;
+                    if mx > max_ch {
+                        max_ch = mx;
+                    }
+                    if mx > 4 {
+                        non_black += 1;
+                    }
+                }
+            }
+        }
+        total > 0 && (max_ch <= 4 || (non_black.saturating_mul(1000) / total) < 3)
+    }
+
     /// Masks sensitive node rects and HUD bounds to solid black BEFORE JPEG encoding.
+    /// Avoids cloning `rgb_pixels` when no masks apply.
     pub fn encode_masked_jpeg(
         &self,
         sensitive_display_rects: &[UiRect],
         hud_bounds: Option<UiRect>,
         quality: u8,
     ) -> Result<Vec<u8>, FrameError> {
-        let mut work = self.rgb_pixels.clone();
-        let w = self.geometry.encoded_width as usize;
-
-        let mut rects_to_mask: Vec<UiRect> = sensitive_display_rects.to_vec();
-        if let Some(hud) = hud_bounds {
-            if hud.is_valid_area() {
-                rects_to_mask.push(hud);
+        let mut encoded_masks: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for rect in sensitive_display_rects {
+            if let Some(m) = self.geometry.display_rect_to_encoded(rect) {
+                encoded_masks.push(m);
             }
         }
-
-        for rect in &rects_to_mask {
-            if let Some((l, t, r, b)) = self.geometry.display_rect_to_encoded(rect) {
-                for y in t..b {
-                    let row_start = (y as usize) * w * 3;
-                    let start = row_start + (l as usize) * 3;
-                    let end = row_start + (r as usize) * 3;
-                    if end <= work.len() {
-                        work[start..end].fill(0);
-                    }
-                }
+        if let Some(hud) = hud_bounds {
+            if let Some(m) = self.geometry.display_rect_to_encoded(&hud) {
+                encoded_masks.push(m);
             }
         }
 
         let mut jpeg_bytes = Vec::with_capacity(32 * 1024);
         let encoder = Encoder::new(&mut jpeg_bytes, quality.clamp(30, 95));
-        encoder
+
+        if encoded_masks.is_empty() {
+            encoder
+                .encode(
+                    &self.rgb_pixels,
+                    self.geometry.encoded_width as u16,
+                    self.geometry.encoded_height as u16,
+                    ColorType::Rgb,
+                )
+                .map_err(|e| FrameError::EncodeFailed(e.to_string()))?;
+            return Ok(jpeg_bytes);
+        }
+
+        let mut work = self.rgb_pixels.clone();
+        let w = self.geometry.encoded_width as usize;
+        for (l, t, r, b) in encoded_masks {
+            for y in t..b {
+                let row_start = (y as usize) * w * 3;
+                let start = row_start + (l as usize) * 3;
+                let end = row_start + (r as usize) * 3;
+                if end <= work.len() {
+                    work[start..end].fill(0);
+                }
+            }
+        }
+
+        let res = encoder
             .encode(
                 &work,
                 self.geometry.encoded_width as u16,
                 self.geometry.encoded_height as u16,
                 ColorType::Rgb,
             )
-            .map_err(|e| FrameError::EncodeFailed(e.to_string()))?;
-
+            .map_err(|e| FrameError::EncodeFailed(e.to_string()));
+        work.fill(0);
+        res?;
         Ok(jpeg_bytes)
     }
 
@@ -410,9 +563,15 @@ impl SessionFrame {
     }
 }
 
+struct SessionSlot {
+    epoch: u64,
+    stopped: bool,
+    frame: Option<Arc<SessionFrame>>,
+}
+
 struct FrameStore {
-    /// Single-slot per session: inserting a new frame overwrites & drops the previous frame.
-    slots: HashMap<u64, SessionFrame>,
+    /// Per-session lifecycle & single-slot frame storage.
+    sessions: HashMap<u64, SessionSlot>,
 }
 
 static FRAME_STORE: OnceLock<Mutex<FrameStore>> = OnceLock::new();
@@ -422,21 +581,129 @@ static ACTIVE_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 fn store() -> &'static Mutex<FrameStore> {
     FRAME_STORE.get_or_init(|| {
         Mutex::new(FrameStore {
-            slots: HashMap::new(),
+            sessions: HashMap::new(),
         })
     })
 }
 
-pub fn set_active_session_id(session_id: u64) {
+pub fn register_session_epoch(session_id: u64, epoch: u64) {
+    let mut guard = store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.sessions.insert(
+        session_id,
+        SessionSlot {
+            epoch,
+            stopped: false,
+            frame: None,
+        },
+    );
     ACTIVE_SESSION_ID.store(session_id, Ordering::SeqCst);
+}
+
+pub fn mark_session_stopped(session_id: u64, new_epoch: u64) {
+    let mut guard = store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(slot) = guard.sessions.get_mut(&session_id) {
+        slot.stopped = true;
+        slot.epoch = new_epoch;
+        if let Some(frame_arc) = slot.frame.take() {
+            if let Ok(mut owned) = Arc::try_unwrap(frame_arc) {
+                owned.rgb_pixels.fill(0);
+                owned.rgb_pixels.clear();
+            }
+        }
+    } else {
+        guard.sessions.insert(
+            session_id,
+            SessionSlot {
+                epoch: new_epoch,
+                stopped: true,
+                frame: None,
+            },
+        );
+    }
+    let _ = ACTIVE_SESSION_ID.compare_exchange(session_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+pub fn unregister_session(session_id: u64) {
+    let mut guard = store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(mut slot) = guard.sessions.remove(&session_id) {
+        if let Some(frame_arc) = slot.frame.take() {
+            if let Ok(mut owned) = Arc::try_unwrap(frame_arc) {
+                owned.rgb_pixels.fill(0);
+                owned.rgb_pixels.clear();
+            }
+        }
+    }
+    let _ = ACTIVE_SESSION_ID.compare_exchange(session_id, 0, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 pub fn active_session_id() -> u64 {
     ACTIVE_SESSION_ID.load(Ordering::SeqCst)
 }
 
-pub fn clear_active_session_if_matches(session_id: u64) {
-    let _ = ACTIVE_SESSION_ID.compare_exchange(session_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+pub fn active_session_epoch(session_id: u64) -> Option<u64> {
+    let guard = store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .sessions
+        .get(&session_id)
+        .filter(|s| !s.stopped)
+        .map(|s| s.epoch)
+}
+
+/// Atomically validates `(session_id, expected_epoch, !stopped)` before downscaling and again
+/// under the frame store lock before publishing so late frames after `stop()` are always rejected.
+pub fn ingest_rgba_for_session_epoch(
+    session_id: u64,
+    expected_epoch: Option<u64>,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    row_stride: u32,
+    pixel_stride: u32,
+    meta: FrameMetadata,
+) -> Result<u64, FrameError> {
+    if session_id == 0 {
+        return Err(FrameError::NoActiveSession);
+    }
+
+    // Fast pre-check under lock to avoid wasting CPU downscaling for a stopped/stale session.
+    {
+        let guard = store()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(slot) = guard.sessions.get(&session_id) else {
+            return Err(FrameError::NoActiveSession);
+        };
+        if slot.stopped || expected_epoch.is_some_and(|e| slot.epoch != e) {
+            return Err(FrameError::SessionStoppedOrStale);
+        }
+    }
+
+    let frame_id = NEXT_FRAME_ID.fetch_add(1, Ordering::SeqCst);
+    let mut processed =
+        ingest_rgba_slice(frame_id, rgba, width, height, row_stride, pixel_stride, meta)?;
+
+    // Atomic publish check under the frame store mutex.
+    let mut guard = store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(slot) = guard.sessions.get_mut(&session_id) else {
+        processed.rgb_pixels.fill(0);
+        return Err(FrameError::NoActiveSession);
+    };
+    if slot.stopped || expected_epoch.is_some_and(|e| slot.epoch != e) {
+        processed.rgb_pixels.fill(0);
+        return Err(FrameError::SessionStoppedOrStale);
+    }
+    slot.frame = Some(Arc::new(processed));
+    Ok(frame_id)
 }
 
 pub fn ingest_rgba_for_session(
@@ -448,25 +715,27 @@ pub fn ingest_rgba_for_session(
     pixel_stride: u32,
     meta: FrameMetadata,
 ) -> Result<u64, FrameError> {
-    if session_id == 0 {
-        return Err(FrameError::NoActiveSession);
-    }
-    let frame_id = NEXT_FRAME_ID.fetch_add(1, Ordering::SeqCst);
-    let processed = ingest_rgba_slice(frame_id, rgba, width, height, row_stride, pixel_stride, meta)?;
-    let mut guard = store()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.slots.insert(session_id, processed);
-    Ok(frame_id)
+    ingest_rgba_for_session_epoch(
+        session_id,
+        None,
+        rgba,
+        width,
+        height,
+        row_stride,
+        pixel_stride,
+        meta,
+    )
 }
 
-pub fn get_session_frame(session_id: u64, expected_frame_id: u64) -> Option<SessionFrame> {
+pub fn get_session_frame(session_id: u64, expected_frame_id: u64) -> Option<Arc<SessionFrame>> {
     let guard = store()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard
-        .slots
+        .sessions
         .get(&session_id)
+        .filter(|slot| !slot.stopped)
+        .and_then(|slot| slot.frame.as_ref())
         .filter(|f| f.frame_id == expected_frame_id)
         .cloned()
 }
@@ -475,16 +744,22 @@ pub fn clear_session_frame(session_id: u64) {
     let mut guard = store()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(mut frame) = guard.slots.remove(&session_id) {
-        frame.rgb_pixels.fill(0);
-        frame.rgb_pixels.clear();
+    if let Some(slot) = guard.sessions.get_mut(&session_id) {
+        if let Some(frame_arc) = slot.frame.take() {
+            if let Ok(mut owned) = Arc::try_unwrap(frame_arc) {
+                owned.rgb_pixels.fill(0);
+                owned.rgb_pixels.clear();
+            }
+        }
     }
-    clear_active_session_if_matches(session_id);
 }
 
 pub fn has_session_frame(session_id: u64) -> bool {
     let guard = store()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.slots.contains_key(&session_id)
+    guard
+        .sessions
+        .get(&session_id)
+        .is_some_and(|slot| !slot.stopped && slot.frame.is_some())
 }

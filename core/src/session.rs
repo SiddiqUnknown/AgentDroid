@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use thiserror::Error;
@@ -13,16 +13,24 @@ use crate::brain::{
 };
 use crate::frame::{self, FrameGeometry, DEFAULT_JPEG_QUALITY};
 use crate::safety::{
-    evaluate_action, generate_confirm_id, verify_pending_against_latest, ConfirmationRequest,
-    PendingConfirmation, SafetyDecision,
+    build_action_target_binding, evaluate_action_with_geometry, generate_confirm_id,
+    verify_action_binding_against_live, verify_pending_against_latest_with_geometry,
+    ActionTargetBinding, ConfirmationRequest, PendingConfirmation, SafetyDecision,
+    TargetFingerprint, DEFAULT_CONFIRM_TTL_MS,
 };
 use crate::tree::{
-    is_raw_node_sensitive, RawUiNode, UiRect, UiSnapshot, DEFAULT_SELF_PACKAGE,
+    truncate_utf8_bytes, RawUiNode, UiRect, UiSnapshot, UiTreeMeta, DEFAULT_SELF_PACKAGE,
 };
 
 pub const DEFAULT_MAX_STEPS: u32 = 20;
 pub const DEFAULT_STEP_TIMEOUT_MS: u64 = 25_000;
+pub const DEFAULT_MAX_SESSION_DURATION_MS: u64 = 180_000;
 const MAX_HISTORY_TURNS: usize = 16;
+const MAX_HISTORY_BYTES: usize = 64 * 1024;
+const MAX_REPORT_MSG_BYTES: usize = 512;
+const MAX_CONSECUTIVE_UNREPORTED_SKIPS: u32 = 2;
+const MAX_TOTAL_IDLE_SKIPS: u32 = 24;
+const RESUME_STEP_EXTENSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SessionConfig {
@@ -31,6 +39,8 @@ pub struct SessionConfig {
     pub step_timeout_ms: u64,
     pub app_package: String,
     pub consent_granted: bool,
+    pub confirm_ttl_ms: u64,
+    pub max_session_duration_ms: u64,
 }
 
 impl Default for SessionConfig {
@@ -41,6 +51,8 @@ impl Default for SessionConfig {
             step_timeout_ms: DEFAULT_STEP_TIMEOUT_MS,
             app_package: DEFAULT_SELF_PACKAGE.to_string(),
             consent_granted: true,
+            confirm_ttl_ms: DEFAULT_CONFIRM_TTL_MS,
+            max_session_duration_ms: DEFAULT_MAX_SESSION_DURATION_MS,
         }
     }
 }
@@ -61,6 +73,7 @@ pub enum StepOutcome {
     ExecuteAction {
         action_id: String,
         action: AgentAction,
+        target: ActionTargetBinding,
     },
     NeedsConfirmation {
         confirmation: ConfirmationRequest,
@@ -82,6 +95,7 @@ pub enum ResolveOutcome {
     Approved {
         action_id: String,
         action: AgentAction,
+        target: ActionTargetBinding,
     },
     Denied,
     RejectedStale {
@@ -128,10 +142,15 @@ pub enum AgentError {
 #[derive(Debug, Clone)]
 struct PendingAction {
     action_id: String,
+    call_id: Option<String>,
     tool_name: String,
     step_index: u32,
     model_parts: Vec<serde_json::Value>,
     thought_signature: Option<String>,
+    action: AgentAction,
+    target_binding: ActionTargetBinding,
+    confirmed_risk_category: Option<String>,
+    confirmed_fingerprint: Option<TargetFingerprint>,
 }
 
 struct SessionInner {
@@ -141,11 +160,19 @@ struct SessionInner {
     epoch: u64,
     command: String,
     step_count: u32,
+    step_budget: u32,
+    resume_extensions_left: u32,
+    paused_at_step_limit: bool,
+    session_started_at: Option<Instant>,
+    consecutive_skips: u32,
+    total_idle_skips: u32,
+    pending_result_for_model: bool,
     next_snapshot_id: u64,
     next_action_seq: u64,
     hud_bounds: Option<UiRect>,
     last_frame_hash: Option<u64>,
     last_tree_hash: Option<u64>,
+    latest_geometry: Option<FrameGeometry>,
     latest_snapshot: Option<UiSnapshot>,
     pending_confirm: Option<PendingConfirmation>,
     pending_confirm_turn: Option<PendingAction>,
@@ -155,7 +182,7 @@ struct SessionInner {
 }
 
 impl SessionInner {
-    fn purge_sensitive_state(&mut self, session_id: u64) {
+    fn purge_sensitive_state(&mut self, session_id: u64, new_epoch: u64) {
         self.api_key.zeroize();
         self.command.zeroize();
         self.command.clear();
@@ -163,11 +190,21 @@ impl SessionInner {
         self.pending_confirm_turn = None;
         self.pending_action = None;
         self.latest_snapshot = None;
+        self.latest_geometry = None;
         self.history.clear();
         self.recent_action_keys.clear();
         self.last_frame_hash = None;
         self.last_tree_hash = None;
-        frame::clear_session_frame(session_id);
+        self.pending_result_for_model = false;
+        self.consecutive_skips = 0;
+        self.paused_at_step_limit = false;
+        frame::mark_session_stopped(session_id, new_epoch);
+    }
+
+    fn is_session_budget_expired(&self) -> bool {
+        self.session_started_at.is_some_and(|start| {
+            start.elapsed() >= Duration::from_millis(self.config.max_session_duration_ms)
+        })
     }
 }
 
@@ -182,12 +219,12 @@ pub struct SessionCore {
 
 impl Drop for SessionCore {
     fn drop(&mut self) {
-        self.cancel.cancel_and_interrupt();
+        let new_epoch = self.cancel.cancel_and_interrupt();
+        frame::mark_session_stopped(self.session_id, new_epoch);
         if let Ok(mut guard) = self.inner.lock() {
-            guard.purge_sensitive_state(self.session_id);
-        } else {
-            frame::clear_session_frame(self.session_id);
+            guard.purge_sensitive_state(self.session_id, new_epoch);
         }
+        frame::unregister_session(self.session_id);
     }
 }
 
@@ -224,6 +261,14 @@ impl SessionCore {
             config.step_timeout_ms = DEFAULT_STEP_TIMEOUT_MS;
         }
         config.step_timeout_ms = config.step_timeout_ms.clamp(200, 120_000);
+        if config.confirm_ttl_ms == 0 {
+            config.confirm_ttl_ms = DEFAULT_CONFIRM_TTL_MS;
+        }
+        config.confirm_ttl_ms = config.confirm_ttl_ms.clamp(20, 120_000);
+        if config.max_session_duration_ms == 0 {
+            config.max_session_duration_ms = DEFAULT_MAX_SESSION_DURATION_MS;
+        }
+        config.max_session_duration_ms = config.max_session_duration_ms.clamp(50, 1_800_000);
         if config.app_package.trim().is_empty() {
             config.app_package = DEFAULT_SELF_PACKAGE.to_string();
         }
@@ -231,6 +276,7 @@ impl SessionCore {
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
         let cancel = Arc::new(CancelSignal::new());
         let epoch = cancel.current_epoch();
+        let initial_budget = config.max_steps;
 
         Ok(Self {
             session_id,
@@ -243,11 +289,19 @@ impl SessionCore {
                 epoch,
                 command: String::new(),
                 step_count: 0,
+                step_budget: initial_budget,
+                resume_extensions_left: 1,
+                paused_at_step_limit: false,
+                session_started_at: None,
+                consecutive_skips: 0,
+                total_idle_skips: 0,
+                pending_result_for_model: false,
                 next_snapshot_id: 1,
                 next_action_seq: 1,
                 hud_bounds: None,
                 last_frame_hash: None,
                 last_tree_hash: None,
+                latest_geometry: None,
                 latest_snapshot: None,
                 pending_confirm: None,
                 pending_confirm_turn: None,
@@ -260,6 +314,10 @@ impl SessionCore {
 
     pub fn session_id(&self) -> u64 {
         self.session_id
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.cancel.current_epoch()
     }
 
     pub fn state(&self) -> AgentState {
@@ -276,7 +334,7 @@ impl SessionCore {
     }
 
     pub fn start(&self, command: String) -> Result<AgentState, AgentError> {
-        let trimmed = command.trim().to_string();
+        let trimmed = truncate_utf8_bytes(command.trim(), 512);
         if trimmed.is_empty() {
             return Err(AgentError::InvalidConfig {
                 msg: "command must not be empty".to_string(),
@@ -297,15 +355,23 @@ impl SessionCore {
         inner.epoch = new_epoch;
         inner.command = trimmed;
         inner.step_count = 0;
+        inner.step_budget = inner.config.max_steps;
+        inner.resume_extensions_left = 1;
+        inner.paused_at_step_limit = false;
+        inner.session_started_at = Some(Instant::now());
+        inner.consecutive_skips = 0;
+        inner.total_idle_skips = 0;
+        inner.pending_result_for_model = false;
         inner.last_frame_hash = None;
         inner.last_tree_hash = None;
+        inner.latest_geometry = None;
         inner.pending_confirm = None;
         inner.pending_confirm_turn = None;
         inner.pending_action = None;
         inner.history.clear();
         inner.recent_action_keys.clear();
         inner.state = AgentState::Listening;
-        frame::set_active_session_id(self.session_id);
+        frame::register_session_epoch(self.session_id, new_epoch);
         Ok(inner.state.clone())
     }
 
@@ -321,8 +387,33 @@ impl SessionCore {
                 msg: "cannot resume a stopped session".to_string(),
             });
         }
+        if inner.is_session_budget_expired() {
+            let new_epoch = self.cancel.cancel_and_interrupt();
+            inner.epoch = new_epoch;
+            inner.state = AgentState::Stopped;
+            inner.purge_sensitive_state(self.session_id, new_epoch);
+            return Err(AgentError::InvalidState {
+                msg: "Session maximum duration exceeded; cannot resume".to_string(),
+            });
+        }
+        if inner.paused_at_step_limit {
+            if inner.resume_extensions_left == 0 {
+                let new_epoch = self.cancel.cancel_and_interrupt();
+                inner.epoch = new_epoch;
+                inner.state = AgentState::Stopped;
+                inner.purge_sensitive_state(self.session_id, new_epoch);
+                return Err(AgentError::InvalidState {
+                    msg: "Maximum step budget and continuation limit reached; session stopped."
+                        .to_string(),
+                });
+            }
+            inner.resume_extensions_left -= 1;
+            inner.step_budget = inner.step_budget.saturating_add(RESUME_STEP_EXTENSION);
+            inner.paused_at_step_limit = false;
+        }
         inner.last_frame_hash = None;
         inner.last_tree_hash = None;
+        inner.consecutive_skips = 0;
         inner.state = AgentState::Listening;
         Ok(inner.state.clone())
     }
@@ -330,26 +421,81 @@ impl SessionCore {
     /// Updates the latest UI snapshot (e.g., right before `resolve()` on user confirmation tap)
     /// without starting an HTTP call.
     pub fn refresh_snapshot(&self, nodes: Vec<RawUiNode>) {
+        self.refresh_snapshot_with_meta(nodes, UiTreeMeta::default());
+    }
+
+    pub fn refresh_snapshot_with_meta(&self, nodes: Vec<RawUiNode>, meta: UiTreeMeta) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.state == AgentState::Stopped {
             return;
         }
         let snap_id = inner.next_snapshot_id;
         inner.next_snapshot_id += 1;
-        let snapshot = UiSnapshot::build(
+        let snapshot = UiSnapshot::build_with_meta(
             snap_id,
             nodes,
             &inner.config.app_package,
             inner.hud_bounds,
+            meta,
         );
         inner.latest_snapshot = Some(snapshot);
     }
 
-    /// Runs a single agent turn. NEVER holds the main session mutex across HTTP I/O so `stop()`
-    /// always returns immediately and cancels any pending request.
+    /// Cancels any pending confirmation when display rotation/resize changes geometry.
+    pub fn notify_geometry_changed(&self, reason: String) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.state == AgentState::Stopped {
+            return;
+        }
+        if let Some(_pending) = inner.pending_confirm.take() {
+            if let Some(turn) = inner.pending_confirm_turn.take() {
+                push_history_turn(
+                    &mut inner.history,
+                    turn,
+                    json!({
+                        "status": "cancelled_geometry_changed",
+                        "message": truncate_utf8_bytes(&reason, MAX_REPORT_MSG_BYTES)
+                    }),
+                );
+                inner.pending_result_for_model = true;
+            }
+            if matches!(inner.state, AgentState::WaitingConfirm { .. }) {
+                inner.state = AgentState::Listening;
+            }
+        }
+        inner.last_frame_hash = None;
+        inner.last_tree_hash = None;
+    }
+
+    /// Runs a single agent turn with default `UiTreeMeta`.
     pub fn step(&self, frame_id: u64, nodes: Vec<RawUiNode>) -> Result<StepOutcome, AgentError> {
-        // Phase 1: lock briefly, validate state, build snapshot & masked JPEG, prepare request.
-        let (epoch, frame_hash, tree_hash, snapshot, geometry, req) = {
+        self.step_with_meta(frame_id, nodes, UiTreeMeta::default())
+    }
+
+    /// Runs a single agent turn. NEVER holds the main session mutex across JPEG encoding or HTTP I/O
+    /// so `stop()` always returns immediately and cancels any pending work.
+    pub fn step_with_meta(
+        &self,
+        frame_id: u64,
+        nodes: Vec<RawUiNode>,
+        meta: UiTreeMeta,
+    ) -> Result<StepOutcome, AgentError> {
+        // Phase 1: lock briefly, validate state/budgets/privacy, build snapshot, extract request inputs.
+        struct PreparedStep {
+            epoch: u64,
+            frame: Arc<frame::SessionFrame>,
+            snapshot: UiSnapshot,
+            hud_bounds: Option<UiRect>,
+            model: String,
+            api_key: String,
+            command: String,
+            step_index: u32,
+            max_steps: u32,
+            history: Vec<HistoryTurn>,
+            timeout: Duration,
+        }
+
+        let prepared = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.state == AgentState::Stopped || self.cancel.is_cancelled() {
                 return Ok(StepOutcome::Stopped);
@@ -359,14 +505,34 @@ impl SessionCore {
                     msg: format!("step() requires Listening state, found {:?}", inner.state),
                 });
             }
-            if inner.step_count >= inner.config.max_steps {
-                inner.state = AgentState::Paused;
-                return Ok(StepOutcome::Paused {
-                    reason: format!(
-                        "Reached configured step limit ({} steps).",
-                        inner.config.max_steps
-                    ),
-                });
+
+            // Monotonic total session duration budget.
+            if inner.is_session_budget_expired() {
+                let new_epoch = self.cancel.cancel_and_interrupt();
+                inner.epoch = new_epoch;
+                inner.state = AgentState::Stopped;
+                inner.purge_sensitive_state(self.session_id, new_epoch);
+                return Ok(StepOutcome::Stopped);
+            }
+
+            // Deterministic step limit without Listening <-> Paused ping-pong.
+            if inner.step_count >= inner.step_budget {
+                if inner.resume_extensions_left > 0 {
+                    inner.paused_at_step_limit = true;
+                    inner.state = AgentState::Paused;
+                    return Ok(StepOutcome::Paused {
+                        reason: format!(
+                            "Reached step limit ({} steps). Tap Resume for up to {} final steps or Stop.",
+                            inner.step_budget, RESUME_STEP_EXTENSION
+                        ),
+                    });
+                } else {
+                    let new_epoch = self.cancel.cancel_and_interrupt();
+                    inner.epoch = new_epoch;
+                    inner.state = AgentState::Stopped;
+                    inner.purge_sensitive_state(self.session_id, new_epoch);
+                    return Ok(StepOutcome::Stopped);
+                }
             }
 
             let Some(frame) = frame::get_session_frame(self.session_id, frame_id) else {
@@ -378,7 +544,7 @@ impl SessionCore {
                 inner.last_frame_hash = None;
                 inner.last_tree_hash = None;
                 return Ok(StepOutcome::Paused {
-                    reason: frame.black_reason.unwrap_or_else(|| {
+                    reason: frame.black_reason.clone().unwrap_or_else(|| {
                         "Protected or blank screen detected (FLAG_SECURE).".to_string()
                     }),
                 });
@@ -389,86 +555,159 @@ impl SessionCore {
                 inner.last_frame_hash = None;
                 inner.last_tree_hash = None;
                 return Ok(StepOutcome::Paused {
-                    reason: "Partial single-app screen share detected. Restart capture with full screen for accurate coordinates.".to_string(),
+                    reason: frame
+                        .geometry
+                        .geometry_reject_reason
+                        .clone()
+                        .unwrap_or_else(|| {
+                            "Partial/unverified capture geometry detected. Restart with full default display."
+                                .to_string()
+                        }),
                 });
             }
 
             let snapshot_id = inner.next_snapshot_id;
             inner.next_snapshot_id += 1;
-            let snapshot = UiSnapshot::build(
+            let snapshot = UiSnapshot::build_with_meta(
                 snapshot_id,
                 nodes,
                 &inner.config.app_package,
                 inner.hud_bounds,
+                meta,
             );
-            inner.latest_snapshot = Some(snapshot.clone());
 
-            // Fast diff skip ONLY when BOTH frame pixels AND pruned UI tree are unchanged.
-            if inner.last_frame_hash == Some(frame.frame_hash)
-                && inner.last_tree_hash == Some(snapshot.tree_hash)
-            {
-                return Ok(StepOutcome::SkipUnchanged {
-                    reason: "Frame and UI tree unchanged since previous step".to_string(),
+            // Fail-closed pause on protected/credential/keyguard/truncated/mismatched window.
+            if let Some(ref reason) = snapshot.protected_reason {
+                inner.state = AgentState::Paused;
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
+                return Ok(StepOutcome::Paused {
+                    reason: reason.clone(),
                 });
             }
 
-            let jpeg_bytes = frame
-                .encode_masked_jpeg(
-                    &snapshot.sensitive_rects,
-                    inner.hud_bounds,
-                    DEFAULT_JPEG_QUALITY,
-                )
-                .map_err(|e| AgentError::FrameInvalid { msg: e.to_string() })?;
+            // Also check whether the active application window bounds inside the frame are pure black.
+            if let Some(win_bounds) = snapshot.active_window_bounds {
+                if frame.is_display_region_black(&win_bounds) {
+                    inner.state = AgentState::Paused;
+                    inner.last_frame_hash = None;
+                    inner.last_tree_hash = None;
+                    return Ok(StepOutcome::Paused {
+                        reason: "Active application window rendered black (FLAG_SECURE).".to_string(),
+                    });
+                }
+            }
 
-            let req = BrainRequest {
+            inner.latest_snapshot = Some(snapshot.clone());
+            inner.latest_geometry = Some(frame.geometry.clone());
+
+            // Fast diff skip ONLY when BOTH frame pixels AND pruned UI tree are unchanged,
+            // bounded so pending action results (e.g. Wait -> Done) are forwarded to Gemini
+            // instead of skipping indefinitely.
+            let unchanged = inner.last_frame_hash == Some(frame.frame_hash)
+                && inner.last_tree_hash == Some(snapshot.tree_hash);
+            if unchanged {
+                let must_flush_result = inner.pending_result_for_model
+                    && inner.consecutive_skips >= MAX_CONSECUTIVE_UNREPORTED_SKIPS;
+                if !must_flush_result {
+                    inner.consecutive_skips = inner.consecutive_skips.saturating_add(1);
+                    inner.total_idle_skips = inner.total_idle_skips.saturating_add(1);
+                    if inner.total_idle_skips > MAX_TOTAL_IDLE_SKIPS {
+                        let new_epoch = self.cancel.cancel_and_interrupt();
+                        inner.epoch = new_epoch;
+                        inner.state = AgentState::Stopped;
+                        inner.purge_sensitive_state(self.session_id, new_epoch);
+                        return Ok(StepOutcome::Stopped);
+                    }
+                    return Ok(StepOutcome::SkipUnchanged {
+                        reason: "Frame and UI tree unchanged since previous step".to_string(),
+                    });
+                }
+            }
+
+            inner.consecutive_skips = 0;
+            inner.pending_result_for_model = false;
+
+            let epoch = inner.epoch;
+            inner.state = AgentState::Thinking;
+            PreparedStep {
+                epoch,
+                frame,
+                snapshot,
+                hud_bounds: inner.hud_bounds,
                 model: inner.config.model.clone(),
                 api_key: (*inner.api_key).clone(),
                 command: inner.command.clone(),
                 step_index: inner.step_count + 1,
-                max_steps: inner.config.max_steps,
-                snapshot_id,
-                display_width: frame.geometry.display_width,
-                display_height: frame.geometry.display_height,
-                encoded_width: frame.geometry.encoded_width,
-                encoded_height: frame.geometry.encoded_height,
-                rotation_degrees: frame.geometry.rotation_degrees,
-                pruned_tree_text: snapshot.render_for_prompt(),
-                jpeg_bytes,
+                max_steps: inner.step_budget,
                 history: inner.history.clone(),
                 timeout: Duration::from_millis(inner.config.step_timeout_ms),
-            };
-
-            let epoch = inner.epoch;
-            inner.state = AgentState::Thinking;
-            (
-                epoch,
-                frame.frame_hash,
-                snapshot.tree_hash,
-                snapshot,
-                frame.geometry,
-                req,
-            )
+            }
         };
 
-        // Phase 2: execute HTTP request with NO mutex held.
-        let decision_res = self.brain.decide(&req, &self.cancel, epoch);
+        // Phase 2a: Encode masked JPEG & pack prompt OUTSIDE session mutex so stop() never blocks.
+        if self.cancel.is_cancelled_for(prepared.epoch) {
+            return Ok(StepOutcome::Stopped);
+        }
+
+        let jpeg_res = prepared.frame.encode_masked_jpeg(
+            &prepared.snapshot.sensitive_rects,
+            prepared.hud_bounds,
+            DEFAULT_JPEG_QUALITY,
+        );
+        let jpeg_bytes = match jpeg_res {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.epoch == prepared.epoch && inner.state == AgentState::Thinking {
+                    inner.state = AgentState::Listening;
+                }
+                return Err(AgentError::FrameInvalid { msg: e.to_string() });
+            }
+        };
+
+        if self.cancel.is_cancelled_for(prepared.epoch) {
+            return Ok(StepOutcome::Stopped);
+        }
+
+        let req = BrainRequest {
+            model: prepared.model,
+            api_key: prepared.api_key,
+            command: prepared.command,
+            step_index: prepared.step_index,
+            max_steps: prepared.max_steps,
+            snapshot_id: prepared.snapshot.snapshot_id,
+            display_width: prepared.frame.geometry.display_width,
+            display_height: prepared.frame.geometry.display_height,
+            encoded_width: prepared.frame.geometry.encoded_width,
+            encoded_height: prepared.frame.geometry.encoded_height,
+            rotation_degrees: prepared.frame.geometry.rotation_degrees,
+            pruned_tree_text: prepared.snapshot.render_for_prompt(),
+            jpeg_bytes,
+            history: prepared.history,
+            timeout: prepared.timeout,
+        };
+
+        // Phase 2b: Execute HTTP request with NO mutex held.
+        let decision_res = self.brain.decide(&req, &self.cancel, prepared.epoch);
         drop(req);
 
         // Phase 3: re-acquire mutex and check epoch/cancel before applying any result.
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.epoch != epoch
-            || self.cancel.is_cancelled_for(epoch)
+        if inner.epoch != prepared.epoch
+            || self.cancel.is_cancelled_for(prepared.epoch)
             || inner.state != AgentState::Thinking
         {
-            // Late response arrived after stop() or cancellation — discard completely.
             return Ok(StepOutcome::Stopped);
         }
 
         let decision = match decision_res {
             Ok(d) => d,
             Err(BrainError::Cancelled) => {
+                let new_epoch = self.cancel.cancel_and_interrupt();
+                inner.epoch = new_epoch;
                 inner.state = AgentState::Stopped;
-                inner.purge_sensitive_state(self.session_id);
+                inner.purge_sensitive_state(self.session_id, new_epoch);
                 return Ok(StepOutcome::Stopped);
             }
             Err(BrainError::Timeout) => {
@@ -496,13 +735,55 @@ impl SessionCore {
             }
         };
 
-        let resolved_action = resolve_raw_tool_call(&decision.tool_call, &snapshot, &geometry)?;
+        let resolved_action = match resolve_raw_tool_call(
+            &decision.tool_call,
+            &prepared.snapshot,
+            &prepared.frame.geometry,
+        ) {
+            Ok(act) => act,
+            Err(err) => {
+                // Always exit Thinking cleanly and preserve paired functionResponse for invalid target.
+                let err_msg = err.to_string();
+                let dummy_binding = build_action_target_binding(
+                    self.session_id,
+                    inner.epoch,
+                    &AgentAction::Wait { duration_ms: 100 },
+                    &prepared.snapshot,
+                    &prepared.frame.geometry,
+                    "invalid_target",
+                );
+                let next_step_idx = inner.step_count + 1;
+                push_history_turn(
+                    &mut inner.history,
+                    PendingAction {
+                        action_id: String::new(),
+                        call_id: decision.call_id,
+                        tool_name: decision.tool_call.tool_name().to_string(),
+                        step_index: next_step_idx,
+                        model_parts: decision.model_parts,
+                        thought_signature: decision.thought_signature,
+                        action: AgentAction::Wait { duration_ms: 100 },
+                        target_binding: dummy_binding,
+                        confirmed_risk_category: None,
+                        confirmed_fingerprint: None,
+                    },
+                    json!({
+                        "status": "invalid_target",
+                        "message": truncate_utf8_bytes(&err_msg, MAX_REPORT_MSG_BYTES)
+                    }),
+                );
+                inner.pending_result_for_model = true;
+                inner.state = AgentState::Listening;
+                return Err(err);
+            }
+        };
 
-        // Record observed hashes so subsequent identical frames without UI changes skip cleanly.
+        let frame_hash = prepared.frame.frame_hash;
+        let tree_hash = prepared.snapshot.tree_hash;
         inner.last_frame_hash = Some(frame_hash);
         inner.last_tree_hash = Some(tree_hash);
 
-        // Loop detection: detect repeating the exact same action 3 times consecutively.
+        // Loop detection: detect repeating the exact same action 3 times consecutively on unchanged screen.
         let action_key = format!(
             "{}:{:x}",
             action_loop_signature(&resolved_action),
@@ -529,12 +810,72 @@ impl SessionCore {
         inner.step_count += 1;
         let current_step = inner.step_count;
 
-        match evaluate_action(&resolved_action, &snapshot) {
+        match evaluate_action_with_geometry(
+            &resolved_action,
+            &prepared.snapshot,
+            Some(&prepared.frame.geometry),
+        ) {
             SafetyDecision::Block { reason } => {
+                let target_binding = build_action_target_binding(
+                    self.session_id,
+                    inner.epoch,
+                    &resolved_action,
+                    &prepared.snapshot,
+                    &prepared.frame.geometry,
+                    "blocked",
+                );
+                push_history_turn(
+                    &mut inner.history,
+                    PendingAction {
+                        action_id: String::new(),
+                        call_id: decision.call_id,
+                        tool_name: decision.tool_call.tool_name().to_string(),
+                        step_index: current_step,
+                        model_parts: decision.model_parts,
+                        thought_signature: decision.thought_signature,
+                        action: resolved_action,
+                        target_binding,
+                        confirmed_risk_category: None,
+                        confirmed_fingerprint: None,
+                    },
+                    json!({
+                        "status": "blocked_by_safety",
+                        "message": truncate_utf8_bytes(&reason, MAX_REPORT_MSG_BYTES)
+                    }),
+                );
+                inner.pending_result_for_model = true;
                 inner.state = AgentState::Listening;
                 Err(AgentError::SafetyBlocked { msg: reason })
             }
             SafetyDecision::PauseForManualInput { reason } => {
+                let target_binding = build_action_target_binding(
+                    self.session_id,
+                    inner.epoch,
+                    &resolved_action,
+                    &prepared.snapshot,
+                    &prepared.frame.geometry,
+                    "sensitive_pause",
+                );
+                push_history_turn(
+                    &mut inner.history,
+                    PendingAction {
+                        action_id: String::new(),
+                        call_id: decision.call_id,
+                        tool_name: decision.tool_call.tool_name().to_string(),
+                        step_index: current_step,
+                        model_parts: decision.model_parts,
+                        thought_signature: decision.thought_signature,
+                        action: resolved_action,
+                        target_binding,
+                        confirmed_risk_category: None,
+                        confirmed_fingerprint: None,
+                    },
+                    json!({
+                        "status": "paused_for_manual_input",
+                        "message": truncate_utf8_bytes(&reason, MAX_REPORT_MSG_BYTES)
+                    }),
+                );
+                inner.pending_result_for_model = true;
                 inner.state = AgentState::Paused;
                 Ok(StepOutcome::Paused { reason })
             }
@@ -547,24 +888,42 @@ impl SessionCore {
                 let action_id = format!("act-{}-{}", self.session_id, inner.next_action_seq);
                 inner.next_action_seq += 1;
                 let confirm_id =
-                    generate_confirm_id(self.session_id, inner.epoch, snapshot.snapshot_id);
+                    generate_confirm_id(self.session_id, inner.epoch, prepared.snapshot.snapshot_id);
+                let target_binding = build_action_target_binding(
+                    self.session_id,
+                    inner.epoch,
+                    &resolved_action,
+                    &prepared.snapshot,
+                    &prepared.frame.geometry,
+                    &risk_category,
+                );
+                let ttl = Duration::from_millis(inner.config.confirm_ttl_ms);
                 let pending = PendingConfirmation {
                     confirm_id: confirm_id.clone(),
                     session_id: self.session_id,
                     epoch: inner.epoch,
-                    snapshot_id: snapshot.snapshot_id,
+                    snapshot_id: prepared.snapshot.snapshot_id,
                     action_id: action_id.clone(),
-                    action: resolved_action,
+                    action: resolved_action.clone(),
                     summary: summary.clone(),
-                    target_fingerprint,
+                    risk_category: risk_category.clone(),
+                    target_fingerprint: target_fingerprint.clone(),
+                    target_binding: target_binding.clone(),
+                    created_at: Instant::now(),
+                    ttl,
                 };
                 inner.pending_confirm = Some(pending);
                 inner.pending_confirm_turn = Some(PendingAction {
                     action_id: action_id.clone(),
+                    call_id: decision.call_id,
                     tool_name: decision.tool_call.tool_name().to_string(),
                     step_index: current_step,
                     model_parts: decision.model_parts,
                     thought_signature: decision.thought_signature,
+                    action: resolved_action,
+                    target_binding,
+                    confirmed_risk_category: Some(risk_category.clone()),
+                    confirmed_fingerprint: Some(target_fingerprint),
                 });
                 inner.state = AgentState::WaitingConfirm {
                     summary: summary.clone(),
@@ -581,30 +940,46 @@ impl SessionCore {
             }
             SafetyDecision::Allow => {
                 if let AgentAction::Done { summary } = resolved_action {
+                    let new_epoch = self.cancel.cancel_and_interrupt();
+                    inner.epoch = new_epoch;
                     inner.state = AgentState::Stopped;
-                    inner.purge_sensitive_state(self.session_id);
+                    inner.purge_sensitive_state(self.session_id, new_epoch);
                     return Ok(StepOutcome::Done { summary });
                 }
                 let action_id = format!("act-{}-{}", self.session_id, inner.next_action_seq);
                 inner.next_action_seq += 1;
+                let target_binding = build_action_target_binding(
+                    self.session_id,
+                    inner.epoch,
+                    &resolved_action,
+                    &prepared.snapshot,
+                    &prepared.frame.geometry,
+                    "allow",
+                );
                 inner.pending_action = Some(PendingAction {
                     action_id: action_id.clone(),
+                    call_id: decision.call_id,
                     tool_name: decision.tool_call.tool_name().to_string(),
                     step_index: current_step,
                     model_parts: decision.model_parts,
                     thought_signature: decision.thought_signature,
+                    action: resolved_action.clone(),
+                    target_binding: target_binding.clone(),
+                    confirmed_risk_category: None,
+                    confirmed_fingerprint: None,
                 });
                 inner.state = AgentState::Acting;
                 Ok(StepOutcome::ExecuteAction {
                     action_id,
                     action: resolved_action,
+                    target: target_binding,
                 })
             }
         }
     }
 
-    /// Resolves a single-use local HUD confirmation. Rejects stale, replayed, or mismatched
-    /// confirmations and re-verifies the target against the latest UI snapshot.
+    /// Resolves a single-use local HUD confirmation. Rejects stale, expired (TTL), replayed,
+    /// geometry-changed, or semantically swapped confirmations.
     pub fn resolve(&self, confirm_id: String, approved: bool) -> Result<ResolveOutcome, AgentError> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.state == AgentState::Stopped || self.cancel.is_cancelled() {
@@ -639,6 +1014,7 @@ impl SessionCore {
                         "message": "User explicitly cancelled this high-risk action on the HUD."
                     }),
                 );
+                inner.pending_result_for_model = true;
             }
             inner.last_frame_hash = None;
             inner.last_tree_hash = None;
@@ -653,16 +1029,21 @@ impl SessionCore {
             });
         };
 
-        if let Err(reason) = verify_pending_against_latest(&pending, latest) {
+        if let Err(reason) = verify_pending_against_latest_with_geometry(
+            &pending,
+            latest,
+            inner.latest_geometry.as_ref(),
+        ) {
             if let Some(turn) = pending_turn {
                 push_history_turn(
                     &mut inner.history,
                     turn,
                     json!({
                         "status": "rejected_stale",
-                        "message": reason
+                        "message": truncate_utf8_bytes(&reason, MAX_REPORT_MSG_BYTES)
                     }),
                 );
+                inner.pending_result_for_model = true;
             }
             inner.last_frame_hash = None;
             inner.last_tree_hash = None;
@@ -670,12 +1051,93 @@ impl SessionCore {
             return Ok(ResolveOutcome::RejectedStale { reason });
         }
 
+        let target = pending.target_binding.clone();
         inner.pending_action = pending_turn;
         inner.state = AgentState::Acting;
         Ok(ResolveOutcome::Approved {
             action_id: pending.action_id,
             action: pending.action,
+            target,
         })
+    }
+
+    /// Re-validates the pending action against the live UI tree and live display geometry right
+    /// before Android dispatches ANY OS side effect (post-HTTP and post-Confirm).
+    pub fn verify_before_execute(
+        &self,
+        action_id: String,
+        live_nodes: Vec<RawUiNode>,
+        live_meta: UiTreeMeta,
+        live_display_width: u32,
+        live_display_height: u32,
+        live_rotation_degrees: i32,
+        live_display_id: i32,
+    ) -> Result<(), AgentError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.state == AgentState::Stopped || self.cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        if inner.state != AgentState::Acting {
+            return Err(AgentError::InvalidState {
+                msg: format!(
+                    "verify_before_execute() requires Acting state, found {:?}",
+                    inner.state
+                ),
+            });
+        }
+        let pending = match inner.pending_action.as_ref() {
+            Some(p) if p.action_id == action_id => p.clone(),
+            Some(_) => {
+                return Err(AgentError::InvalidState {
+                    msg: format!("Action ID mismatch in verify_before_execute: `{action_id}`"),
+                });
+            }
+            None => {
+                return Err(AgentError::InvalidState {
+                    msg: "No pending action to verify".to_string(),
+                });
+            }
+        };
+
+        let snap_id = inner.next_snapshot_id;
+        inner.next_snapshot_id += 1;
+        let live_snapshot = UiSnapshot::build_with_meta(
+            snap_id,
+            live_nodes,
+            &inner.config.app_package,
+            inner.hud_bounds,
+            live_meta,
+        );
+        let live_geom = FrameGeometry {
+            capture_width: live_display_width,
+            capture_height: live_display_height,
+            encoded_width: live_display_width,
+            encoded_height: live_display_height,
+            display_width: live_display_width,
+            display_height: live_display_height,
+            display_id: live_display_id,
+            rotation_degrees: live_rotation_degrees,
+            content_left: 0,
+            content_top: 0,
+            content_width: live_display_width,
+            content_height: live_display_height,
+            content_visible: true,
+            geometry_verified: true,
+            single_app_cropped: false,
+            geometry_reject_reason: None,
+        };
+
+        let verify_res = verify_action_binding_against_live(
+            &pending.action,
+            &pending.target_binding,
+            pending.confirmed_risk_category.as_deref(),
+            pending.confirmed_fingerprint.as_ref(),
+            &live_snapshot,
+            &live_geom,
+        );
+        inner.latest_snapshot = Some(live_snapshot);
+
+        verify_res.map_err(|msg| AgentError::SafetyBlocked { msg })
     }
 
     pub fn report(
@@ -704,30 +1166,30 @@ impl SessionCore {
             });
         }
 
+        let safe_msg = truncate_utf8_bytes(&result.message, MAX_REPORT_MSG_BYTES);
         push_history_turn(
             &mut inner.history,
             pending,
             json!({
                 "success": result.success,
-                "message": result.message
+                "message": safe_msg
             }),
         );
-
-        // Allow next step to proceed even if an action failed and screen didn't move yet,
-        // wait: if the screen truly didn't change, fast diff skip still prevents burning calls
-        // on duplicate idle frames; when action succeeded, Android captures the updated screen.
+        inner.pending_result_for_model = true;
         inner.state = AgentState::Listening;
         Ok(inner.state.clone())
     }
 
     /// Immediately stops the session, interrupts any in-flight HTTP request without blocking,
-    /// prevents late responses from being applied, and clears/zeroizes all in-memory session data.
+    /// atomically marks the frame store stopped so late frames are rejected, and clears/zeroizes
+    /// in-memory Rust session state.
     pub fn stop(&self) -> AgentState {
         let new_epoch = self.cancel.cancel_and_interrupt();
+        frame::mark_session_stopped(self.session_id, new_epoch);
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.epoch = new_epoch;
         inner.state = AgentState::Stopped;
-        inner.purge_sensitive_state(self.session_id);
+        inner.purge_sensitive_state(self.session_id, new_epoch);
         AgentState::Stopped
     }
 
@@ -742,11 +1204,28 @@ impl SessionCore {
             && !frame::has_session_frame(self.session_id)
     }
 
-    /// Test-only helper to inspect stored history turns (including thoughtSignature).
+    /// Test-only helper to inspect stored history turns (including thoughtSignature & call_id).
     pub fn debug_history_len(&self) -> usize {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.history.len()
     }
+}
+
+fn estimate_turn_bytes(turn: &HistoryTurn) -> usize {
+    let parts_bytes = serde_json::to_vec(&turn.model_parts)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let resp_bytes = turn
+        .function_response
+        .as_ref()
+        .and_then(|v| serde_json::to_vec(v).ok())
+        .map(|v| v.len())
+        .unwrap_or(0);
+    parts_bytes
+        + resp_bytes
+        + turn.tool_name.len()
+        + turn.call_id.as_ref().map_or(0, String::len)
+        + turn.thought_signature.as_ref().map_or(0, String::len)
 }
 
 fn push_history_turn(
@@ -756,21 +1235,37 @@ fn push_history_turn(
 ) {
     history.push(HistoryTurn {
         step_index: pending.step_index,
+        call_id: pending.call_id,
         tool_name: pending.tool_name,
         model_parts: pending.model_parts,
         thought_signature: pending.thought_signature,
         function_response: Some(response),
     });
-    if history.len() > MAX_HISTORY_TURNS {
-        let excess = history.len() - MAX_HISTORY_TURNS;
-        history.drain(0..excess);
+
+    while history.len() > MAX_HISTORY_TURNS {
+        history.remove(0);
+    }
+
+    // Enforce total history byte budget while always retaining at least the latest turn.
+    let mut total_bytes: usize = history.iter().map(estimate_turn_bytes).sum();
+    while history.len() > 1 && total_bytes > MAX_HISTORY_BYTES {
+        let removed = history.remove(0);
+        total_bytes = total_bytes.saturating_sub(estimate_turn_bytes(&removed));
     }
 }
 
-fn clamp_display_coord(x: i32, y: i32, geom: &FrameGeometry) -> (i32, i32) {
-    let max_x = geom.display_width.saturating_sub(1) as i32;
-    let max_y = geom.display_height.saturating_sub(1) as i32;
-    (x.clamp(0, max_x), y.clamp(0, max_y))
+/// Strictly validates that (x, y) lies inside the verified display pixel domain [0, W) x [0, H).
+/// NEVER silently clamps out-of-domain coordinates to the display edge.
+fn validate_display_coord(x: i32, y: i32, geom: &FrameGeometry, label: &str) -> Result<(i32, i32), AgentError> {
+    if !geom.is_in_display_bounds(x, y) {
+        return Err(AgentError::InvalidToolResponse {
+            msg: format!(
+                "{label} coordinate ({x}, {y}) is outside display bounds {}x{}",
+                geom.display_width, geom.display_height
+            ),
+        });
+    }
+    Ok((x, y))
 }
 
 fn resolve_raw_tool_call(
@@ -778,30 +1273,39 @@ fn resolve_raw_tool_call(
     snapshot: &UiSnapshot,
     geom: &FrameGeometry,
 ) -> Result<AgentAction, AgentError> {
+    let display_rect = geom.display_rect();
     match raw {
         RawToolCall::Tap { x, y } => {
-            let (cx, cy) = clamp_display_coord(*x, *y, geom);
-            Ok(AgentAction::Tap { x: cx, y: cy })
+            let (vx, vy) = validate_display_coord(*x, *y, geom, "tap")?;
+            Ok(AgentAction::Tap { x: vx, y: vy })
         }
         RawToolCall::TapNode { node_id } => {
             let Some(node) = snapshot.find_by_id(node_id) else {
                 return Err(AgentError::InvalidToolResponse {
-                    msg: format!("tap_node referenced unknown node `{node_id}` in snapshot {}", snapshot.snapshot_id),
+                    msg: format!(
+                        "tap_node referenced unknown node `{node_id}` in snapshot {}",
+                        snapshot.snapshot_id
+                    ),
                 });
             };
-            let (cx, cy) = node.bounds.center();
-            let (cx, cy) = clamp_display_coord(cx, cy, geom);
+            let Some(visible_bounds) = node.bounds.intersect(&display_rect) else {
+                return Err(AgentError::InvalidToolResponse {
+                    msg: format!("tap_node `{node_id}` bounds lie outside display"),
+                });
+            };
+            let (cx, cy) = visible_bounds.center();
+            let (vx, vy) = validate_display_coord(cx, cy, geom, "tap_node")?;
             Ok(AgentAction::TapNode {
                 node_id: node.id.clone(),
-                x: cx,
-                y: cy,
+                x: vx,
+                y: vy,
             })
         }
         RawToolCall::LongPress { x, y, duration_ms } => {
-            let (cx, cy) = clamp_display_coord(*x, *y, geom);
+            let (vx, vy) = validate_display_coord(*x, *y, geom, "long_press")?;
             Ok(AgentAction::LongPress {
-                x: cx,
-                y: cy,
+                x: vx,
+                y: vy,
                 duration_ms: *duration_ms,
             })
         }
@@ -812,8 +1316,8 @@ fn resolve_raw_tool_call(
             end_y,
             duration_ms,
         } => {
-            let (sx, sy) = clamp_display_coord(*start_x, *start_y, geom);
-            let (ex, ey) = clamp_display_coord(*end_x, *end_y, geom);
+            let (sx, sy) = validate_display_coord(*start_x, *start_y, geom, "swipe.start")?;
+            let (ex, ey) = validate_display_coord(*end_x, *end_y, geom, "swipe.end")?;
             Ok(AgentAction::Swipe {
                 start_x: sx,
                 start_y: sy,
@@ -830,17 +1334,44 @@ fn resolve_raw_tool_call(
         } => {
             let default_x = (geom.display_width / 2) as i32;
             let default_y = (geom.display_height / 2) as i32;
-            let (cx, cy) = clamp_display_coord(x.unwrap_or(default_x), y.unwrap_or(default_y), geom);
+            let (cx, cy) = validate_display_coord(
+                x.unwrap_or(default_x),
+                y.unwrap_or(default_y),
+                geom,
+                "scroll.anchor",
+            )?;
+
             let default_dist = match direction {
-                ScrollDirection::Up | ScrollDirection::Down => (geom.display_height / 3).max(200) as i32,
-                ScrollDirection::Left | ScrollDirection::Right => (geom.display_width / 2).max(160) as i32,
+                ScrollDirection::Up | ScrollDirection::Down => {
+                    ((geom.display_height / 3) as i32).clamp(80, (geom.display_height.saturating_sub(2) / 2).max(80) as i32)
+                }
+                ScrollDirection::Left | ScrollDirection::Right => {
+                    ((geom.display_width / 2) as i32).clamp(80, (geom.display_width.saturating_sub(2) / 2).max(80) as i32)
+                }
             };
-            let dist = distance_px.unwrap_or(default_dist).clamp(80, 2000);
+            let dist = distance_px.unwrap_or(default_dist);
+            if !(80..=2000).contains(&dist) {
+                return Err(AgentError::InvalidToolResponse {
+                    msg: format!("scroll distance_px {dist} out of valid range 80..=2000"),
+                });
+            }
+            let half = dist / 2;
+            // Single source of truth for scroll trajectory (natural touch scroll):
+            let (sx, sy, ex, ey) = match direction {
+                ScrollDirection::Down => (cx, cy.saturating_add(half), cx, cy.saturating_sub(half)),
+                ScrollDirection::Up => (cx, cy.saturating_sub(half), cx, cy.saturating_add(half)),
+                ScrollDirection::Right => (cx.saturating_add(half), cy, cx.saturating_sub(half), cy),
+                ScrollDirection::Left => (cx.saturating_sub(half), cy, cx.saturating_add(half), cy),
+            };
+            let (sx, sy) = validate_display_coord(sx, sy, geom, "scroll.start")?;
+            let (ex, ey) = validate_display_coord(ex, ey, geom, "scroll.end")?;
             Ok(AgentAction::Scroll {
                 direction: *direction,
-                x: cx,
-                y: cy,
-                distance_px: dist,
+                start_x: sx,
+                start_y: sy,
+                end_x: ex,
+                end_y: ey,
+                duration_ms: 350,
             })
         }
         RawToolCall::TypeText { text, node_id } => {
@@ -850,20 +1381,26 @@ fn resolve_raw_tool_call(
                         msg: format!("type_text referenced unknown node `{nid}`"),
                     });
                 };
-                let (cx, cy) = p.bounds.center();
-                let (cx, cy) = clamp_display_coord(cx, cy, geom);
+                let Some(visible_bounds) = p.bounds.intersect(&display_rect) else {
+                    return Err(AgentError::InvalidToolResponse {
+                        msg: format!("type_text `{nid}` bounds lie outside display"),
+                    });
+                };
+                let (cx, cy) = visible_bounds.center();
+                let (vx, vy) = validate_display_coord(cx, cy, geom, "type_text")?;
                 Ok(AgentAction::TypeText {
                     text: text.clone(),
                     node_id: Some(p.id.clone()),
-                    target_x: Some(cx),
-                    target_y: Some(cy),
-                    sensitive_target: p.sensitive,
+                    target_x: Some(vx),
+                    target_y: Some(vy),
+                    sensitive_target: p.sensitive || snapshot.is_node_effectively_sensitive(p.raw_index),
                 })
             } else {
-                let focused_sensitive = snapshot
-                    .raw_nodes
-                    .iter()
-                    .any(|n| n.visible && (n.focused || n.editable) && is_raw_node_sensitive(n));
+                let focused_sensitive = snapshot.raw_nodes.iter().any(|n| {
+                    n.visible
+                        && (n.focused || n.editable)
+                        && snapshot.is_node_effectively_sensitive(n.index)
+                });
                 Ok(AgentAction::TypeText {
                     text: text.clone(),
                     node_id: None,
@@ -899,8 +1436,13 @@ fn action_loop_signature(action: &AgentAction) -> String {
             ..
         } => format!("swipe:{start_x},{start_y}->{end_x},{end_y}"),
         AgentAction::Scroll {
-            direction, x, y, ..
-        } => format!("scroll:{direction:?}:{x},{y}"),
+            direction,
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            ..
+        } => format!("scroll:{direction:?}:{start_x},{start_y}->{end_x},{end_y}"),
         AgentAction::TypeText { text, node_id, .. } => format!("type:{node_id:?}:{text}"),
         AgentAction::GlobalAction { action } => format!("global:{action:?}"),
         AgentAction::OpenApp { package_name } => format!("open_app:{package_name}"),

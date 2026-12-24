@@ -10,6 +10,7 @@ val generatedKotlinDir = layout.buildDirectory.dir("generated/uniffi/kotlin")
 val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
 val includeX8664 = (findProperty("includeX86_64")?.toString()?.toBoolean() == true)
 val skipRustBuild = (findProperty("skipRustBuild")?.toString()?.toBoolean() == true)
+val skipCargoNdk = (findProperty("skipCargoNdk")?.toString()?.toBoolean() == true)
 
 fun resolveCargoTargetDir(): File {
     val envTarget = System.getenv("CARGO_TARGET_DIR")
@@ -94,7 +95,7 @@ val buildHostCoreForBindgen by tasks.registering(Exec::class) {
     group = "rust"
     description = "Builds host agentdroid_core cdylib so uniffi-bindgen can inspect scaffolding metadata."
     workingDir = coreDir
-    commandLine("cargo", "build", "--lib", "-j", "2")
+    commandLine("cargo", "build", "--lib", "--locked", "-j", "2")
     onlyIf { !skipRustBuild }
 }
 
@@ -110,6 +111,7 @@ val generateUniFFIBindings by tasks.registering(Exec::class) {
     commandLine(
         "cargo",
         "run",
+        "--locked",
         "-j",
         "2",
         "--features",
@@ -156,12 +158,13 @@ val buildRustAndroidLibs by tasks.registering(Exec::class) {
             outJni.absolutePath,
             "build",
             "--release",
+            "--locked",
             "-j",
             "2"
         )
     )
     commandLine(args)
-    onlyIf { !skipRustBuild }
+    onlyIf { !skipRustBuild && !skipCargoNdk }
 }
 
 tasks.named("preBuild") {

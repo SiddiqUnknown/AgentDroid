@@ -24,6 +24,8 @@ pub enum GlobalNavAction {
 }
 
 /// Resolved, validated single action returned to Android for execution.
+/// Gesture trajectories (including Scroll) are computed and validated in Rust so Kotlin executes
+/// the exact validated path without recomputing coordinates.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum AgentAction {
     Tap {
@@ -49,9 +51,11 @@ pub enum AgentAction {
     },
     Scroll {
         direction: ScrollDirection,
-        x: i32,
-        y: i32,
-        distance_px: i32,
+        start_x: i32,
+        start_y: i32,
+        end_x: i32,
+        end_y: i32,
+        duration_ms: u32,
     },
     TypeText {
         text: String,
@@ -137,11 +141,12 @@ impl RawToolCall {
     }
 }
 
-/// Multi-turn conversation record preserving the exact model parts (including `thoughtSignature`)
-/// and the corresponding `functionResponse` payload.
+/// Multi-turn conversation record preserving the exact model parts (including `thoughtSignature`
+/// and wire `functionCall.id`) and the corresponding `functionResponse` payload.
 #[derive(Debug, Clone)]
 pub struct HistoryTurn {
     pub step_index: u32,
+    pub call_id: Option<String>,
     pub tool_name: String,
     pub model_parts: Vec<Value>,
     pub thought_signature: Option<String>,
@@ -170,6 +175,7 @@ pub struct BrainRequest {
 #[derive(Debug, Clone)]
 pub struct BrainDecision {
     pub tool_call: RawToolCall,
+    pub call_id: Option<String>,
     pub model_parts: Vec<Value>,
     pub thought_signature: Option<String>,
 }

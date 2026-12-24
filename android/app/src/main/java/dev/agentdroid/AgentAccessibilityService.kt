@@ -2,9 +2,6 @@ package dev.agentdroid
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
@@ -13,19 +10,34 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.view.Display
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import dev.agentdroid.uniffi.ActionExecutionResult
+import dev.agentdroid.uniffi.ActionTargetBinding
 import dev.agentdroid.uniffi.AgentAction
 import dev.agentdroid.uniffi.GlobalNavAction
 import dev.agentdroid.uniffi.RawUiNode
-import dev.agentdroid.uniffi.ScrollDirection
 import dev.agentdroid.uniffi.UiRect
+import dev.agentdroid.uniffi.UiTreeMeta
+import dev.agentdroid.uniffi.UiWindowKind
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+data class WindowSignature(
+    val windowId: Int,
+    val displayId: Int,
+    val packageName: String,
+)
+
+data class CapturedTree(
+    val nodes: List<RawUiNode>,
+    val meta: UiTreeMeta,
+)
 
 class AgentAccessibilityService : AccessibilityService() {
 
@@ -66,18 +78,226 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Collects a point-in-time snapshot of the active window's Accessibility tree and releases
-     * every AccessibilityNodeInfo before returning.
+     * Lightweight point-in-time active window signature used before and after frame capture
+     * to detect window switches during capture.
      */
-    fun captureRawNodes(maxNodes: Int = 240): List<RawUiNode> {
-        val root = rootInActiveWindow ?: return emptyList()
-        val result = ArrayList<RawUiNode>(64)
+    fun peekActiveWindowSignature(): WindowSignature? {
+        val root = rootInActiveWindow ?: return null
+        return try {
+            val winId = root.windowId
+            val pkg = root.packageName?.toString().orEmpty()
+            var dispId = Display.DEFAULT_DISPLAY
+            val winList = windows
+            if (winList != null) {
+                for (w in winList) {
+                    try {
+                        if (w.id == winId && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            dispId = w.displayId
+                        }
+                    } finally {
+                        @Suppress("DEPRECATION")
+                        try {
+                            w.recycle()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+            WindowSignature(windowId = winId, displayId = dispId, packageName = pkg)
+        } finally {
+            @Suppress("DEPRECATION")
+            try {
+                root.recycle()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Captures ALL interactive windows (not just a truncated 240-node `rootInActiveWindow`) so
+     * status bar, heads-up notifications, IME soft keyboard, credential/autofill overlays, and
+     * multi-window layers are inspected, masked, or fail-closed paused cleanly.
+     */
+    fun captureTree(maxNodes: Int = 1200, displayHeightPx: Int = 0): CapturedTree {
+        val result = ArrayList<RawUiNode>(128)
+        val sensitiveOverlayRects = ArrayList<UiRect>()
+        var nextIndex = 0u
+        var treeTruncated = false
+        var protectedWindowDetected = false
+        var protectedWindowReason = ""
+        var activeWindowId = -1
+        var activeDisplayId = Display.DEFAULT_DISPLAY
+        var activePackage = ""
+        var windowsInspected = 0u
+
+        val interactiveWindows: List<AccessibilityWindowInfo> = try {
+            windows ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        if (interactiveWindows.isNotEmpty()) {
+            for (win in interactiveWindows) {
+                try {
+                    windowsInspected += 1u
+                    val winKind = mapWindowKind(win.type)
+                    val winId = win.id
+                    val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        win.displayId
+                    } else {
+                        Display.DEFAULT_DISPLAY
+                    }
+                    val winActive = win.isActive
+                    val winFocused = win.isFocused
+                    val winLayer = win.layer
+                    val winTitle = capStr(win.title?.toString().orEmpty(), 128)
+                    val wRect = Rect()
+                    win.getBoundsInScreen(wRect)
+                    val uiWinRect = UiRect(wRect.left, wRect.top, wRect.right, wRect.bottom)
+
+                    val root = try {
+                        win.root
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val rootPkg = capStr(root?.packageName?.toString().orEmpty(), 160)
+
+                    if (winActive && winKind == UiWindowKind.APPLICATION) {
+                        activeWindowId = winId
+                        activeDisplayId = dispId
+                        if (rootPkg.isNotEmpty()) {
+                            activePackage = rootPkg
+                        }
+                    }
+
+                    // Skip our own app/HUD window from protected detection; HUD bounds are masked separately.
+                    val isSelfWin = rootPkg.equals(packageName, ignoreCase = true)
+
+                    if (!isSelfWin && wRect.width() > 0 && wRect.height() > 0) {
+                        when (winKind) {
+                            UiWindowKind.INPUT_METHOD -> {
+                                // Always mask soft keyboard / IME area in JPEG and omit keys from prompt.
+                                sensitiveOverlayRects.add(uiWinRect)
+                            }
+                            UiWindowKind.SYSTEM -> {
+                                val titleLow = winTitle.lowercase()
+                                val isFullScreenSystem = displayHeightPx > 0 &&
+                                    wRect.height() >= (displayHeightPx * 80) / 100
+                                val isNotificationOrLock = titleLow.contains("notification") ||
+                                    titleLow.contains("keyguard") ||
+                                    titleLow.contains("lock") ||
+                                    titleLow.contains("biometric") ||
+                                    titleLow.contains("credential") ||
+                                    titleLow.contains("autofill")
+                                if (isFullScreenSystem && (isNotificationOrLock || (root != null && root.childCount > 0))) {
+                                    protectedWindowDetected = true
+                                    if (protectedWindowReason.isEmpty()) {
+                                        protectedWindowReason = "System notification shade, lockscreen, or overlay active ($winTitle)"
+                                    }
+                                } else {
+                                    // Status bar, nav bar, heads-up notification banner -> mask in JPEG.
+                                    sensitiveOverlayRects.add(uiWinRect)
+                                }
+                            }
+                            UiWindowKind.ACCESSIBILITY_OVERLAY -> {
+                                sensitiveOverlayRects.add(uiWinRect)
+                            }
+                            else -> Unit
+                        }
+                    }
+
+                    if (root != null) {
+                        val traverseResult = traverseWindowRoot(
+                            root = root,
+                            winId = winId,
+                            dispId = dispId,
+                            winKind = winKind,
+                            winActive = winActive,
+                            winFocused = winFocused,
+                            winLayer = winLayer,
+                            winTitle = winTitle,
+                            result = result,
+                            startIndex = nextIndex,
+                            maxNodes = maxNodes,
+                        )
+                        nextIndex = traverseResult.nextIndex
+                        if (traverseResult.truncated) {
+                            treeTruncated = true
+                        }
+                    }
+                } finally {
+                    @Suppress("DEPRECATION")
+                    try {
+                        win.recycle()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } else {
+            val root = rootInActiveWindow
+            if (root != null) {
+                windowsInspected = 1u
+                activeWindowId = root.windowId
+                activePackage = capStr(root.packageName?.toString().orEmpty(), 160)
+                val traverseResult = traverseWindowRoot(
+                    root = root,
+                    winId = activeWindowId,
+                    dispId = Display.DEFAULT_DISPLAY,
+                    winKind = UiWindowKind.APPLICATION,
+                    winActive = true,
+                    winFocused = true,
+                    winLayer = 1,
+                    winTitle = "",
+                    result = result,
+                    startIndex = nextIndex,
+                    maxNodes = maxNodes,
+                )
+                if (traverseResult.truncated) {
+                    treeTruncated = true
+                }
+            }
+        }
+
+        val meta = UiTreeMeta(
+            activeWindowId = activeWindowId,
+            activeDisplayId = activeDisplayId,
+            activePackage = activePackage,
+            treeTruncated = treeTruncated,
+            windowsInspected = windowsInspected,
+            protectedWindowDetected = protectedWindowDetected,
+            protectedWindowReason = protectedWindowReason,
+            sensitiveOverlayRects = sensitiveOverlayRects,
+            windowChangedDuringCapture = false,
+        )
+        return CapturedTree(nodes = result, meta = meta)
+    }
+
+    private data class TraverseResult(val nextIndex: UInt, val truncated: Boolean)
+
+    private fun traverseWindowRoot(
+        root: AccessibilityNodeInfo,
+        winId: Int,
+        dispId: Int,
+        winKind: UiWindowKind,
+        winActive: Boolean,
+        winFocused: Boolean,
+        winLayer: Int,
+        winTitle: String,
+        result: ArrayList<RawUiNode>,
+        startIndex: UInt,
+        maxNodes: Int,
+    ): TraverseResult {
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, UInt?>>()
         queue.add(root to null)
-        var nextIndex = 0u
+        var nextIndex = startIndex
+        var truncated = false
 
         try {
-            while (queue.isNotEmpty() && result.size < maxNodes) {
+            while (queue.isNotEmpty()) {
+                if (result.size >= maxNodes) {
+                    truncated = true
+                    break
+                }
                 val (node, parentIndex) = queue.removeFirst()
                 val myIndex = nextIndex
                 nextIndex += 1u
@@ -96,11 +316,18 @@ class AgentAccessibilityService : AccessibilityService() {
                         RawUiNode(
                             index = myIndex,
                             parentIndex = parentIndex,
-                            packageName = node.packageName?.toString().orEmpty(),
-                            className = node.className?.toString().orEmpty(),
-                            viewId = node.viewIdResourceName.orEmpty(),
-                            text = if (isPwd) "" else node.text?.toString().orEmpty(),
-                            contentDesc = node.contentDescription?.toString().orEmpty(),
+                            windowId = winId,
+                            displayId = dispId,
+                            windowKind = winKind,
+                            windowActive = winActive,
+                            windowFocused = winFocused,
+                            windowLayer = winLayer,
+                            windowTitle = winTitle,
+                            packageName = capStr(node.packageName?.toString().orEmpty(), 160),
+                            className = capStr(node.className?.toString().orEmpty(), 160),
+                            viewId = capStr(node.viewIdResourceName.orEmpty(), 160),
+                            text = if (isPwd) "" else capStr(node.text?.toString().orEmpty(), 256),
+                            contentDesc = if (isPwd) "" else capStr(node.contentDescription?.toString().orEmpty(), 256),
                             bounds = UiRect(
                                 left = rect.left,
                                 top = rect.top,
@@ -119,7 +346,10 @@ class AgentAccessibilityService : AccessibilityService() {
 
                     val childCount = node.childCount
                     for (i in 0 until childCount) {
-                        if (result.size + queue.size >= maxNodes) break
+                        if (result.size + queue.size >= maxNodes) {
+                            truncated = true
+                            break
+                        }
                         val child = node.getChild(i)
                         if (child != null) {
                             queue.add(child to myIndex)
@@ -143,23 +373,25 @@ class AgentAccessibilityService : AccessibilityService() {
                 }
             }
         }
-        return result
+        return TraverseResult(nextIndex = nextIndex, truncated = truncated)
     }
 
     fun executeAction(
         action: AgentAction,
+        target: ActionTargetBinding,
         isCancelled: () -> Boolean,
     ): ActionExecutionResult {
         if (isCancelled()) {
             return ActionExecutionResult(success = false, message = "Cancelled before execution")
         }
         return when (action) {
-            is AgentAction.Tap -> dispatchPointGesture(action.x, action.y, 70L)
-            is AgentAction.TapNode -> dispatchPointGesture(action.x, action.y, 70L)
+            is AgentAction.Tap -> dispatchPointGesture(action.x, action.y, 70L, isCancelled)
+            is AgentAction.TapNode -> executeTapNode(action, target, isCancelled)
             is AgentAction.LongPress -> dispatchPointGesture(
                 action.x,
                 action.y,
                 action.durationMs.toLong().coerceIn(400L, 3000L),
+                isCancelled,
             )
             is AgentAction.Swipe -> dispatchSwipeGesture(
                 action.startX,
@@ -167,23 +399,149 @@ class AgentAccessibilityService : AccessibilityService() {
                 action.endX,
                 action.endY,
                 action.durationMs.toLong().coerceIn(100L, 2000L),
+                isCancelled,
             )
-            is AgentAction.Scroll -> executeScroll(action)
-            is AgentAction.TypeText -> executeTypeText(action)
-            is AgentAction.GlobalAction -> executeGlobalAction(action.action)
-            is AgentAction.OpenApp -> executeOpenApp(action.packageName)
+            // Scroll uses the exact pre-computed & Rust-validated trajectory without recomputing coordinates.
+            is AgentAction.Scroll -> dispatchSwipeGesture(
+                action.startX,
+                action.startY,
+                action.endX,
+                action.endY,
+                action.durationMs.toLong().coerceIn(100L, 2000L),
+                isCancelled,
+            )
+            is AgentAction.TypeText -> executeTypeText(action, target, isCancelled)
+            is AgentAction.GlobalAction -> executeGlobalAction(action.action, isCancelled)
+            is AgentAction.OpenApp -> executeOpenApp(action.packageName, isCancelled)
             is AgentAction.Wait -> executeWait(action.durationMs.toLong(), isCancelled)
             is AgentAction.Done -> ActionExecutionResult(success = true, message = action.summary)
         }
     }
 
-    private fun dispatchPointGesture(x: Int, y: Int, durationMs: Long): ActionExecutionResult {
+    /**
+     * Executes TapNode via direct `ACTION_CLICK` on the live validated AccessibilityNodeInfo when
+     * supported, falling back to coordinate gesture ONLY if the live node exists, does not support
+     * ACTION_CLICK, and still passes cancellation + bounds checks.
+     */
+    private fun executeTapNode(
+        action: AgentAction.TapNode,
+        target: ActionTargetBinding,
+        isCancelled: () -> Boolean,
+    ): ActionExecutionResult {
+        if (isCancelled()) {
+            return ActionExecutionResult(success = false, message = "Cancelled before tap_node")
+        }
+        val liveNode = findBoundLiveNode(target, requireEditable = false)
+            ?: return ActionExecutionResult(
+                success = false,
+                message = "Target node ${action.nodeId} no longer matches live Accessibility tree",
+            )
+        try {
+            if (isNodeLiveSensitive(liveNode)) {
+                return ActionExecutionResult(
+                    success = false,
+                    message = "Refused tapping sensitive live node",
+                )
+            }
+            if (isCancelled()) {
+                return ActionExecutionResult(success = false, message = "Cancelled before ACTION_CLICK")
+            }
+
+            // Try direct ACTION_CLICK on the live node itself if clickable / supports ACTION_CLICK.
+            val supportsClick = liveNode.isClickable ||
+                liveNode.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+            if (supportsClick) {
+                if (liveNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return ActionExecutionResult(
+                        success = true,
+                        message = "Performed direct ACTION_CLICK on ${action.nodeId}",
+                    )
+                }
+            }
+
+            // Check immediate clickable parent inside the exact same window/package if child is non-clickable label.
+            var parent = liveNode.parent
+            var depth = 0
+            while (parent != null && depth < 3) {
+                try {
+                    val sameWindow = target.windowId < 0 || parent.windowId == target.windowId
+                    val samePkg = target.packageName.isEmpty() ||
+                        parent.packageName?.toString().orEmpty() == target.packageName
+                    if (sameWindow && samePkg && !isNodeLiveSensitive(parent) && parent.isClickable) {
+                        if (isCancelled()) {
+                            return ActionExecutionResult(success = false, message = "Cancelled before parent ACTION_CLICK")
+                        }
+                        if (parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                            return ActionExecutionResult(
+                                success = true,
+                                message = "Performed direct ACTION_CLICK on clickable parent of ${action.nodeId}",
+                            )
+                        }
+                        break
+                    }
+                    val next = parent.parent
+                    @Suppress("DEPRECATION")
+                    try {
+                        parent.recycle()
+                    } catch (_: Exception) {
+                    }
+                    parent = next
+                    depth += 1
+                } catch (_: Exception) {
+                    @Suppress("DEPRECATION")
+                    try {
+                        parent.recycle()
+                    } catch (_: Exception) {
+                    }
+                    parent = null
+                }
+            }
+            if (parent != null) {
+                @Suppress("DEPRECATION")
+                try {
+                    parent.recycle()
+                } catch (_: Exception) {
+                }
+            }
+
+            // Fallback to gesture ONLY when live node is still present & contains validated coordinates.
+            val rect = Rect()
+            liveNode.getBoundsInScreen(rect)
+            if (!rect.contains(action.x, action.y)) {
+                return ActionExecutionResult(
+                    success = false,
+                    message = "Live node bounds shifted away from validated coordinates",
+                )
+            }
+            return dispatchPointGesture(action.x, action.y, 70L, isCancelled)
+        } finally {
+            @Suppress("DEPRECATION")
+            try {
+                liveNode.recycle()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun dispatchPointGesture(
+        x: Int,
+        y: Int,
+        durationMs: Long,
+        isCancelled: () -> Boolean,
+    ): ActionExecutionResult {
+        if (isCancelled()) {
+            return ActionExecutionResult(success = false, message = "Cancelled before gesture dispatch")
+        }
         if (x < 0 || y < 0) {
             return ActionExecutionResult(success = false, message = "Negative gesture coordinates")
         }
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-        return dispatchAndAwaitGesture(GestureDescription.Builder().addStroke(stroke).build(), durationMs + 1500L)
+        return dispatchAndAwaitGesture(
+            GestureDescription.Builder().addStroke(stroke).build(),
+            durationMs + 1500L,
+            isCancelled,
+        )
     }
 
     private fun dispatchSwipeGesture(
@@ -192,19 +550,40 @@ class AgentAccessibilityService : AccessibilityService() {
         endX: Int,
         endY: Int,
         durationMs: Long,
+        isCancelled: () -> Boolean,
     ): ActionExecutionResult {
+        if (isCancelled()) {
+            return ActionExecutionResult(success = false, message = "Cancelled before swipe dispatch")
+        }
+        if (startX < 0 || startY < 0 || endX < 0 || endY < 0) {
+            return ActionExecutionResult(success = false, message = "Negative swipe coordinates")
+        }
         val path = Path().apply {
             moveTo(startX.toFloat(), startY.toFloat())
             lineTo(endX.toFloat(), endY.toFloat())
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-        return dispatchAndAwaitGesture(GestureDescription.Builder().addStroke(stroke).build(), durationMs + 1500L)
+        return dispatchAndAwaitGesture(
+            GestureDescription.Builder().addStroke(stroke).build(),
+            durationMs + 1500L,
+            isCancelled,
+        )
     }
 
+    /**
+     * Dispatches a gesture via AccessibilityService and awaits completion in short cancellable slices.
+     * Note: once Android OS accepts `dispatchGesture()`, the OS compositor/input pipeline may still
+     * finish the already-dispatched stroke even if Stop is pressed mid-stroke; subsequent actions
+     * are immediately blocked.
+     */
     private fun dispatchAndAwaitGesture(
         gesture: GestureDescription,
         timeoutMs: Long,
+        isCancelled: () -> Boolean,
     ): ActionExecutionResult {
+        if (isCancelled()) {
+            return ActionExecutionResult(success = false, message = "Cancelled before dispatchGesture")
+        }
         val latch = CountDownLatch(1)
         val completed = AtomicBoolean(false)
         val cancelled = AtomicBoolean(false)
@@ -232,129 +611,179 @@ class AgentAccessibilityService : AccessibilityService() {
             )
         }
 
-        val finished = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
+            if (isCancelled()) {
+                return ActionExecutionResult(
+                    success = false,
+                    message = "Cancelled while awaiting gesture completion",
+                )
+            }
+            try {
+                if (latch.await(50L, TimeUnit.MILLISECONDS)) {
+                    break
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return ActionExecutionResult(
+                    success = false,
+                    message = "Interrupted while awaiting gesture completion",
+                )
+            }
+        }
+
         return when {
-            !finished -> ActionExecutionResult(success = false, message = "Gesture callback timed out")
             completed.get() -> ActionExecutionResult(success = true, message = "Gesture completed")
             cancelled.get() -> ActionExecutionResult(success = false, message = "Gesture cancelled by system")
-            else -> ActionExecutionResult(success = false, message = "Gesture ended without completion")
+            else -> ActionExecutionResult(success = false, message = "Gesture callback timed out")
         }
     }
 
-    private fun executeScroll(action: AgentAction.Scroll): ActionExecutionResult {
-        val dist = action.distancePx.coerceIn(80, 1600)
-        val half = dist / 2
-        // Natural touch scroll: "down" swipes finger upward to reveal content lower down.
-        val (sx, sy, ex, ey) = when (action.direction) {
-            ScrollDirection.DOWN -> arrayOf(action.x, action.y + half, action.x, (action.y - half).coerceAtLeast(1))
-            ScrollDirection.UP -> arrayOf(action.x, (action.y - half).coerceAtLeast(1), action.x, action.y + half)
-            ScrollDirection.RIGHT -> arrayOf(action.x + half, action.y, (action.x - half).coerceAtLeast(1), action.y)
-            ScrollDirection.LEFT -> arrayOf((action.x - half).coerceAtLeast(1), action.y, action.x + half, action.y)
-        }
-        return dispatchSwipeGesture(sx, sy, ex, ey, 350L)
-    }
-
-    private fun executeTypeText(action: AgentAction.TypeText): ActionExecutionResult {
+    /**
+     * Safe TypeText execution:
+     * - Requires matching live editable non-sensitive node bound to `target`
+     * - Never blindly taps non-editable coordinates
+     * - Never falls back to arbitrary focused fields
+     * - Never uses system clipboard paste
+     * - Never swallows InterruptedException and re-checks cancellation before every side effect
+     */
+    private fun executeTypeText(
+        action: AgentAction.TypeText,
+        target: ActionTargetBinding,
+        isCancelled: () -> Boolean,
+    ): ActionExecutionResult {
         if (action.sensitiveTarget) {
             return ActionExecutionResult(
                 success = false,
                 message = "Refused typing into sensitive target",
             )
         }
-
-        // If coordinates were provided, focus the field first.
-        val tx = action.targetX
-        val ty = action.targetY
-        if (tx != null && ty != null) {
-            dispatchPointGesture(tx, ty, 60L)
-            try {
-                Thread.sleep(120)
-            } catch (_: InterruptedException) {
-            }
+        if (isCancelled()) {
+            return ActionExecutionResult(success = false, message = "Cancelled before type_text")
         }
 
-        val target = findEditableNode(tx, ty)
+        val liveTarget = findBoundLiveNode(target, requireEditable = true)
             ?: return ActionExecutionResult(
                 success = false,
-                message = "No focused or editable text field found",
+                message = "Bound live editable text field not found or changed",
             )
 
         try {
-            if (target.isPassword || isPasswordInputType(target.inputType)) {
+            if (!liveTarget.isEditable || isNodeLiveSensitive(liveTarget)) {
                 return ActionExecutionResult(
                     success = false,
-                    message = "Refused typing into password field",
+                    message = "Refused typing into non-editable or sensitive field",
                 )
+            }
+
+            if (!liveTarget.isFocused) {
+                if (isCancelled()) {
+                    return ActionExecutionResult(success = false, message = "Cancelled before focus")
+                }
+                val focused = liveTarget.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ||
+                    liveTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                if (!focused) {
+                    return ActionExecutionResult(
+                        success = false,
+                        message = "Failed to focus verified editable field",
+                    )
+                }
+                // Cancellable short settle wait; never swallow InterruptedException.
+                val waitEnd = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(80L)
+                while (System.nanoTime() < waitEnd) {
+                    if (isCancelled()) {
+                        return ActionExecutionResult(success = false, message = "Cancelled during focus settle")
+                    }
+                    try {
+                        Thread.sleep(20L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return ActionExecutionResult(success = false, message = "Interrupted during focus settle")
+                    }
+                }
+                liveTarget.refresh()
+                if (!liveTarget.isEditable || isNodeLiveSensitive(liveTarget)) {
+                    return ActionExecutionResult(
+                        success = false,
+                        message = "Live field became sensitive or non-editable after focus",
+                    )
+                }
+            }
+
+            if (isCancelled()) {
+                return ActionExecutionResult(success = false, message = "Cancelled before ACTION_SET_TEXT")
             }
 
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, action.text)
             }
-            if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                return ActionExecutionResult(success = true, message = "Text entered via ACTION_SET_TEXT")
-            }
-
-            // Fallback to clipboard paste ONLY for verified non-sensitive text, then immediately clear clipboard.
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("agentdroid_input", action.text))
-            val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-            clearClipboard(cm)
-
-            return if (pasted) {
-                ActionExecutionResult(success = true, message = "Text entered via non-sensitive paste fallback")
+            return if (liveTarget.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                ActionExecutionResult(success = true, message = "Text entered via ACTION_SET_TEXT")
             } else {
-                ActionExecutionResult(success = false, message = "Failed to set text on target field")
+                ActionExecutionResult(
+                    success = false,
+                    message = "ACTION_SET_TEXT failed on verified editable field (clipboard paste disabled)",
+                )
             }
         } finally {
             @Suppress("DEPRECATION")
             try {
-                target.recycle()
+                liveTarget.recycle()
             } catch (_: Exception) {
             }
         }
     }
 
-    private fun clearClipboard(cm: ClipboardManager) {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                cm.clearPrimaryClip()
-            } else {
-                cm.setPrimaryClip(ClipData.newPlainText("", ""))
-            }
+    /**
+     * Locates the exact live AccessibilityNodeInfo matching `target` (windowId, packageName,
+     * viewId, className, bounds within 12px tolerance, and editability/label constraints).
+     */
+    private fun findBoundLiveNode(
+        target: ActionTargetBinding,
+        requireEditable: Boolean,
+    ): AccessibilityNodeInfo? {
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        val winList = try {
+            windows ?: emptyList()
         } catch (_: Exception) {
+            emptyList()
         }
-    }
-
-    private fun findEditableNode(targetX: Int?, targetY: Int?): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focused != null && focused.isEditable) {
-            @Suppress("DEPRECATION")
-            root.recycle()
-            return focused
-        }
-        if (focused != null) {
-            @Suppress("DEPRECATION")
-            focused.recycle()
+        if (winList.isNotEmpty()) {
+            for (w in winList) {
+                try {
+                    val kind = mapWindowKind(w.type)
+                    val dispOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        w.displayId == target.displayId
+                    } else {
+                        true
+                    }
+                    val winOk = target.windowId < 0 || w.id == target.windowId
+                    if (kind == UiWindowKind.APPLICATION && dispOk && winOk) {
+                        w.root?.let { roots.add(it) }
+                    }
+                } finally {
+                    @Suppress("DEPRECATION")
+                    try {
+                        w.recycle()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } else {
+            rootInActiveWindow?.let { roots.add(it) }
         }
 
         var match: AccessibilityNodeInfo? = null
         val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
+        roots.forEach { queue.add(it) }
+
         while (queue.isNotEmpty()) {
             val node = queue.removeFirst()
             var keep = false
             try {
-                if (node.isEditable && node.isVisibleToUser) {
-                    if (targetX != null && targetY != null) {
-                        val rect = Rect()
-                        node.getBoundsInScreen(rect)
-                        if (rect.contains(targetX, targetY)) {
-                            match = node
-                            keep = true
-                            break
-                        }
-                    } else if (match == null) {
+                if (node.isVisibleToUser && (!requireEditable || node.isEditable)) {
+                    val pkg = node.packageName?.toString().orEmpty()
+                    if (!pkg.equals(packageName, ignoreCase = true) && matchesTargetBinding(node, target, requireEditable)) {
                         match = node
                         keep = true
                         break
@@ -383,7 +812,64 @@ class AgentAccessibilityService : AccessibilityService() {
         return match
     }
 
-    private fun executeGlobalAction(action: GlobalNavAction): ActionExecutionResult {
+    private fun matchesTargetBinding(
+        node: AccessibilityNodeInfo,
+        target: ActionTargetBinding,
+        requireEditable: Boolean,
+    ): Boolean {
+        if (target.windowId >= 0 && node.windowId != target.windowId) return false
+        val pkg = node.packageName?.toString().orEmpty()
+        if (target.packageName.isNotEmpty() && pkg != target.packageName) return false
+        if (target.viewId.isNotEmpty() && node.viewIdResourceName.orEmpty() != target.viewId) return false
+        if (target.className.isNotEmpty()) {
+            val shortCls = node.className?.toString().orEmpty().substringAfterLast('.')
+            if (!shortCls.equals(target.className, ignoreCase = true)) return false
+        }
+        if (!requireEditable && target.label.isNotEmpty()) {
+            val liveText = node.text?.toString()?.trim().orEmpty()
+            val liveDesc = node.contentDescription?.toString()?.trim().orEmpty()
+            val liveLabel = liveText.ifEmpty { liveDesc }
+            if (!liveLabel.equals(target.label, ignoreCase = true)) return false
+        }
+        val expectedBounds = target.bounds
+        if (expectedBounds != null) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (kotlin.math.abs(r.left - expectedBounds.left) > MAX_BOUNDS_DRIFT_PX ||
+                kotlin.math.abs(r.top - expectedBounds.top) > MAX_BOUNDS_DRIFT_PX ||
+                kotlin.math.abs(r.right - expectedBounds.right) > MAX_BOUNDS_DRIFT_PX ||
+                kotlin.math.abs(r.bottom - expectedBounds.bottom) > MAX_BOUNDS_DRIFT_PX
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun isNodeLiveSensitive(node: AccessibilityNodeInfo): Boolean {
+        if (node.isPassword || isPasswordInputType(node.inputType)) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            node.isAccessibilityDataSensitive
+        ) {
+            return true
+        }
+        val combined = buildString {
+            append(node.viewIdResourceName.orEmpty())
+            append(' ')
+            append(node.text?.toString().orEmpty())
+            append(' ')
+            append(node.contentDescription?.toString().orEmpty())
+        }.lowercase()
+        return LIVE_SENSITIVE_MARKERS.any { combined.contains(it) }
+    }
+
+    private fun executeGlobalAction(
+        action: GlobalNavAction,
+        isCancelled: () -> Boolean,
+    ): ActionExecutionResult {
+        if (isCancelled()) {
+            return ActionExecutionResult(success = false, message = "Cancelled before global action")
+        }
         val code = when (action) {
             GlobalNavAction.BACK -> GLOBAL_ACTION_BACK
             GlobalNavAction.HOME -> GLOBAL_ACTION_HOME
@@ -397,7 +883,13 @@ class AgentAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun executeOpenApp(targetPackage: String): ActionExecutionResult {
+    private fun executeOpenApp(
+        targetPackage: String,
+        isCancelled: () -> Boolean,
+    ): ActionExecutionResult {
+        if (isCancelled()) {
+            return ActionExecutionResult(success = false, message = "Cancelled before open_app")
+        }
         if (targetPackage.equals(packageName, ignoreCase = true)) {
             return ActionExecutionResult(
                 success = false,
@@ -410,6 +902,9 @@ class AgentAccessibilityService : AccessibilityService() {
                 message = "App package not found or not launchable: $targetPackage",
             )
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (isCancelled()) {
+            return ActionExecutionResult(success = false, message = "Cancelled before startActivity")
+        }
         return try {
             startActivity(launch)
             ActionExecutionResult(success = true, message = "Launched $targetPackage")
@@ -420,19 +915,32 @@ class AgentAccessibilityService : AccessibilityService() {
 
     private fun executeWait(durationMs: Long, isCancelled: () -> Boolean): ActionExecutionResult {
         val capped = durationMs.coerceIn(100L, 5000L)
-        val deadline = System.currentTimeMillis() + capped
-        while (System.currentTimeMillis() < deadline) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(capped)
+        while (System.nanoTime() < deadline) {
             if (isCancelled()) {
                 return ActionExecutionResult(success = false, message = "Wait cancelled")
             }
             try {
                 Thread.sleep(50L)
             } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
                 return ActionExecutionResult(success = false, message = "Wait interrupted")
             }
         }
         return ActionExecutionResult(success = true, message = "Waited ${capped}ms")
     }
+
+    private fun mapWindowKind(type: Int): UiWindowKind = when (type) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> UiWindowKind.APPLICATION
+        AccessibilityWindowInfo.TYPE_SYSTEM -> UiWindowKind.SYSTEM
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> UiWindowKind.INPUT_METHOD
+        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> UiWindowKind.ACCESSIBILITY_OVERLAY
+        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> UiWindowKind.SPLIT_SCREEN_DIVIDER
+        else -> UiWindowKind.UNKNOWN
+    }
+
+    private fun capStr(s: String, maxChars: Int): String =
+        if (s.length <= maxChars) s else s.substring(0, maxChars)
 
     private fun isPasswordInputType(inputType: Int): Boolean {
         val variation = inputType and InputType.TYPE_MASK_VARIATION
@@ -445,6 +953,26 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val MAX_BOUNDS_DRIFT_PX = 12
+        private val LIVE_SENSITIVE_MARKERS = listOf(
+            "password",
+            "kata sandi",
+            "passcode",
+            "kode otp",
+            "otp",
+            "verification code",
+            "kode verifikasi",
+            "security code",
+            "kode keamanan",
+            "kode pin",
+            "cvv",
+            "cvc",
+            "seed phrase",
+            "recovery phrase",
+            "api key",
+            "biometric",
+        )
+
         private val instanceRef = AtomicReference<AgentAccessibilityService?>(null)
 
         fun current(): AgentAccessibilityService? = instanceRef.get()

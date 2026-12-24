@@ -6,12 +6,14 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -53,6 +55,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Protect onboarding and API key entry window against screenshots and screen capture.
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContentView(R.layout.activity_main)
 
         bindViews()
@@ -130,6 +134,17 @@ class MainActivity : Activity() {
     private fun wireButtons() {
         checkboxConsent.setOnCheckedChangeListener { _, isChecked ->
             KeyStoreVault.setConsentGranted(this, isChecked)
+            if (!isChecked) {
+                // Immediately terminate any running session when privacy consent is revoked.
+                SessionService.requestEmergencyStop("Privacy consent revoked by user")
+                try {
+                    val stopIntent = Intent(this, SessionService::class.java).apply {
+                        action = SessionService.ACTION_STOP
+                    }
+                    startService(stopIntent)
+                } catch (_: Exception) {
+                }
+            }
         }
 
         btnAccessibility.setOnClickListener {
@@ -199,10 +214,13 @@ class MainActivity : Activity() {
 
         btnStop.setOnClickListener {
             SessionService.requestEmergencyStop("Stopped from MainActivity")
-            val stopIntent = Intent(this, SessionService::class.java).apply {
-                action = SessionService.ACTION_STOP
+            try {
+                val stopIntent = Intent(this, SessionService::class.java).apply {
+                    action = SessionService.ACTION_STOP
+                }
+                startService(stopIntent)
+            } catch (_: Exception) {
             }
-            startService(stopIntent)
         }
     }
 
@@ -222,7 +240,7 @@ class MainActivity : Activity() {
             val resultText = try {
                 val res = testGeminiApiKey(keyToTest, model, 12_000uL)
                 if (res.ok) {
-                    "OK (HTTP ${res.httpStatus}) · Model ${res.model} verified."
+                    "OK · ${res.message}"
                 } else {
                     "Failed (HTTP ${res.httpStatus}): ${res.message}"
                 }
@@ -267,10 +285,15 @@ class MainActivity : Activity() {
         pendingCommand = command
         pendingModel = model
 
-        // Android 14 requires a fresh MediaProjection consent token per session.
+        // Android 14+: request full default-display capture (avoid single-app partial share).
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
         @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+        startActivityForResult(captureIntent, REQ_MEDIA_PROJECTION)
     }
 
     @Deprecated("Using standard platform Activity result without AndroidX.")
@@ -283,6 +306,10 @@ class MainActivity : Activity() {
             pendingModel = null
             if (resultCode != RESULT_OK || data == null || command.isNullOrEmpty()) {
                 sessionLogText.text = "Screen capture consent cancelled."
+                return
+            }
+            if (!KeyStoreVault.isConsentGranted(this)) {
+                sessionLogText.text = "Privacy consent was revoked before start."
                 return
             }
             val svcIntent = Intent(this, SessionService::class.java).apply {

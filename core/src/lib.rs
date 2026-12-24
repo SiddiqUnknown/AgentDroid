@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use brain::gemini_http::{GeminiHttpBrain, DEFAULT_GEMINI_MODEL};
 pub use brain::{AgentAction, ApiTestResult, GlobalNavAction, ScrollDirection};
-pub use safety::ConfirmationRequest;
+pub use safety::{ActionTargetBinding, ConfirmationRequest};
 pub use session::{
     ActionExecutionResult, AgentError, AgentState, ResolveOutcome, SessionConfig, SessionCore,
     StepOutcome,
 };
-pub use tree::{RawUiNode, UiRect};
+pub use tree::{RawUiNode, UiRect, UiTreeMeta, UiWindowKind};
 
 uniffi::setup_scaffolding!();
 
@@ -37,6 +37,10 @@ impl Session {
         self.core.session_id()
     }
 
+    pub fn current_epoch(&self) -> u64 {
+        self.core.current_epoch()
+    }
+
     pub fn state(&self) -> AgentState {
         self.core.state()
     }
@@ -53,16 +57,46 @@ impl Session {
         self.core.resume()
     }
 
-    pub fn refresh_snapshot(&self, nodes: Vec<RawUiNode>) {
-        self.core.refresh_snapshot(nodes);
+    pub fn refresh_snapshot(&self, nodes: Vec<RawUiNode>, meta: UiTreeMeta) {
+        self.core.refresh_snapshot_with_meta(nodes, meta);
     }
 
-    pub fn step(&self, frame_id: u64, nodes: Vec<RawUiNode>) -> Result<StepOutcome, AgentError> {
-        self.core.step(frame_id, nodes)
+    pub fn notify_geometry_changed(&self, reason: String) {
+        self.core.notify_geometry_changed(reason);
+    }
+
+    pub fn step(
+        &self,
+        frame_id: u64,
+        nodes: Vec<RawUiNode>,
+        meta: UiTreeMeta,
+    ) -> Result<StepOutcome, AgentError> {
+        self.core.step_with_meta(frame_id, nodes, meta)
     }
 
     pub fn resolve(&self, confirm_id: String, approved: bool) -> Result<ResolveOutcome, AgentError> {
         self.core.resolve(confirm_id, approved)
+    }
+
+    pub fn verify_before_execute(
+        &self,
+        action_id: String,
+        live_nodes: Vec<RawUiNode>,
+        live_meta: UiTreeMeta,
+        live_display_width: u32,
+        live_display_height: u32,
+        live_rotation_degrees: i32,
+        live_display_id: i32,
+    ) -> Result<(), AgentError> {
+        self.core.verify_before_execute(
+            action_id,
+            live_nodes,
+            live_meta,
+            live_display_width,
+            live_display_height,
+            live_rotation_degrees,
+            live_display_id,
+        )
     }
 
     pub fn report(

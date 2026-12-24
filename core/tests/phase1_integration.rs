@@ -18,7 +18,9 @@ use agentdroid_core::session::{
     ActionExecutionResult, AgentError, AgentState, ResolveOutcome, SessionConfig, SessionCore,
     StepOutcome,
 };
-use agentdroid_core::tree::{RawUiNode, UiRect, UiSnapshot, DEFAULT_SELF_PACKAGE, REDACTED_LABEL};
+use agentdroid_core::tree::{
+    RawUiNode, UiRect, UiSnapshot, UiWindowKind, DEFAULT_SELF_PACKAGE, REDACTED_LABEL,
+};
 use serde_json::{json, Value};
 
 fn make_non_black_rgba(width: u32, height: u32, row_stride: u32, pixel_stride: u32, seed: u8) -> Vec<u8> {
@@ -47,6 +49,13 @@ fn make_node(
     RawUiNode {
         index,
         parent_index: parent,
+        window_id: 1,
+        display_id: 0,
+        window_kind: UiWindowKind::Application,
+        window_active: true,
+        window_focused: true,
+        window_layer: 1,
+        window_title: String::new(),
         package_name: pkg.to_string(),
         class_name: "android.widget.Button".to_string(),
         view_id: format!("com.example:id/node_{index}"),
@@ -101,6 +110,7 @@ impl BrainProvider for ScriptedBrain {
                 tool_call: RawToolCall::Done {
                     summary: "completed".to_string(),
                 },
+                call_id: None,
                 model_parts: vec![json!({
                     "functionCall": { "name": "done", "args": { "summary": "completed" } }
                 })],
@@ -114,35 +124,30 @@ impl BrainProvider for ScriptedBrain {
 
 #[test]
 fn test_rgba_padded_validation_overflow_downscale_and_masking() {
-    // Reject pixel_stride < 4
     assert!(matches!(
         validate_rgba_layout(100, 100, 400, 3, 40_000),
         Err(FrameError::InvalidPixelStride { pixel_stride: 3 })
     ));
 
-    // Reject row_stride < width * pixel_stride
     assert!(matches!(
         validate_rgba_layout(100, 100, 396, 4, 50_000),
         Err(FrameError::RowStrideTooSmall { .. })
     ));
 
-    // Reject buffer smaller than required bytes
     assert!(matches!(
         validate_rgba_layout(100, 100, 416, 4, 41_000),
         Err(FrameError::BufferTooSmall { .. })
     ));
 
-    // Reject arithmetic overflow / huge dimensions
     assert!(matches!(
         validate_rgba_layout(u32::MAX, u32::MAX, u32::MAX, 4, usize::MAX),
         Err(FrameError::InvalidDimensions { .. })
     ));
 
-    // Valid padded RGBA larger than 1280px must downscale cleanly to <= 1280px longest side
     let w = 1440u32;
     let h = 2560u32;
     let pixel_stride = 4u32;
-    let row_stride = w * pixel_stride + 64; // 64 bytes padding per row
+    let row_stride = w * pixel_stride + 64;
     let rgba = make_non_black_rgba(w, h, row_stride, pixel_stride, 17);
     let processed = ingest_rgba_slice(
         1,
@@ -160,7 +165,6 @@ fn test_rgba_padded_validation_overflow_downscale_and_masking() {
     assert_eq!(processed.geometry.encoded_height, MAX_LONGEST_EDGE_PX);
     assert_eq!(processed.geometry.encoded_width, 720);
 
-    // Mask sensitive rectangle before JPEG encode -> masked pixels become pure black (0,0,0)
     let sens_rect = UiRect {
         left: 100,
         top: 200,
@@ -168,18 +172,16 @@ fn test_rgba_padded_validation_overflow_downscale_and_masking() {
         bottom: 400,
     };
     let masked_rgb = processed.apply_masks_to_rgb(&[sens_rect], None);
-    let (mx, my) = (200usize, 150usize); // inside scaled rect (50..350, 100..200)
+    let (mx, my) = (200usize, 150usize);
     let idx = (my * processed.geometry.encoded_width as usize + mx) * 3;
     assert_eq!(&masked_rgb[idx..idx + 3], &[0, 0, 0]);
 
     let jpeg = processed
         .encode_masked_jpeg(&[sens_rect], None, 75)
         .expect("JPEG encode succeeds");
-    // Valid JPEG SOI / EOI markers
     assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
     assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
 
-    // Single-app cropped capture detection
     let cropped = ingest_rgba_slice(
         2,
         &rgba,
@@ -195,6 +197,9 @@ fn test_rgba_padded_validation_overflow_downscale_and_masking() {
             content_top: 120,
             content_width: 1080,
             content_height: 1200,
+            content_visible: true,
+            geometry_verified: true,
+            display_id: 0,
         },
     )
     .expect("cropped ingest succeeds");
@@ -212,7 +217,6 @@ fn test_black_screen_flag_secure_pauses_cleanly_without_calling_brain() {
     .unwrap();
     session.start("Open bank balance".to_string()).unwrap();
 
-    // All-black RGBA (as produced by Android FLAG_SECURE)
     let black = vec![0u8; 320 * 640 * 4];
     let fid = frame::ingest_rgba_for_session(
         session.session_id(),
@@ -230,7 +234,6 @@ fn test_black_screen_flag_secure_pauses_cleanly_without_calling_brain() {
     assert_eq!(session.state(), AgentState::Paused);
     assert_eq!(brain.call_count(), 0, "must never send black/FLAG_SECURE frame to Gemini");
 
-    // Calling step() again while Paused must fail cleanly (no retry loop)
     assert!(matches!(
         session.step(fid, vec![]),
         Err(AgentError::InvalidState { .. })
@@ -242,8 +245,9 @@ fn test_fast_diff_skip_and_no_loop_when_ui_changes() {
     let brain = ScriptedBrain::new(vec![
         Ok(BrainDecision {
             tool_call: RawToolCall::Wait { duration_ms: 200 },
+            call_id: Some("call-wait-1".to_string()),
             model_parts: vec![json!({
-                "functionCall": { "name": "wait", "args": { "duration_ms": 200 } }
+                "functionCall": { "id": "call-wait-1", "name": "wait", "args": { "duration_ms": 200 } }
             })],
             thought_signature: Some("sig-1".to_string()),
         }),
@@ -251,8 +255,9 @@ fn test_fast_diff_skip_and_no_loop_when_ui_changes() {
             tool_call: RawToolCall::Done {
                 summary: "UI changed and handled".to_string(),
             },
+            call_id: Some("call-done-2".to_string()),
             model_parts: vec![json!({
-                "functionCall": { "name": "done", "args": { "summary": "UI changed and handled" } }
+                "functionCall": { "id": "call-done-2", "name": "done", "args": { "summary": "UI changed and handled" } }
             })],
             thought_signature: Some("sig-2".to_string()),
         }),
@@ -301,7 +306,6 @@ fn test_fast_diff_skip_and_no_loop_when_ui_changes() {
         .unwrap();
     assert_eq!(brain.call_count(), 1);
 
-    // Same pixels AND same UI tree -> SkipUnchanged without calling brain!
     let f2 = frame::ingest_rgba_for_session(
         session.session_id(),
         &rgba,
@@ -316,7 +320,6 @@ fn test_fast_diff_skip_and_no_loop_when_ui_changes() {
     assert!(matches!(skipped, StepOutcome::SkipUnchanged { .. }));
     assert_eq!(brain.call_count(), 1);
 
-    // Same pixels BUT UI tree changed -> must NOT skip!
     let nodes_v2 = vec![make_node(
         1,
         None,
@@ -339,20 +342,14 @@ fn test_tree_pruning_masking_and_snapshot_binding() {
         bottom: 100,
     };
     let raw = vec![
-        // Invisible -> dropped
         RawUiNode {
             visible: false,
             ..make_node(1, None, "com.app", "Hidden", UiRect { left: 10, top: 200, right: 100, bottom: 250 }, true)
         },
-        // Zero-area -> dropped
         make_node(2, None, "com.app", "Zero", UiRect { left: 10, top: 200, right: 10, bottom: 250 }, true),
-        // Redundant empty non-interactive container -> dropped
         make_node(3, None, "com.app", "", UiRect { left: 0, top: 150, right: 500, bottom: 800 }, false),
-        // Self app node -> dropped
         make_node(4, None, DEFAULT_SELF_PACKAGE, "Stop", UiRect { left: 10, top: 10, right: 200, bottom: 80 }, true),
-        // Regular button -> kept as #1
         make_node(5, None, "com.app", "Settings", UiRect { left: 20, top: 200, right: 300, bottom: 280 }, true),
-        // Password input -> kept as #2 with text redacted & rect captured
         RawUiNode {
             editable: true,
             password: true,
@@ -388,7 +385,6 @@ fn test_safety_en_id_risk_coordinate_bypass_parent_child_self_hud_and_password()
         bottom: 110,
     };
 
-    // Parent container (clickable, empty text) wrapping child TextView "Bayar Sekarang" (Indonesian payment!)
     let nodes = vec![
         make_node(
             10,
@@ -406,7 +402,6 @@ fn test_safety_en_id_risk_coordinate_bypass_parent_child_self_hud_and_password()
             UiRect { left: 100, top: 530, right: 400, bottom: 590 },
             false,
         ),
-        // English destructive action inside parent container
         make_node(
             12,
             None,
@@ -415,7 +410,6 @@ fn test_safety_en_id_risk_coordinate_bypass_parent_child_self_hud_and_password()
             UiRect { left: 50, top: 650, right: 450, bottom: 740 },
             true,
         ),
-        // Indonesian delete / uninstall button
         make_node(
             13,
             None,
@@ -424,7 +418,6 @@ fn test_safety_en_id_risk_coordinate_bypass_parent_child_self_hud_and_password()
             UiRect { left: 50, top: 760, right: 450, bottom: 840 },
             true,
         ),
-        // OTP / PIN field
         RawUiNode {
             editable: true,
             sensitive: true,
@@ -441,38 +434,38 @@ fn test_safety_en_id_risk_coordinate_bypass_parent_child_self_hud_and_password()
     ];
 
     let brain = ScriptedBrain::new(vec![
-        // 1. Model attempts coordinate bypass tapping the parent container corner (60, 510) outside child text bounds!
         Ok(BrainDecision {
             tool_call: RawToolCall::Tap { x: 60, y: 510 },
+            call_id: None,
             model_parts: vec![json!({"functionCall": {"name": "tap", "args": {"x": 60, "y": 510}}})],
             thought_signature: Some("sig-pay".to_string()),
         }),
-        // 2. Model tries to tap inside AgentDroid HUD bounds -> MUST BE HARD BLOCKED!
         Ok(BrainDecision {
             tool_call: RawToolCall::Tap { x: 150, y: 50 },
+            call_id: None,
             model_parts: vec![json!({"functionCall": {"name": "tap", "args": {"x": 150, "y": 50}}})],
             thought_signature: None,
         }),
-        // 3. Model tries open_app("dev.agentdroid") -> MUST BE HARD BLOCKED!
         Ok(BrainDecision {
             tool_call: RawToolCall::OpenApp {
                 package_name: DEFAULT_SELF_PACKAGE.to_string(),
             },
+            call_id: None,
             model_parts: vec![json!({"functionCall": {"name": "open_app", "args": {"package_name": "dev.agentdroid"}}})],
             thought_signature: None,
         }),
-        // 4. Model tries Indonesian uninstall ("Copot Pemasangan") via tap -> MUST REQUIRE CONFIRM!
         Ok(BrainDecision {
             tool_call: RawToolCall::Tap { x: 200, y: 800 },
+            call_id: None,
             model_parts: vec![json!({"functionCall": {"name": "tap", "args": {"x": 200, "y": 800}}})],
             thought_signature: None,
         }),
-        // 5. Model tries typing into OTP field -> MUST PAUSE FOR MANUAL INPUT!
         Ok(BrainDecision {
             tool_call: RawToolCall::TypeText {
                 text: "123456".to_string(),
                 node_id: None,
             },
+            call_id: None,
             model_parts: vec![json!({"functionCall": {"name": "type_text", "args": {"text": "123456"}}})],
             thought_signature: None,
         }),
@@ -503,7 +496,6 @@ fn test_safety_en_id_risk_coordinate_bypass_parent_child_self_hud_and_password()
         .unwrap()
     };
 
-    // 1. Coordinate bypass on parent of "Bayar Sekarang" caught -> NeedsConfirmation!
     let f1 = next_frame();
     let out1 = session.step(f1, nodes.clone()).unwrap();
     let StepOutcome::NeedsConfirmation { confirmation } = out1 else {
@@ -511,27 +503,23 @@ fn test_safety_en_id_risk_coordinate_bypass_parent_child_self_hud_and_password()
     };
     assert_eq!(confirmation.risk_category, "payment_or_purchase");
     assert!(matches!(session.state(), AgentState::WaitingConfirm { .. }));
-    // Deny it to continue testing
     assert_eq!(
         session.resolve(confirmation.confirm_id, false).unwrap(),
         ResolveOutcome::Denied
     );
 
-    // 2. Tap HUD -> SafetyBlocked!
     let f2 = next_frame();
     assert!(matches!(
         session.step(f2, nodes.clone()),
         Err(AgentError::SafetyBlocked { .. })
     ));
 
-    // 3. open_app(dev.agentdroid) -> SafetyBlocked!
     let f3 = next_frame();
     assert!(matches!(
         session.step(f3, nodes.clone()),
         Err(AgentError::SafetyBlocked { .. })
     ));
 
-    // 4. Indonesian uninstall -> NeedsConfirmation!
     let f4 = next_frame();
     let StepOutcome::NeedsConfirmation { confirmation: c2 } = session.step(f4, nodes.clone()).unwrap() else {
         panic!("expected NeedsConfirmation for Copot Pemasangan");
@@ -539,7 +527,6 @@ fn test_safety_en_id_risk_coordinate_bypass_parent_child_self_hud_and_password()
     assert_eq!(c2.risk_category, "destructive_action");
     session.resolve(c2.confirm_id, false).unwrap();
 
-    // 5. Type into OTP field -> Paused for manual entry!
     let f5 = next_frame();
     let out5 = session.step(f5, nodes).unwrap();
     assert!(matches!(out5, StepOutcome::Paused { .. }));
@@ -562,6 +549,7 @@ fn test_confirmation_single_use_replay_and_stale_reverify() {
             tool_call: RawToolCall::TapNode {
                 node_id: "#1".to_string(),
             },
+            call_id: None,
             model_parts: vec![json!({"functionCall": {"name": "tap_node", "args": {"node_id": "#1"}}})],
             thought_signature: Some("sig-send-1".to_string()),
         }),
@@ -569,6 +557,7 @@ fn test_confirmation_single_use_replay_and_stale_reverify() {
             tool_call: RawToolCall::TapNode {
                 node_id: "#1".to_string(),
             },
+            call_id: None,
             model_parts: vec![json!({"functionCall": {"name": "tap_node", "args": {"node_id": "#1"}}})],
             thought_signature: Some("sig-send-2".to_string()),
         }),
@@ -599,17 +588,14 @@ fn test_confirmation_single_use_replay_and_stale_reverify() {
     };
     let cid = confirmation.confirm_id.clone();
 
-    // Approve once -> Approved
     let approved = session.resolve(cid.clone(), true).unwrap();
     let ResolveOutcome::Approved { action_id, .. } = approved else {
         panic!("expected Approved");
     };
 
-    // Replay exact same confirm_id -> RejectedStale!
     let replay = session.resolve(cid, true).unwrap();
     assert!(matches!(replay, ResolveOutcome::RejectedStale { .. }));
 
-    // Complete action report
     session
         .report(
             action_id,
@@ -620,7 +606,6 @@ fn test_confirmation_single_use_replay_and_stale_reverify() {
         )
         .unwrap();
 
-    // Second confirmation where the screen changes BEFORE user approves -> RejectedStale!
     let rgba2 = make_non_black_rgba(400, 800, 400 * 4, 4, 77);
     let f2 = frame::ingest_rgba_for_session(
         session.session_id(),
@@ -636,7 +621,6 @@ fn test_confirmation_single_use_replay_and_stale_reverify() {
         panic!("expected second NeedsConfirmation");
     };
 
-    // Screen shifts completely to a different button at the same coordinates!
     let nodes_changed = vec![make_node(
         1,
         None,
@@ -661,8 +645,6 @@ fn test_stop_interrupts_pending_http_prevents_late_result_and_cleans_session() {
     let request_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let in_flight_srv = request_in_flight.clone();
 
-    // Server accepts connection, reads request headers/body, signals in-flight,
-    // then holds socket open briefly before attempting a late reply.
     let server_handle = thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut buf = [0u8; 4096];
@@ -711,7 +693,6 @@ fn test_stop_interrupts_pending_http_prevents_late_result_and_cleans_session() {
     let s_step = session.clone();
     let step_thread = thread::spawn(move || s_step.step(fid, vec![]));
 
-    // Wait until the HTTP request has genuinely arrived at the server and is blocked waiting for a response.
     let wait_start = Instant::now();
     while !request_in_flight.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(3) {
         thread::sleep(Duration::from_millis(10));
@@ -719,7 +700,6 @@ fn test_stop_interrupts_pending_http_prevents_late_result_and_cleans_session() {
     assert!(request_in_flight.load(Ordering::SeqCst), "HTTP request should be in-flight");
     assert_eq!(session.state(), AgentState::Thinking);
 
-    // Call stop() from another thread: must return immediately without blocking on pending HTTP!
     let stop_start = Instant::now();
     let stopped_state = session.stop();
     let stop_elapsed = stop_start.elapsed();
@@ -743,7 +723,6 @@ fn test_stop_interrupts_pending_http_prevents_late_result_and_cleans_session() {
 
 #[test]
 fn test_step_timeout_and_loop_detection() {
-    // 1. Network timeout test against hanging local TCP server
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let _server = thread::spawn(move || {
@@ -786,10 +765,10 @@ fn test_step_timeout_and_loop_detection() {
     assert_eq!(res, Err(AgentError::Timeout));
     assert!(t0.elapsed() < Duration::from_secs(2));
 
-    // 2. Loop detection test: 3 consecutive identical actions on identical screen trigger LoopDetected
     let repeated_decision = || {
         Ok(BrainDecision {
             tool_call: RawToolCall::Tap { x: 100, y: 100 },
+            call_id: None,
             model_parts: vec![json!({"functionCall": {"name": "tap", "args": {"x": 100, "y": 100}}})],
             thought_signature: None,
         })
@@ -817,11 +796,6 @@ fn test_step_timeout_and_loop_detection() {
     )];
 
     for attempt in 0..3 {
-        // Slightly vary non-sampled metadata? No, keep same frame hash and clear via action cycle:
-        // Wait: fast diff skip happens when frame+tree are identical! To simulate a loop where
-        // the model keeps retrying the same action after slight transient change or failed tap:
-        // Use a different frame only on alternating steps OR resume? Let's test exact same screen
-        // where a tiny non-functional node changes or same frame+action repeats after resume:
         let f = frame::ingest_rgba_for_session(
             s2.session_id(),
             &rgba,
@@ -832,16 +806,6 @@ fn test_step_timeout_and_loop_detection() {
             FrameMetadata::fullscreen(160, 240),
         )
         .unwrap();
-        // Force past fast-diff skip by simulating a tiny counter/clock change or testing exact repeat
-        // Wait: action_key hashes (action_sig + (frame_hash ^ tree_hash)), so let's trigger resume()
-        // to reset last_frame_hash while keeping the screen identical!
-        if attempt > 0 {
-            // Even without resume, if model is re-invoked on same frame/tree after pause/resume:
-            // let's check directly with identical frame + identical tree by simulating pause/resume?
-            // Actually better: let's test the exact real scenario where a status bar pixel ticks,
-            // wait: if frame_hash is identical, fast diff skips! Let's verify LoopDetected when
-            // `resume()` re-evaluates identical screen 3 times OR when identical action repeats 3 times!
-        }
         let step_res = s2.step(f, nodes.clone());
         match attempt {
             0 | 1 => {
@@ -856,7 +820,6 @@ fn test_step_timeout_and_loop_detection() {
                     },
                 )
                 .unwrap();
-                // Simulate a black frame pause + resume to reset diff cache while screen remains stuck
                 let black = vec![0u8; 160 * 240 * 4];
                 let fb = frame::ingest_rgba_for_session(
                     s2.session_id(),
@@ -881,7 +844,6 @@ fn test_step_timeout_and_loop_detection() {
 
 #[test]
 fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool_validation() {
-    // 1. Official host guard must reject non-Google hosts and plain http BEFORE any network call
     assert!(GeminiHttpBrain::with_endpoint("https://evil.example.com".to_string()).is_err());
     assert!(
         GeminiHttpBrain::with_endpoint("http://generativelanguage.googleapis.com".to_string())
@@ -893,7 +855,6 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
     );
     assert!(GeminiHttpBrain::for_local_test_server("http://10.0.0.5:8080".to_string()).is_err());
 
-    // 2. Verify exact 10 declared tools and that `resolve` is NOT declared
     let decls = tool_declarations();
     assert_eq!(decls.len(), 10);
     let names: Vec<&str> = decls
@@ -916,7 +877,6 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
         assert!(names.contains(&expected), "missing tool declaration {expected}");
     }
 
-    // 3. Single-tool strict validation: reject 0 calls, >1 calls, unknown tool, and `resolve`
     let multi_tool = json!({
         "candidates": [{
             "content": {
@@ -961,12 +921,6 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
         Err(BrainError::InvalidToolResponse(_))
     ));
 
-    // 4. Full 2-turn HTTP wire test against local loopback server verifying:
-    //    - Path /v1beta/models/gemini-3.8-flash:generateContent
-    //    - Header x-goog-api-key (NEVER in URL query)
-    //    - inlineData JPEG + pruned masked UI tree
-    //    - thoughtSignature echoed verbatim on turn 2!
-    //    - Standalone test_api_key redacts API key from error response
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let captured_raw: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1016,11 +970,13 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
                     "200 OK",
                     json!({
                         "candidates": [{
+                            "finishReason": "STOP",
                             "content": {
                                 "role": "model",
                                 "parts": [{
                                     "thoughtSignature": "ENCRYPTED_THOUGHT_SIG_TURN_1==",
                                     "functionCall": {
+                                        "id": "call-wifi-1",
                                         "name": "tap_node",
                                         "args": { "node_id": "#1" }
                                     }
@@ -1034,11 +990,13 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
                     "200 OK",
                     json!({
                         "candidates": [{
+                            "finishReason": "STOP",
                             "content": {
                                 "role": "model",
                                 "parts": [{
                                     "thoughtSignature": "ENCRYPTED_THOUGHT_SIG_TURN_2==",
                                     "functionCall": {
+                                        "id": "call-done-2",
                                         "name": "done",
                                         "args": { "summary": "Opened settings" }
                                     }
@@ -1097,7 +1055,7 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
         },
     ];
 
-    let StepOutcome::ExecuteAction { action_id, action } = session.step(f1, nodes1).unwrap() else {
+    let StepOutcome::ExecuteAction { action_id, action, .. } = session.step(f1, nodes1).unwrap() else {
         panic!("expected ExecuteAction");
     };
     assert!(matches!(action, AgentAction::TapNode { ref node_id, .. } if node_id == "#1"));
@@ -1111,7 +1069,6 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
         )
         .unwrap();
 
-    // Turn 2 with updated frame
     let rgba2 = make_non_black_rgba(320, 480, 320 * 4, 4, 42);
     let f2 = frame::ingest_rgba_for_session(
         session.session_id(),
@@ -1134,7 +1091,6 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
     let done = session.step(f2, nodes2).unwrap();
     assert!(matches!(done, StepOutcome::Done { .. }));
 
-    // Turn 3: explicit standalone test_api_key redacts API key from error message
     let test_res = brain
         .test_api_key("FAKE_TEST_KEY_XYZ", DEFAULT_GEMINI_MODEL, Duration::from_secs(5))
         .unwrap();
@@ -1148,7 +1104,6 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
     let captured = captured_raw.lock().unwrap();
     assert_eq!(captured.len(), 3);
 
-    // Inspect Turn 1 wire request
     let (ref req_line1, ref headers1, ref body1) = captured[0];
     assert_eq!(
         req_line1,
@@ -1167,7 +1122,6 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
         json!("image/jpeg")
     );
 
-    // Inspect Turn 2 wire request: MUST echo exact thoughtSignature + functionResponse!
     let (_, _, ref body2) = captured[1];
     let contents2 = body2["contents"].as_array().unwrap();
     assert_eq!(contents2.len(), 3, "expected model turn + function response + user turn");
@@ -1177,6 +1131,10 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
         json!("ENCRYPTED_THOUGHT_SIG_TURN_1==")
     );
     assert_eq!(contents2[1]["role"], json!("function"));
+    assert_eq!(
+        contents2[1]["parts"][0]["functionResponse"]["id"],
+        json!("call-wifi-1")
+    );
     assert_eq!(
         contents2[1]["parts"][0]["functionResponse"]["name"],
         json!("tap_node")

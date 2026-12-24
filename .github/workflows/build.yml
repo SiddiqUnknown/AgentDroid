@@ -29,15 +29,18 @@ jobs:
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
 
-      - name: Set up Rust toolchain (pinned via rust-toolchain.toml)
+      - name: Set up Rust toolchain (1.99.1 + aarch64-linux-android)
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-linux-android
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+      - name: Install cargo-ndk (pinned 4.1.2)
+        run: cargo install cargo-ndk --version 4.1.2 --locked
 
       - name: Run Rust core host tests
         working-directory: core
-        run: cargo test --locked
+        run: cargo test --locked -j 2
 
       - name: Verify zero openssl / native-tls dependencies
         working-directory: core
@@ -53,20 +56,35 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.ANDROID_NDK_VERSION }}
         run: |
           mkdir -p ../android/app/src/main/jniLibs
-          cargo ndk -t arm64-v8a --platform 29 -o ../android/app/src/main/jniLibs build --release --locked
+          cargo ndk -t arm64-v8a --platform 29 -o ../android/app/src/main/jniLibs build --release --locked -j 2
 
-      - name: Assemble Android Debug APK (includes UniFFI Kotlin bindgen)
+      - name: Assemble Android Debug APK (generates UniFFI Kotlin bindings, reuses built .so)
         working-directory: android
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.ANDROID_NDK_VERSION }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug -PskipRustBuild=false --no-daemon
+          ./gradlew assembleDebug -PskipCargoNdk=true --no-daemon
 
-      - name: Inspect APK contents
+      - name: Verify APK entries, arm64-v8a ABI, 16KB alignment, and signature
         run: |
-          ls -lh android/app/build/outputs/apk/debug/AgentDroid-debug.apk
-          unzip -l android/app/build/outputs/apk/debug/AgentDroid-debug.apk | grep -E "libagentdroid_core\.so|libjnidispatch\.so|AndroidManifest\.xml"
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/AgentDroid-debug.apk"
+          BUILD_TOOLS="${ANDROID_SDK_ROOT}/build-tools/35.0.0"
+          test -f "$APK"
+          ls -lh "$APK"
+          ENTRIES="$(unzip -Z1 "$APK")"
+          echo "$ENTRIES" | grep -qx "AndroidManifest.xml"
+          echo "$ENTRIES" | grep -qx "classes.dex"
+          echo "$ENTRIES" | grep -qx "lib/arm64-v8a/libagentdroid_core.so"
+          echo "$ENTRIES" | grep -qx "lib/arm64-v8a/libjnidispatch.so"
+          BAD_ABIS="$(echo "$ENTRIES" | grep '^lib/' | grep -v '^lib/arm64-v8a/' || true)"
+          if [ -n "$BAD_ABIS" ]; then
+            echo "Unexpected ABI entries packaged: $BAD_ABIS"
+            exit 1
+          fi
+          "${BUILD_TOOLS}/zipalign" -c -P 16 4 "$APK"
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "$APK"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4

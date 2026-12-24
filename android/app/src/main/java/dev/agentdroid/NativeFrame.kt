@@ -22,8 +22,9 @@ object NativeFrame {
     ): Long
 
     /**
-     * Synchronous direct-buffer RGBA ingest with explicit session ID, display geometry,
-     * rotation, and Android 14 MediaProjection content bounds for accurate coordinate mapping.
+     * Synchronous direct-buffer RGBA ingest with explicit session ID, monotonic epoch,
+     * display ID, rotation, visibility, and Android 14 MediaProjection content bounds.
+     * Rust validates `(sessionId, sessionEpoch, !stopped)` atomically under the frame store lock.
      */
     @JvmStatic
     external fun ingestForSession(
@@ -33,6 +34,8 @@ object NativeFrame {
         rowStride: Int,
         pixelStride: Int,
         sessionId: Long,
+        sessionEpoch: Long,
+        displayId: Int,
         rotationDegrees: Int,
         displayWidth: Int,
         displayHeight: Int,
@@ -40,5 +43,7 @@ object NativeFrame {
         contentTop: Int,
         contentWidth: Int,
         contentHeight: Int,
+        contentVisible: Boolean,
+        geometryVerified: Boolean,
     ): Long
 }

@@ -1,6 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -19,8 +20,12 @@ pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.8-flash";
 pub const OFFICIAL_GEMINI_ORIGIN: &str = "https://generativelanguage.googleapis.com";
 pub const OFFICIAL_GEMINI_HOST: &str = "generativelanguage.googleapis.com";
 
-const POLL_SLICE: Duration = Duration::from_millis(120);
+const POLL_SLICE: Duration = Duration::from_millis(100);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MODEL_PARTS_BYTES: usize = 32 * 1024;
+const MAX_TYPE_TEXT_BYTES: usize = 1024;
+const MAX_SUMMARY_BYTES: usize = 512;
+const MAX_CALL_ID_BYTES: usize = 128;
 
 #[derive(Debug, Clone)]
 struct ParsedEndpoint {
@@ -150,14 +155,14 @@ impl GeminiHttpBrain {
         let clean_model = validate_model_name(model)?;
         let endpoint = self.parse_and_validate_endpoint()?;
 
+        // Gemini 3.8+ guidance: omit deprecated `temperature` overrides.
         let body = json!({
             "contents": [{
                 "role": "user",
                 "parts": [{ "text": "Reply with OK." }]
             }],
             "generationConfig": {
-                "maxOutputTokens": 8,
-                "temperature": 0.0
+                "maxOutputTokens": 8
             }
         });
         let path = format!("{}/v1beta/models/{clean_model}:generateContent", endpoint.base_path);
@@ -166,11 +171,88 @@ impl GeminiHttpBrain {
         let resp = self.post_json(&endpoint, &path, &key, &body, timeout, &cancel, epoch)?;
 
         if (200..300).contains(&resp.status) {
+            let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) else {
+                return Ok(ApiTestResult {
+                    ok: false,
+                    http_status: resp.status,
+                    model: clean_model.to_string(),
+                    message: format!(
+                        "HTTP {} received, but response body was not valid JSON.",
+                        resp.status
+                    ),
+                });
+            };
+
+            let first_candidate = parsed
+                .get("candidates")
+                .and_then(Value::as_array)
+                .and_then(|c| c.first());
+
+            let Some(cand) = first_candidate else {
+                return Ok(ApiTestResult {
+                    ok: false,
+                    http_status: resp.status,
+                    model: clean_model.to_string(),
+                    message: format!(
+                        "HTTP {} received, but response contained no candidates.",
+                        resp.status
+                    ),
+                });
+            };
+
+            let finish_reason = cand
+                .get("finishReason")
+                .and_then(Value::as_str)
+                .unwrap_or("UNSPECIFIED");
+            let reply_text = cand
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+                .and_then(|parts| {
+                    parts
+                        .iter()
+                        .find_map(|p| p.get("text").and_then(Value::as_str))
+                })
+                .map(str::trim)
+                .unwrap_or("");
+
+            if reply_text.is_empty() {
+                return Ok(ApiTestResult {
+                    ok: false,
+                    http_status: resp.status,
+                    model: clean_model.to_string(),
+                    message: format!(
+                        "HTTP {} returned candidate without text (finishReason={finish_reason}).",
+                        resp.status
+                    ),
+                });
+            }
+
+            let model_ver = parsed
+                .get("modelVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(clean_model);
+            let mut snippet = reply_text.replace(['\r', '\n'], " ");
+            if snippet.len() > 40 {
+                let mut end = 40;
+                while end > 0 && !snippet.is_char_boundary(end) {
+                    end -= 1;
+                }
+                snippet.truncate(end);
+            }
+            let sanitized_msg = redact_key(
+                &format!(
+                    "Verified HTTP {} · modelVersion={} · finishReason={} · reply=\"{}\"",
+                    resp.status, model_ver, finish_reason, snippet
+                ),
+                &key,
+            );
+
             Ok(ApiTestResult {
                 ok: true,
                 http_status: resp.status,
-                model: clean_model.to_string(),
-                message: "Gemini API key and model verified.".to_string(),
+                model: model_ver.to_string(),
+                message: sanitized_msg,
             })
         } else {
             Ok(ApiTestResult {
@@ -231,10 +313,16 @@ impl GeminiHttpBrain {
         raw_req.extend_from_slice(&json_bytes);
         let raw_req = Zeroizing::new(raw_req);
 
-        let stream = connect_with_deadline(&endpoint.host, endpoint.port, deadline, cancel, expected_epoch)?;
+        let stream =
+            connect_with_deadline(&endpoint.host, endpoint.port, deadline, cancel, expected_epoch)?;
         let _ = stream.set_read_timeout(Some(POLL_SLICE));
         let _ = stream.set_write_timeout(Some(POLL_SLICE));
         cancel.register_socket(&stream);
+        if cancel.is_cancelled_for(expected_epoch) {
+            cancel.clear_socket();
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Err(BrainError::Cancelled);
+        }
 
         let result = if endpoint.use_tls {
             let tls_cfg = shared_tls_config();
@@ -315,19 +403,23 @@ pub fn build_generate_content_payload(req: &BrainRequest) -> Value {
     let mut contents: Vec<Value> = Vec::with_capacity(req.history.len() * 2 + 1);
 
     for turn in &req.history {
-        // Echo back exact model parts, preserving `thoughtSignature` verbatim on the functionCall part.
+        // Echo back exact model parts, preserving `thoughtSignature` and `functionCall.id` verbatim.
         contents.push(json!({
             "role": "model",
             "parts": turn.model_parts
         }));
         if let Some(resp_obj) = &turn.function_response {
+            let mut fr = serde_json::Map::new();
+            if let Some(ref call_id) = turn.call_id {
+                fr.insert("id".to_string(), json!(call_id));
+            }
+            fr.insert("name".to_string(), json!(turn.tool_name));
+            fr.insert("response".to_string(), resp_obj.clone());
+
             contents.push(json!({
                 "role": "function",
                 "parts": [{
-                    "functionResponse": {
-                        "name": turn.tool_name,
-                        "response": resp_obj
-                    }
+                    "functionResponse": Value::Object(fr)
                 }]
             }));
         }
@@ -459,7 +551,7 @@ pub fn tool_declarations() -> Vec<Value> {
         }),
         json!({
             "name": "type_text",
-            "description": "Enter non-sensitive text into the focused or specified node.",
+            "description": "Enter non-sensitive text into the focused or specified editable node.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
@@ -517,16 +609,44 @@ pub fn tool_declarations() -> Vec<Value> {
 }
 
 pub fn parse_gemini_decision(root: &Value) -> Result<BrainDecision, BrainError> {
-    let parts = root
+    let candidate = root
         .get("candidates")
         .and_then(Value::as_array)
         .and_then(|c| c.first())
-        .and_then(|c| c.get("content"))
+        .ok_or_else(|| {
+            BrainError::InvalidToolResponse("Gemini response missing candidates[0]".to_string())
+        })?;
+
+    // Reject failed / abnormal finishReason even when `parts` are present.
+    if let Some(fr_val) = candidate.get("finishReason") {
+        if !fr_val.is_null() {
+            let fr = fr_val.as_str().ok_or_else(|| {
+                BrainError::InvalidToolResponse("candidate finishReason must be a string".to_string())
+            })?;
+            if fr != "STOP" {
+                return Err(BrainError::InvalidToolResponse(format!(
+                    "Gemini candidate rejected due to non-STOP finishReason `{fr}`"
+                )));
+            }
+        }
+    }
+
+    let parts = candidate
+        .get("content")
         .and_then(|c| c.get("parts"))
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            BrainError::InvalidToolResponse("Gemini response missing candidates[0].content.parts".to_string())
+            BrainError::InvalidToolResponse(
+                "Gemini response missing candidates[0].content.parts".to_string(),
+            )
         })?;
+
+    let parts_serialized_len = serde_json::to_vec(parts).map(|v| v.len()).unwrap_or(usize::MAX);
+    if parts_serialized_len > MAX_MODEL_PARTS_BYTES {
+        return Err(BrainError::InvalidToolResponse(format!(
+            "Gemini model parts exceeded byte budget ({parts_serialized_len} > {MAX_MODEL_PARTS_BYTES})"
+        )));
+    }
 
     let mut function_calls: Vec<(&Value, Option<String>)> = Vec::new();
     let mut fallback_sig: Option<String> = None;
@@ -556,6 +676,24 @@ pub fn parse_gemini_decision(root: &Value) -> Result<BrainDecision, BrainError> 
     let (fc, direct_sig) = function_calls.remove(0);
     let thought_signature = direct_sig.or(fallback_sig);
 
+    let call_id = match fc.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_CALL_ID_BYTES {
+                return Err(BrainError::InvalidToolResponse(
+                    "functionCall `id` is empty or exceeds max length".to_string(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return Err(BrainError::InvalidToolResponse(
+                "functionCall `id` must be a string".to_string(),
+            ));
+        }
+    };
+
     let name = fc
         .get("name")
         .and_then(Value::as_str)
@@ -563,12 +701,15 @@ pub fn parse_gemini_decision(root: &Value) -> Result<BrainDecision, BrainError> 
     let args = fc
         .get("args")
         .and_then(Value::as_object)
-        .ok_or_else(|| BrainError::InvalidToolResponse("functionCall missing args object".to_string()))?;
+        .ok_or_else(|| {
+            BrainError::InvalidToolResponse("functionCall missing args object".to_string())
+        })?;
 
     let tool_call = parse_strict_tool_call(name, args)?;
 
     Ok(BrainDecision {
         tool_call,
+        call_id,
         model_parts: parts.clone(),
         thought_signature,
     })
@@ -581,20 +722,49 @@ fn extract_thought_signature(part: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn reject_unknown_args(
+    tool_name: &str,
+    args: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), BrainError> {
+    for key in args.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(BrainError::InvalidToolResponse(format!(
+                "tool `{tool_name}` received unexpected argument `{key}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly parses an integer JSON field, rejecting fractional numbers (e.g. `12.5`), strings,
+/// booleans, and out-of-range values instead of silently rounding.
 fn parse_i32_field(args: &serde_json::Map<String, Value>, key: &str) -> Result<i32, BrainError> {
     let val = args
         .get(key)
         .ok_or_else(|| BrainError::InvalidToolResponse(format!("missing integer arg `{key}`")))?;
     if let Some(n) = val.as_i64() {
-        i32::try_from(n).map_err(|_| BrainError::InvalidToolResponse(format!("arg `{key}` out of range")))
+        i32::try_from(n)
+            .map_err(|_| BrainError::InvalidToolResponse(format!("arg `{key}` out of i32 range")))
+    } else if let Some(n) = val.as_u64() {
+        i32::try_from(n)
+            .map_err(|_| BrainError::InvalidToolResponse(format!("arg `{key}` out of i32 range")))
     } else if let Some(f) = val.as_f64() {
-        if f.is_finite() && f >= i32::MIN as f64 && f <= i32::MAX as f64 {
-            Ok(f.round() as i32)
-        } else {
-            Err(BrainError::InvalidToolResponse(format!("arg `{key}` non-finite")))
+        if !f.is_finite() || f.fract() != 0.0 {
+            return Err(BrainError::InvalidToolResponse(format!(
+                "arg `{key}` must be an exact integer (fractional value {f} rejected)"
+            )));
         }
+        if f < i32::MIN as f64 || f > i32::MAX as f64 {
+            return Err(BrainError::InvalidToolResponse(format!(
+                "arg `{key}` out of i32 range"
+            )));
+        }
+        Ok(f as i32)
     } else {
-        Err(BrainError::InvalidToolResponse(format!("arg `{key}` must be numeric")))
+        Err(BrainError::InvalidToolResponse(format!(
+            "arg `{key}` must be an integer"
+        )))
     }
 }
 
@@ -611,11 +781,53 @@ fn parse_opt_i32_field(
 fn parse_string_field(
     args: &serde_json::Map<String, Value>,
     key: &str,
+    max_bytes: usize,
 ) -> Result<String, BrainError> {
-    args.get(key)
+    let s = args
+        .get(key)
         .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .ok_or_else(|| BrainError::InvalidToolResponse(format!("missing string arg `{key}`")))
+        .ok_or_else(|| BrainError::InvalidToolResponse(format!("missing string arg `{key}`")))?;
+    if s.len() > max_bytes {
+        return Err(BrainError::InvalidToolResponse(format!(
+            "arg `{key}` exceeds max length ({} > {max_bytes} bytes)",
+            s.len()
+        )));
+    }
+    Ok(s.to_string())
+}
+
+fn validate_compact_node_id(raw: &str, tool_name: &str) -> Result<String, BrainError> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('#')
+        || trimmed.len() < 2
+        || trimmed.len() > 16
+        || !trimmed[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(BrainError::InvalidToolResponse(format!(
+            "{tool_name} `node_id` must be compact #N numeric format"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_opt_node_id(
+    args: &serde_json::Map<String, Value>,
+    tool_name: &str,
+) -> Result<Option<String>, BrainError> {
+    match args.get("node_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                return Err(BrainError::InvalidToolResponse(format!(
+                    "{tool_name} `node_id` must not be empty when provided"
+                )));
+            }
+            validate_compact_node_id(s, tool_name).map(Some)
+        }
+        Some(_) => Err(BrainError::InvalidToolResponse(format!(
+            "{tool_name} `node_id` must be a string when provided"
+        ))),
+    }
 }
 
 pub fn parse_strict_tool_call(
@@ -623,43 +835,56 @@ pub fn parse_strict_tool_call(
     args: &serde_json::Map<String, Value>,
 ) -> Result<RawToolCall, BrainError> {
     match name {
-        "tap" => Ok(RawToolCall::Tap {
-            x: parse_i32_field(args, "x")?,
-            y: parse_i32_field(args, "y")?,
-        }),
+        "tap" => {
+            reject_unknown_args(name, args, &["x", "y"])?;
+            Ok(RawToolCall::Tap {
+                x: parse_i32_field(args, "x")?,
+                y: parse_i32_field(args, "y")?,
+            })
+        }
         "tap_node" => {
-            let node_id = parse_string_field(args, "node_id")?.trim().to_string();
-            if !node_id.starts_with('#') || node_id.len() < 2 {
-                return Err(BrainError::InvalidToolResponse(
-                    "tap_node `node_id` must be compact #N format".to_string(),
-                ));
-            }
+            reject_unknown_args(name, args, &["node_id"])?;
+            let raw_id = parse_string_field(args, "node_id", 32)?;
+            let node_id = validate_compact_node_id(&raw_id, "tap_node")?;
             Ok(RawToolCall::TapNode { node_id })
         }
         "long_press" => {
-            let duration_ms = parse_opt_i32_field(args, "duration_ms")?
-                .unwrap_or(800)
-                .clamp(400, 3000) as u32;
+            reject_unknown_args(name, args, &["x", "y", "duration_ms"])?;
+            let dur = parse_opt_i32_field(args, "duration_ms")?.unwrap_or(800);
+            if !(400..=3000).contains(&dur) {
+                return Err(BrainError::InvalidToolResponse(format!(
+                    "long_press `duration_ms` must be in 400..=3000, got {dur}"
+                )));
+            }
             Ok(RawToolCall::LongPress {
                 x: parse_i32_field(args, "x")?,
                 y: parse_i32_field(args, "y")?,
-                duration_ms,
+                duration_ms: dur as u32,
             })
         }
         "swipe" => {
-            let duration_ms = parse_opt_i32_field(args, "duration_ms")?
-                .unwrap_or(350)
-                .clamp(100, 2000) as u32;
+            reject_unknown_args(
+                name,
+                args,
+                &["start_x", "start_y", "end_x", "end_y", "duration_ms"],
+            )?;
+            let dur = parse_opt_i32_field(args, "duration_ms")?.unwrap_or(350);
+            if !(100..=2000).contains(&dur) {
+                return Err(BrainError::InvalidToolResponse(format!(
+                    "swipe `duration_ms` must be in 100..=2000, got {dur}"
+                )));
+            }
             Ok(RawToolCall::Swipe {
                 start_x: parse_i32_field(args, "start_x")?,
                 start_y: parse_i32_field(args, "start_y")?,
                 end_x: parse_i32_field(args, "end_x")?,
                 end_y: parse_i32_field(args, "end_y")?,
-                duration_ms,
+                duration_ms: dur as u32,
             })
         }
         "scroll" => {
-            let dir_str = parse_string_field(args, "direction")?.to_ascii_lowercase();
+            reject_unknown_args(name, args, &["direction", "x", "y", "distance_px"])?;
+            let dir_str = parse_string_field(args, "direction", 16)?.to_ascii_lowercase();
             let direction = match dir_str.as_str() {
                 "up" => ScrollDirection::Up,
                 "down" => ScrollDirection::Down,
@@ -671,24 +896,35 @@ pub fn parse_strict_tool_call(
                     )))
                 }
             };
+            let distance_px = parse_opt_i32_field(args, "distance_px")?;
+            if let Some(d) = distance_px {
+                if !(80..=2000).contains(&d) {
+                    return Err(BrainError::InvalidToolResponse(format!(
+                        "scroll `distance_px` must be in 80..=2000, got {d}"
+                    )));
+                }
+            }
             Ok(RawToolCall::Scroll {
                 direction,
                 x: parse_opt_i32_field(args, "x")?,
                 y: parse_opt_i32_field(args, "y")?,
-                distance_px: parse_opt_i32_field(args, "distance_px")?,
+                distance_px,
             })
         }
         "type_text" => {
-            let text = parse_string_field(args, "text")?;
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            reject_unknown_args(name, args, &["text", "node_id"])?;
+            let text = parse_string_field(args, "text", MAX_TYPE_TEXT_BYTES)?;
+            if text.is_empty() {
+                return Err(BrainError::InvalidToolResponse(
+                    "type_text `text` must not be empty".to_string(),
+                ));
+            }
+            let node_id = parse_opt_node_id(args, "type_text")?;
             Ok(RawToolCall::TypeText { text, node_id })
         }
         "global_action" => {
-            let act_str = parse_string_field(args, "action")?.to_ascii_lowercase();
+            reject_unknown_args(name, args, &["action"])?;
+            let act_str = parse_string_field(args, "action", 32)?.to_ascii_lowercase();
             let action = match act_str.as_str() {
                 "back" => GlobalNavAction::Back,
                 "home" => GlobalNavAction::Home,
@@ -703,9 +939,9 @@ pub fn parse_strict_tool_call(
             Ok(RawToolCall::GlobalAction { action })
         }
         "open_app" => {
-            let package_name = parse_string_field(args, "package_name")?.trim().to_string();
+            reject_unknown_args(name, args, &["package_name"])?;
+            let package_name = parse_string_field(args, "package_name", 160)?.trim().to_string();
             if package_name.is_empty()
-                || package_name.len() > 160
                 || !package_name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
@@ -717,12 +953,27 @@ pub fn parse_strict_tool_call(
             Ok(RawToolCall::OpenApp { package_name })
         }
         "wait" => {
-            let duration_ms = parse_i32_field(args, "duration_ms")?.clamp(100, 5000) as u32;
-            Ok(RawToolCall::Wait { duration_ms })
+            reject_unknown_args(name, args, &["duration_ms"])?;
+            let dur = parse_i32_field(args, "duration_ms")?;
+            if !(100..=5000).contains(&dur) {
+                return Err(BrainError::InvalidToolResponse(format!(
+                    "wait `duration_ms` must be in 100..=5000, got {dur}"
+                )));
+            }
+            Ok(RawToolCall::Wait {
+                duration_ms: dur as u32,
+            })
         }
-        "done" => Ok(RawToolCall::Done {
-            summary: parse_string_field(args, "summary")?,
-        }),
+        "done" => {
+            reject_unknown_args(name, args, &["summary"])?;
+            let summary = parse_string_field(args, "summary", MAX_SUMMARY_BYTES)?;
+            if summary.trim().is_empty() {
+                return Err(BrainError::InvalidToolResponse(
+                    "done `summary` must not be empty".to_string(),
+                ));
+            }
+            Ok(RawToolCall::Done { summary })
+        }
         unknown => Err(BrainError::InvalidToolResponse(format!(
             "unknown or forbidden tool `{unknown}`"
         ))),
@@ -766,6 +1017,107 @@ fn check_cancel_or_timeout(
     Ok(())
 }
 
+/// Resolves DNS on a short-lived worker thread so `stop()` or step timeout can abort
+/// promptly within `POLL_SLICE` even if the OS resolver stalls.
+fn resolve_host_cancellable(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    cancel: &CancelSignal,
+    expected_epoch: u64,
+) -> Result<Vec<SocketAddr>, BrainError> {
+    check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
+
+    // Fast path for literal IP addresses (avoids spawning a thread in loopback tests).
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let host_owned = host.to_string();
+    thread::Builder::new()
+        .name("agentdroid-dns".to_string())
+        .spawn(move || {
+            let res = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        })
+        .map_err(|e| BrainError::Network(format!("failed to spawn DNS worker: {e}")))?;
+
+    loop {
+        check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
+        let slice = deadline
+            .saturating_duration_since(Instant::now())
+            .min(POLL_SLICE);
+        match rx.recv_timeout(slice) {
+            Ok(Ok(addrs)) => {
+                if addrs.is_empty() {
+                    return Err(BrainError::Network(
+                        "no addresses resolved for host".to_string(),
+                    ));
+                }
+                return Ok(addrs);
+            }
+            Ok(Err(e)) => {
+                return Err(BrainError::Network(format!("DNS resolution failed: {e}")));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(BrainError::Network("DNS worker disconnected".to_string()));
+            }
+        }
+    }
+}
+
+/// Connects TCP on a helper thread while polling `cancel` / `deadline` every `POLL_SLICE` so
+/// `stop()` aborts promptly even during a hanging TCP SYN handshake.
+fn connect_addr_cancellable(
+    addr: SocketAddr,
+    timeout: Duration,
+    deadline: Instant,
+    cancel: &CancelSignal,
+    expected_epoch: u64,
+) -> Result<TcpStream, BrainError> {
+    check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
+
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("agentdroid-tcp".to_string())
+        .spawn(move || {
+            let res = TcpStream::connect_timeout(&addr, timeout);
+            if let Err(mpsc::SendError(Ok(stream))) = tx.send(res) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        })
+        .map_err(|e| BrainError::Network(format!("failed to spawn TCP connect worker: {e}")))?;
+
+    loop {
+        check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
+        let slice = deadline
+            .saturating_duration_since(Instant::now())
+            .min(POLL_SLICE);
+        match rx.recv_timeout(slice) {
+            Ok(Ok(stream)) => {
+                if cancel.is_cancelled_for(expected_epoch) {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return Err(BrainError::Cancelled);
+                }
+                return Ok(stream);
+            }
+            Ok(Err(e)) => {
+                return Err(BrainError::Network(format!("TCP connect failed: {e}")));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(BrainError::Network(
+                    "TCP connect worker disconnected".to_string(),
+                ));
+            }
+        }
+    }
+}
+
 fn connect_with_deadline(
     host: &str,
     port: u16,
@@ -773,14 +1125,7 @@ fn connect_with_deadline(
     cancel: &CancelSignal,
     expected_epoch: u64,
 ) -> Result<TcpStream, BrainError> {
-    check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
-    let addrs: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| BrainError::Network(format!("DNS resolution failed: {e}")))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(BrainError::Network("no addresses resolved for host".to_string()));
-    }
+    let addrs = resolve_host_cancellable(host, port, deadline, cancel, expected_epoch)?;
 
     let mut last_err = None;
     for addr in addrs {
@@ -789,15 +1134,20 @@ fn connect_with_deadline(
         if remaining.is_zero() {
             return Err(BrainError::Timeout);
         }
-        match TcpStream::connect_timeout(&addr, remaining.min(Duration::from_secs(5))) {
+        match connect_addr_cancellable(
+            addr,
+            remaining.min(Duration::from_secs(5)),
+            deadline,
+            cancel,
+            expected_epoch,
+        ) {
             Ok(stream) => return Ok(stream),
+            Err(BrainError::Cancelled) => return Err(BrainError::Cancelled),
+            Err(BrainError::Timeout) => return Err(BrainError::Timeout),
             Err(e) => last_err = Some(e),
         }
     }
-    Err(BrainError::Network(format!(
-        "TCP connect failed: {}",
-        last_err.map(|e| e.to_string()).unwrap_or_else(|| "unknown".to_string())
-    )))
+    Err(last_err.unwrap_or_else(|| BrainError::Network("TCP connect failed".to_string())))
 }
 
 fn exchange_http<S: Read + Write>(
@@ -811,7 +1161,11 @@ fn exchange_http<S: Read + Write>(
     while written < req_bytes.len() {
         check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
         match stream.write(&req_bytes[written..]) {
-            Ok(0) => return Err(BrainError::Network("socket closed while writing request".to_string())),
+            Ok(0) => {
+                return Err(BrainError::Network(
+                    "socket closed while writing request".to_string(),
+                ))
+            }
             Ok(n) => written += n,
             Err(e) if is_timeout_or_wouldblock(&e) => continue,
             Err(e) => {
@@ -848,7 +1202,9 @@ fn exchange_http<S: Read + Write>(
             Ok(0) => break,
             Ok(n) => {
                 if raw_resp.len() + n > MAX_RESPONSE_BYTES {
-                    return Err(BrainError::Network("HTTP response exceeded 4 MiB limit".to_string()));
+                    return Err(BrainError::Network(
+                        "HTTP response exceeded 4 MiB limit".to_string(),
+                    ));
                 }
                 raw_resp.extend_from_slice(&buf[..n]);
                 if header_end.is_none() {
@@ -943,7 +1299,9 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, BrainError> {
             break;
         }
         if input.len() < chunk_len {
-            return Err(BrainError::Network("truncated chunked HTTP body".to_string()));
+            return Err(BrainError::Network(
+                "truncated chunked HTTP body".to_string(),
+            ));
         }
         out.extend_from_slice(&input[..chunk_len]);
         input = &input[chunk_len..];
@@ -954,8 +1312,24 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, BrainError> {
     Ok(out)
 }
 
+fn redact_key(msg: &str, api_key: &str) -> String {
+    let mut out = if !api_key.is_empty() {
+        msg.replace(api_key, "[REDACTED_KEY]")
+    } else {
+        msg.to_string()
+    };
+    if out.len() > 240 {
+        let mut end = 240;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
 fn sanitize_error_body(body: &[u8], api_key: &str, status: u16) -> String {
-    let mut msg = if let Ok(v) = serde_json::from_slice::<Value>(body) {
+    let msg = if let Ok(v) = serde_json::from_slice::<Value>(body) {
         v.get("error")
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
@@ -964,11 +1338,5 @@ fn sanitize_error_body(body: &[u8], api_key: &str, status: u16) -> String {
     } else {
         format!("HTTP {status} from Gemini API")
     };
-    if !api_key.is_empty() {
-        msg = msg.replace(api_key, "[REDACTED_KEY]");
-    }
-    if msg.len() > 240 {
-        msg.truncate(240);
-    }
-    msg
+    redact_key(&msg, api_key)
 }

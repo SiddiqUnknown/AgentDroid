@@ -19,6 +19,8 @@ import dev.agentdroid.uniffi.ConfirmationRequest
 import dev.agentdroid.uniffi.UiRect
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class Hud(
     private val context: Context,
@@ -41,6 +43,9 @@ class Hud(
     private var cancelBtn: Button? = null
 
     @Volatile
+    private var dismissed = false
+
+    @Volatile
     private var activeConfirmId: String? = null
 
     @Volatile
@@ -48,15 +53,27 @@ class Hud(
 
     fun currentBounds(): UiRect? = lastBounds
 
+    /**
+     * Attaches the overlay HUD synchronously and returns true ONLY if the overlay view was
+     * successfully added to WindowManager (so callers can roll back partial startup cleanly).
+     */
     @SuppressLint("ClickableViewAccessibility", "InflateParams")
-    fun show(initialStatus: String) {
-        runOnMain {
+    fun show(initialStatus: String): Boolean {
+        val result = AtomicBoolean(false)
+        val ok = runOnMainSync(800L) {
+            if (dismissed) {
+                result.set(false)
+                return@runOnMainSync
+            }
             if (rootView != null) {
                 statusText?.text = initialStatus
-                return@runOnMain
+                updateBoundsLocked()
+                result.set(true)
+                return@runOnMainSync
             }
             if (!Settings.canDrawOverlays(context)) {
-                return@runOnMain
+                result.set(false)
+                return@runOnMainSync
             }
 
             val view = LayoutInflater.from(context).inflate(R.layout.hud_overlay, null)
@@ -117,7 +134,13 @@ class Hud(
                 updateBoundsLocked()
             }
 
-            windowManager.addView(view, params)
+            try {
+                windowManager.addView(view, params)
+            } catch (_: Exception) {
+                result.set(false)
+                return@runOnMainSync
+            }
+
             rootView = view
             statusText = sText
             stopBtn = sBtn
@@ -128,30 +151,54 @@ class Hud(
             confirmBtn = cBtn
             cancelBtn = xBtn
             view.post { updateBoundsLocked() }
+            result.set(true)
         }
+        return ok && result.get()
     }
 
     fun updateStatus(status: String, showResume: Boolean = false) {
         runOnMain {
+            if (dismissed) return@runOnMain
             statusText?.text = status
             resumeBtn?.visibility = if (showResume) View.VISIBLE else View.GONE
-            if (!showResume) {
-                // Keep confirm card untouched unless explicitly cleared.
-            }
             updateBoundsLocked()
         }
     }
 
-    fun showConfirmation(request: ConfirmationRequest) {
-        runOnMain {
+    /**
+     * Synchronously displays the Confirm/Cancel card and returns true ONLY when the HUD overlay
+     * is verifiably attached and visible (and overlay permission is still granted).
+     * If this returns false, SessionService MUST fail closed instead of hanging in WaitingConfirm.
+     */
+    fun showConfirmationSync(request: ConfirmationRequest): Boolean {
+        val shown = AtomicBoolean(false)
+        val ok = runOnMainSync(800L) {
+            if (dismissed || !Settings.canDrawOverlays(context)) {
+                shown.set(false)
+                return@runOnMainSync
+            }
+            val root = rootView
+            val card = confirmCard
+            if (root == null || card == null || !root.isAttachedToWindow) {
+                shown.set(false)
+                return@runOnMainSync
+            }
             activeConfirmId = request.confirmId
+            root.visibility = View.VISIBLE
             statusText?.text = "Waiting Confirm"
             resumeBtn?.visibility = View.GONE
             confirmSummary?.text = request.summary
             confirmReason?.text = request.reason
-            confirmCard?.visibility = View.VISIBLE
-            rootView?.post { updateBoundsLocked() }
+            card.visibility = View.VISIBLE
+            root.requestLayout()
+            updateBoundsLocked()
+            shown.set(
+                root.isAttachedToWindow &&
+                    root.visibility == View.VISIBLE &&
+                    card.visibility == View.VISIBLE,
+            )
         }
+        return ok && shown.get()
     }
 
     fun hideConfirmation() {
@@ -163,29 +210,44 @@ class Hud(
     }
 
     /**
+     * Synchronously reads fresh screen coordinates of the HUD view so Rust always receives
+     * up-to-date HUD exclusion bounds before capture/step.
+     */
+    fun refreshBoundsSync(): UiRect? {
+        val out = AtomicReference<UiRect?>(lastBounds)
+        runOnMainSync(250L) {
+            updateBoundsLocked()
+            out.set(lastBounds)
+        }
+        return out.get()
+    }
+
+    /**
      * Temporarily hides the HUD view while acquiring a screen frame so the agent never sees
      * or misclicks its own overlay.
      */
     fun setHiddenForCaptureSync(hidden: Boolean) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
+        runOnMainSync(200L) {
+            if (dismissed) return@runOnMainSync
             rootView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
-            return
+            if (!hidden) {
+                updateBoundsLocked()
+            }
         }
-        val latch = CountDownLatch(1)
-        mainHandler.post {
-            rootView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
-            latch.countDown()
-        }
-        latch.await(150, TimeUnit.MILLISECONDS)
     }
 
     fun dismiss() {
+        dismissed = true
         runOnMain {
             activeConfirmId = null
             rootView?.let { v ->
                 try {
-                    windowManager.removeView(v)
+                    windowManager.removeViewImmediate(v)
                 } catch (_: Exception) {
+                    try {
+                        windowManager.removeView(v)
+                    } catch (_: Exception) {
+                    }
                 }
             }
             rootView = null
@@ -204,7 +266,7 @@ class Hud(
 
     private fun updateBoundsLocked() {
         val v = rootView ?: return
-        if (v.visibility != View.VISIBLE || v.width <= 0 || v.height <= 0) {
+        if (!v.isAttachedToWindow || v.visibility != View.VISIBLE || v.width <= 0 || v.height <= 0) {
             return
         }
         val loc = IntArray(2)
@@ -236,6 +298,28 @@ class Hud(
             block()
         } else {
             mainHandler.post(block)
+        }
+    }
+
+    private fun runOnMainSync(timeoutMs: Long, block: () -> Unit): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+            return true
+        }
+        val latch = CountDownLatch(1)
+        val posted = mainHandler.post {
+            try {
+                block()
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!posted) return false
+        return try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
         }
     }
 }

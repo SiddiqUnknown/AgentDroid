@@ -3,6 +3,26 @@ use std::collections::{HashMap, HashSet};
 pub const REDACTED_LABEL: &str = "[REDACTED_SENSITIVE]";
 pub const DEFAULT_SELF_PACKAGE: &str = "dev.agentdroid";
 
+pub const MAX_NODE_TEXT_BYTES: usize = 256;
+pub const MAX_NODE_ID_BYTES: usize = 160;
+pub const MAX_PROMPT_TREE_BYTES: usize = 24 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum UiWindowKind {
+    Application,
+    System,
+    InputMethod,
+    AccessibilityOverlay,
+    SplitScreenDivider,
+    Unknown,
+}
+
+impl Default for UiWindowKind {
+    fn default() -> Self {
+        Self::Application
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct UiRect {
     pub left: i32,
@@ -55,12 +75,43 @@ impl UiRect {
     pub fn overlaps(&self, other: &UiRect) -> bool {
         self.intersection_area(other) > 0
     }
+
+    pub fn intersect(&self, other: &UiRect) -> Option<UiRect> {
+        let l = self.left.max(other.left);
+        let t = self.top.max(other.top);
+        let r = self.right.min(other.right);
+        let b = self.bottom.min(other.bottom);
+        if r > l && b > t {
+            Some(UiRect {
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn approx_eq(&self, other: &UiRect, max_delta: i32) -> bool {
+        (self.left - other.left).abs() <= max_delta
+            && (self.top - other.top).abs() <= max_delta
+            && (self.right - other.right).abs() <= max_delta
+            && (self.bottom - other.bottom).abs() <= max_delta
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RawUiNode {
     pub index: u32,
     pub parent_index: Option<u32>,
+    pub window_id: i32,
+    pub display_id: i32,
+    pub window_kind: UiWindowKind,
+    pub window_active: bool,
+    pub window_focused: bool,
+    pub window_layer: i32,
+    pub window_title: String,
     pub package_name: String,
     pub class_name: String,
     pub view_id: String,
@@ -76,11 +127,43 @@ pub struct RawUiNode {
     pub sensitive: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UiTreeMeta {
+    pub active_window_id: i32,
+    pub active_display_id: i32,
+    pub active_package: String,
+    pub tree_truncated: bool,
+    pub windows_inspected: u32,
+    pub protected_window_detected: bool,
+    pub protected_window_reason: String,
+    pub sensitive_overlay_rects: Vec<UiRect>,
+    pub window_changed_during_capture: bool,
+}
+
+impl Default for UiTreeMeta {
+    fn default() -> Self {
+        Self {
+            active_window_id: -1,
+            active_display_id: 0,
+            active_package: String::new(),
+            tree_truncated: false,
+            windows_inspected: 1,
+            protected_window_detected: false,
+            protected_window_reason: String::new(),
+            sensitive_overlay_rects: Vec::new(),
+            window_changed_during_capture: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrunedNode {
     pub id: String,
     pub snapshot_id: u64,
     pub raw_index: u32,
+    pub window_id: i32,
+    pub display_id: i32,
+    pub package_name: String,
     pub class_short: String,
     pub view_id: String,
     pub text: String,
@@ -98,12 +181,16 @@ pub struct UiSnapshot {
     pub snapshot_id: u64,
     pub self_package: String,
     pub hud_bounds: Option<UiRect>,
+    pub meta: UiTreeMeta,
+    pub protected_reason: Option<String>,
+    pub active_window_bounds: Option<UiRect>,
     pub pruned: Vec<PrunedNode>,
     pub raw_nodes: Vec<RawUiNode>,
     pub sensitive_rects: Vec<UiRect>,
     pub tree_hash: u64,
     raw_by_index: HashMap<u32, usize>,
     children_by_parent: HashMap<u32, Vec<usize>>,
+    effective_sensitive: HashSet<u32>,
 }
 
 const SENSITIVE_FIELD_KEYWORDS: &[&str] = &[
@@ -122,6 +209,14 @@ const SENSITIVE_FIELD_KEYWORDS: &[&str] = &[
     "verification code",
     "security code",
     "kode keamanan",
+    "auth code",
+    "login code",
+    "kode masuk",
+    "kode rahasia",
+    "kode akses",
+    "2fa",
+    "mfa",
+    "authenticator",
     "pin",
     "kode pin",
     "cvv",
@@ -136,7 +231,42 @@ const SENSITIVE_FIELD_KEYWORDS: &[&str] = &[
     "seed phrase",
     "recovery phrase",
     "biometric",
+    "passkey",
+    "autofill",
 ];
+
+const PROTECTED_PACKAGES_ALWAYS: &[&str] = &[
+    "com.android.credentialmanager",
+    "com.android.keychain",
+    "com.android.biometric",
+];
+
+const PROTECTED_WINDOW_MARKERS: &[&str] = &[
+    "keyguard",
+    "bouncer",
+    "biometric",
+    "credential",
+    "passkey",
+    "autofill",
+    "notification_shade",
+    "lockscreen",
+    "lock screen",
+    "password manager",
+    "verify your identity",
+    "verifikasi identitas",
+];
+
+/// Truncates a string to at most `max_bytes` on a valid UTF-8 char boundary.
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
 
 /// Returns true if the string contains a word/phrase indicating credentials or sensitive input.
 pub fn contains_sensitive_keyword(s: &str) -> bool {
@@ -174,8 +304,62 @@ pub fn contains_token_or_phrase(haystack_lower: &str, needle: &str) -> bool {
     false
 }
 
+/// Returns true if a string looks like an OTP / PIN / verification code value (including grouped
+/// digits, split-box single digits, masked bullets, or short alphanumeric codes with digits).
+pub fn looks_like_otp_or_code_value(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.len() > 24 {
+        return false;
+    }
+
+    // Masked secret bullets/asterisks (e.g. "••••••" or "******")
+    let bullet_count = trimmed
+        .chars()
+        .filter(|c| matches!(c, '•' | '●' | '◦' | '·' | '*'))
+        .count();
+    if bullet_count >= 3
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '•' | '●' | '◦' | '·' | '*' | ' ' | '-'))
+    {
+        return true;
+    }
+
+    // Pure digits with optional spaces/hyphens/dots (4..=10 digits, e.g. "246813", "246 813", "246-813")
+    let digit_count = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
+    let only_digit_sep = trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '\u{00A0}'));
+    if only_digit_sep && (4..=10).contains(&digit_count) {
+        return true;
+    }
+
+    // Single-digit OTP cell (common in split 4-6 box OTP inputs)
+    if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_digit() {
+        return true;
+    }
+
+    // Compact alphanumeric verification token (4..=10 chars, >=2 digits, no spaces)
+    if (4..=10).contains(&trimmed.len())
+        && digit_count >= 2
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return true;
+    }
+
+    false
+}
+
 pub fn is_raw_node_sensitive(node: &RawUiNode) -> bool {
     if node.password || node.sensitive {
+        return true;
+    }
+    if matches!(
+        node.window_kind,
+        UiWindowKind::InputMethod | UiWindowKind::System | UiWindowKind::AccessibilityOverlay
+    ) {
         return true;
     }
     let id_part = node
@@ -186,6 +370,57 @@ pub fn is_raw_node_sensitive(node: &RawUiNode) -> bool {
     contains_sensitive_keyword(id_part)
         || contains_sensitive_keyword(&node.text)
         || contains_sensitive_keyword(&node.content_desc)
+        || contains_sensitive_keyword(&node.window_title)
+}
+
+fn detect_protected_node_reason(node: &RawUiNode, self_package: &str) -> Option<String> {
+    if !node.visible || is_self_package(&node.package_name, self_package) {
+        return None;
+    }
+    let pkg_lower = node.package_name.to_ascii_lowercase();
+    for protected_pkg in PROTECTED_PACKAGES_ALWAYS {
+        if pkg_lower == *protected_pkg {
+            return Some(format!("Protected credential/biometric window detected ({})", node.package_name));
+        }
+    }
+
+    let title_lower = node.window_title.to_lowercase();
+    let id_lower = node.view_id.to_lowercase();
+    let class_lower = node.class_name.to_lowercase();
+
+    let is_sys_or_gms = pkg_lower == "com.android.systemui"
+        || pkg_lower == "com.google.android.gms"
+        || pkg_lower.contains("autofill")
+        || pkg_lower.contains("credential")
+        || pkg_lower.contains("biometric")
+        || pkg_lower.contains("keyguard");
+
+    if is_sys_or_gms {
+        for marker in PROTECTED_WINDOW_MARKERS {
+            if title_lower.contains(marker)
+                || id_lower.contains(marker)
+                || class_lower.contains(marker)
+            {
+                return Some(format!(
+                    "Protected system/credential overlay detected ({}, marker={marker})",
+                    node.package_name
+                ));
+            }
+        }
+    }
+
+    if title_lower.contains("biometric")
+        || title_lower.contains("passkey")
+        || title_lower.contains("autofill")
+        || title_lower.contains("credential manager")
+    {
+        return Some(format!(
+            "Protected credential/autofill dialog detected ({})",
+            node.window_title
+        ));
+    }
+
+    None
 }
 
 pub fn is_self_package(package_name: &str, self_package: &str) -> bool {
@@ -204,7 +439,7 @@ pub fn is_node_inside_hud(bounds: &UiRect, hud_bounds: Option<UiRect>) -> bool {
     area > 0 && inter * 2 >= area
 }
 
-fn short_class_name(class_name: &str) -> String {
+pub fn short_class_name(class_name: &str) -> String {
     class_name
         .rsplit('.')
         .next()
@@ -245,6 +480,16 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+fn sanitize_raw_node(mut node: RawUiNode) -> RawUiNode {
+    node.package_name = truncate_utf8_bytes(&node.package_name, MAX_NODE_ID_BYTES);
+    node.class_name = truncate_utf8_bytes(&node.class_name, MAX_NODE_ID_BYTES);
+    node.view_id = truncate_utf8_bytes(&node.view_id, MAX_NODE_ID_BYTES);
+    node.window_title = truncate_utf8_bytes(&node.window_title, MAX_NODE_ID_BYTES);
+    node.text = truncate_utf8_bytes(&node.text, MAX_NODE_TEXT_BYTES);
+    node.content_desc = truncate_utf8_bytes(&node.content_desc, MAX_NODE_TEXT_BYTES);
+    node
+}
+
 impl UiSnapshot {
     pub fn build(
         snapshot_id: u64,
@@ -252,6 +497,28 @@ impl UiSnapshot {
         self_package: &str,
         hud_bounds: Option<UiRect>,
     ) -> Self {
+        Self::build_with_meta(
+            snapshot_id,
+            raw_nodes,
+            self_package,
+            hud_bounds,
+            UiTreeMeta::default(),
+        )
+    }
+
+    pub fn build_with_meta(
+        snapshot_id: u64,
+        raw_nodes: Vec<RawUiNode>,
+        self_package: &str,
+        hud_bounds: Option<UiRect>,
+        mut meta: UiTreeMeta,
+    ) -> Self {
+        meta.active_package = truncate_utf8_bytes(&meta.active_package, MAX_NODE_ID_BYTES);
+        meta.protected_window_reason =
+            truncate_utf8_bytes(&meta.protected_window_reason, MAX_NODE_TEXT_BYTES);
+
+        let raw_nodes: Vec<RawUiNode> = raw_nodes.into_iter().map(sanitize_raw_node).collect();
+
         let mut raw_by_index = HashMap::with_capacity(raw_nodes.len());
         let mut children_by_parent: HashMap<u32, Vec<usize>> = HashMap::new();
         for (pos, node) in raw_nodes.iter().enumerate() {
@@ -261,9 +528,106 @@ impl UiSnapshot {
             }
         }
 
+        // Detect protected window / credential / autofill / keyguard / truncated / mismatched capture.
+        let mut protected_reason = if meta.protected_window_detected {
+            Some(if meta.protected_window_reason.trim().is_empty() {
+                "Protected or sensitive system/credential window active.".to_string()
+            } else {
+                meta.protected_window_reason.clone()
+            })
+        } else if meta.window_changed_during_capture {
+            Some("Active window changed during frame/tree capture; pausing fail-closed.".to_string())
+        } else if meta.tree_truncated {
+            Some("Accessibility tree was truncated and could not be fully verified for sensitive fields.".to_string())
+        } else {
+            None
+        };
+
+        // Pass 1: identify directly sensitive nodes and windows with OTP/credential context.
+        let mut direct_sensitive: HashSet<u32> = HashSet::new();
+        let mut sensitive_windows: HashSet<i32> = HashSet::new();
+        let mut sensitive_parent_groups: HashSet<(i32, Option<u32>)> = HashSet::new();
+        let mut active_window_bounds: Option<UiRect> = None;
+
+        for node in &raw_nodes {
+            if protected_reason.is_none() {
+                protected_reason = detect_protected_node_reason(node, self_package);
+            }
+            if !node.visible || !node.bounds.is_valid_area() {
+                continue;
+            }
+            if is_self_package(&node.package_name, self_package)
+                || is_node_inside_hud(&node.bounds, hud_bounds)
+            {
+                continue;
+            }
+
+            // Track active application window bounds (largest visible container in active window).
+            if node.window_kind == UiWindowKind::Application
+                && (node.window_active
+                    || (meta.active_window_id >= 0 && node.window_id == meta.active_window_id)
+                    || meta.active_window_id < 0)
+            {
+                let replace = match active_window_bounds {
+                    None => true,
+                    Some(prev) => node.bounds.area() > prev.area(),
+                };
+                if replace {
+                    active_window_bounds = Some(node.bounds);
+                }
+            }
+
+            if is_raw_node_sensitive(node) {
+                direct_sensitive.insert(node.index);
+                if node.window_kind == UiWindowKind::Application {
+                    sensitive_windows.insert(node.window_id);
+                    sensitive_parent_groups.insert((node.window_id, node.parent_index));
+                    sensitive_parent_groups.insert((node.window_id, Some(node.index)));
+                }
+            }
+        }
+
+        // Pass 2: propagate cross-node sensitivity (siblings, parent/child, and window-wide OTP/code values).
+        let mut effective_sensitive: HashSet<u32> = direct_sensitive.clone();
+        for node in &raw_nodes {
+            if !node.visible || !node.bounds.is_valid_area() {
+                continue;
+            }
+            if is_self_package(&node.package_name, self_package)
+                || is_node_inside_hud(&node.bounds, hud_bounds)
+            {
+                continue;
+            }
+            if effective_sensitive.contains(&node.index) {
+                continue;
+            }
+
+            let in_sensitive_window = sensitive_windows.contains(&node.window_id);
+            let shares_sensitive_group =
+                sensitive_parent_groups.contains(&(node.window_id, node.parent_index));
+            let has_sensitive_child = children_by_parent
+                .get(&node.index)
+                .is_some_and(|cs| cs.iter().any(|&p| direct_sensitive.contains(&raw_nodes[p].index)));
+
+            let text_is_code = looks_like_otp_or_code_value(&node.text)
+                || looks_like_otp_or_code_value(&node.content_desc);
+
+            if (in_sensitive_window && (text_is_code || node.editable))
+                || (shares_sensitive_group && (text_is_code || node.editable))
+                || (has_sensitive_child && (node.editable || text_is_code))
+            {
+                effective_sensitive.insert(node.index);
+            }
+        }
+
         let mut pruned = Vec::new();
-        let mut sensitive_rects = Vec::new();
-        let mut seen_dedup: HashSet<(i32, i32, i32, i32, String, String, bool, bool)> =
+        let mut sensitive_rects: Vec<UiRect> = meta
+            .sensitive_overlay_rects
+            .iter()
+            .copied()
+            .filter(UiRect::is_valid_area)
+            .collect();
+        let mut seen_dedup: HashSet<(i32, i32, i32, i32, i32, String, String, bool, bool)> =
             HashSet::new();
         let mut next_id = 1usize;
 
@@ -277,12 +641,21 @@ impl UiSnapshot {
                 continue;
             }
 
-            let sensitive = is_raw_node_sensitive(node);
+            let sensitive = effective_sensitive.contains(&node.index);
             if sensitive {
                 sensitive_rects.push(node.bounds);
             }
 
-            if is_redundant_container(node) {
+            // Never expose System (status bar / notifications / heads-up), IME (keyboard),
+            // or overlay windows in the pruned UI tree sent to Gemini.
+            if node.window_kind != UiWindowKind::Application {
+                if !sensitive {
+                    sensitive_rects.push(node.bounds);
+                }
+                continue;
+            }
+
+            if is_redundant_container(node) && !sensitive {
                 continue;
             }
 
@@ -303,8 +676,8 @@ impl UiSnapshot {
                 .unwrap_or("")
                 .to_string();
 
-            // Deduplicate identical stacked wrappers with exact same bounds & semantics.
             let dedup_key = (
+                node.window_id,
                 node.bounds.left,
                 node.bounds.top,
                 node.bounds.right,
@@ -322,6 +695,9 @@ impl UiSnapshot {
                 id: format!("#{next_id}"),
                 snapshot_id,
                 raw_index: node.index,
+                window_id: node.window_id,
+                display_id: node.display_id,
+                package_name: node.package_name.clone(),
                 class_short: short_class_name(&node.class_name),
                 view_id: short_id,
                 text: masked_text,
@@ -337,8 +713,13 @@ impl UiSnapshot {
         }
 
         let mut tree_hash: u64 = 0xcbf29ce484222325;
+        tree_hash = fnv1a_update(tree_hash, &meta.active_window_id.to_le_bytes());
+        tree_hash = fnv1a_update(tree_hash, &meta.active_display_id.to_le_bytes());
+        tree_hash = fnv1a_update(tree_hash, meta.active_package.as_bytes());
         for p in &pruned {
             tree_hash = fnv1a_update(tree_hash, p.id.as_bytes());
+            tree_hash = fnv1a_update(tree_hash, &p.window_id.to_le_bytes());
+            tree_hash = fnv1a_update(tree_hash, p.package_name.as_bytes());
             tree_hash = fnv1a_update(tree_hash, p.class_short.as_bytes());
             tree_hash = fnv1a_update(tree_hash, p.view_id.as_bytes());
             tree_hash = fnv1a_update(tree_hash, p.text.as_bytes());
@@ -359,13 +740,22 @@ impl UiSnapshot {
             snapshot_id,
             self_package: self_package.to_string(),
             hud_bounds,
+            meta,
+            protected_reason,
+            active_window_bounds,
             pruned,
             raw_nodes,
             sensitive_rects,
             tree_hash,
             raw_by_index,
             children_by_parent,
+            effective_sensitive,
         }
+    }
+
+    pub fn is_node_effectively_sensitive(&self, raw_index: u32) -> bool {
+        self.effective_sensitive.contains(&raw_index)
+            || self.raw_node(raw_index).is_some_and(is_raw_node_sensitive)
     }
 
     pub fn find_by_id(&self, id: &str) -> Option<&PrunedNode> {
@@ -379,14 +769,19 @@ impl UiSnapshot {
             .and_then(|&pos| self.raw_nodes.get(pos))
     }
 
-    /// Returns all visible raw nodes whose bounds contain (x, y), ordered smallest-area first.
+    /// Returns all visible raw nodes whose bounds contain (x, y), ordered highest window layer first,
+    /// then smallest-area first.
     pub fn hit_test_raw(&self, x: i32, y: i32) -> Vec<&RawUiNode> {
         let mut hits: Vec<&RawUiNode> = self
             .raw_nodes
             .iter()
             .filter(|n| n.visible && n.bounds.contains_point(x, y))
             .collect();
-        hits.sort_by_key(|n| n.bounds.area());
+        hits.sort_by(|a, b| {
+            b.window_layer
+                .cmp(&a.window_layer)
+                .then_with(|| a.bounds.area().cmp(&b.bounds.area()))
+        });
         hits
     }
 
@@ -446,7 +841,32 @@ impl UiSnapshot {
         out
     }
 
-    /// Compact, secret-redacted representation of the pruned tree for Gemini prompts.
+    /// Canonical signature of the node's ancestor chain (up to 4 ancestors) to detect semantic
+    /// container changes even when a child sublabel stays identical.
+    pub fn ancestor_signature(&self, raw_index: u32) -> String {
+        let mut parts = Vec::new();
+        let mut cur = self.raw_node(raw_index);
+        let mut depth = 0;
+        while let Some(n) = cur {
+            let lbl = if !n.text.trim().is_empty() {
+                n.text.trim().to_lowercase()
+            } else {
+                n.content_desc.trim().to_lowercase()
+            };
+            let id_tail = n.view_id.rsplit('/').next().unwrap_or("").to_lowercase();
+            let cls = short_class_name(&n.class_name).to_lowercase();
+            parts.push(format!("{}|{}|{}|{}", n.window_id, cls, id_tail, lbl));
+            depth += 1;
+            if depth >= 5 {
+                break;
+            }
+            cur = n.parent_index.and_then(|pid| self.raw_node(pid));
+        }
+        parts.join("<-")
+    }
+
+    /// Compact, secret-redacted representation of the pruned tree for Gemini prompts,
+    /// strictly bounded by `MAX_PROMPT_TREE_BYTES`.
     pub fn render_for_prompt(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!("snapshot_id={}\n", self.snapshot_id));
@@ -455,24 +875,25 @@ impl UiSnapshot {
             return out;
         }
         for n in &self.pruned {
-            out.push_str(&n.id);
-            out.push(' ');
-            out.push_str(&n.class_short);
+            let mut line = String::new();
+            line.push_str(&n.id);
+            line.push(' ');
+            line.push_str(&n.class_short);
             if !n.view_id.is_empty() {
-                out.push_str(" id=");
-                out.push_str(&n.view_id);
+                line.push_str(" id=");
+                line.push_str(&n.view_id);
             }
             if !n.text.is_empty() {
-                out.push_str(" text=\"");
-                out.push_str(&n.text.replace('"', "'"));
-                out.push('"');
+                line.push_str(" text=\"");
+                line.push_str(&n.text.replace('"', "'"));
+                line.push('"');
             }
             if !n.content_desc.is_empty() && n.content_desc != n.text {
-                out.push_str(" desc=\"");
-                out.push_str(&n.content_desc.replace('"', "'"));
-                out.push('"');
+                line.push_str(" desc=\"");
+                line.push_str(&n.content_desc.replace('"', "'"));
+                line.push('"');
             }
-            out.push_str(&format!(
+            line.push_str(&format!(
                 " bounds=({},{},{},{})",
                 n.bounds.left, n.bounds.top, n.bounds.right, n.bounds.bottom
             ));
@@ -493,11 +914,17 @@ impl UiSnapshot {
                 flags.push("SENSITIVE");
             }
             if !flags.is_empty() {
-                out.push_str(" [");
-                out.push_str(&flags.join(","));
-                out.push(']');
+                line.push_str(" [");
+                line.push_str(&flags.join(","));
+                line.push(']');
             }
-            out.push('\n');
+            line.push('\n');
+
+            if out.len() + line.len() > MAX_PROMPT_TREE_BYTES {
+                out.push_str("...(prompt tree byte budget reached)\n");
+                break;
+            }
+            out.push_str(&line);
         }
         out
     }
