@@ -1,6 +1,7 @@
 package dev.agentdroid
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.graphics.Path
@@ -44,6 +45,7 @@ data class LiveWindowLayout(
 data class CapturedTree(
     val nodes: List<RawUiNode>,
     val meta: UiTreeMeta,
+    val classification: WindowClassification,
 )
 
 class AgentAccessibilityService : AccessibilityService() {
@@ -52,7 +54,42 @@ class AgentAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        ensureRuntimeServiceFlags()
         instanceRef.set(this)
+    }
+
+    /**
+     * Ensures required runtime AccessibilityServiceInfo flags are active on devices/ROMs where
+     * XML metadata alone could be partially cleared or overridden on bind.
+     */
+    private fun ensureRuntimeServiceFlags() {
+        try {
+            val info = serviceInfo ?: return
+            val required = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+            if ((info.flags and required) != required) {
+                info.flags = info.flags or required
+                serviceInfo = info
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun readEffectiveCapabilities(): AccessibilityCapabilityBits {
+        val info = try {
+            serviceInfo
+        } catch (_: Exception) {
+            null
+        }
+        val retrieveWindows = info != null &&
+            (info.flags and AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS) != 0
+        val retrieveContent = info != null &&
+            (info.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT) != 0
+        return AccessibilityCapabilityBits(
+            retrieveWindows = retrieveWindows,
+            retrieveContent = retrieveContent,
+        )
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -78,44 +115,51 @@ class AgentAccessibilityService : AccessibilityService() {
             (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) &&
             SessionService.isRunning()
         ) {
-            SessionService.requestEmergencyStop("Stopped via hardware Volume key")
+            SessionService.requestEmergencyStop(
+                LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_VOL),
+            )
             return true
         }
         return super.onKeyEvent(event)
     }
 
-    /**
-     * Point-in-time verified active application window signature used before and after frame
-     * capture. Returns non-null ONLY when interactive window enumeration yields EXACTLY ONE
-     * active application window with non-null root, valid windowId >= 0, non-empty non-self
-     * packageName, and displayId matching `expectedDisplayId`.
-     */
-    fun peekActiveWindowSignature(expectedDisplayId: Int = Display.DEFAULT_DISPLAY): WindowSignature? {
+    fun observeWindowReadiness(
+        expectedDisplayId: Int = Display.DEFAULT_DISPLAY,
+        displayHeightPx: Int = 0,
+    ): WindowClassification {
+        val caps = readEffectiveCapabilities()
+        var threw = false
         val winList = try {
             windows
         } catch (_: Exception) {
+            threw = true
             null
         }
-        if (winList.isNullOrEmpty()) return null
-
-        var found: WindowSignature? = null
-        var activeAppCount = 0
-        for (w in winList) {
-            try {
-                if (w.isActive && mapWindowKind(w.type) == UiWindowKind.APPLICATION) {
-                    activeAppCount += 1
+        val empty = !threw && winList.isNullOrEmpty()
+        val observed = ArrayList<ObservedWindowInfo>(winList?.size ?: 0)
+        if (!winList.isNullOrEmpty()) {
+            for (w in winList) {
+                try {
+                    val kind = mapWindowKind(w.type)
                     val winId = w.id
                     val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         w.displayId
                     } else {
                         Display.DEFAULT_DISPLAY
                     }
+                    val wr = Rect()
+                    w.getBoundsInScreen(wr)
+                    var rootThrew = false
                     val root = try {
                         w.root
                     } catch (_: Exception) {
+                        rootThrew = true
                         null
                     }
+                    val rootPresent = root != null
+                    var rootChildCount = 0
                     val pkg = try {
+                        rootChildCount = root?.childCount ?: 0
                         root?.packageName?.toString().orEmpty().trim()
                     } finally {
                         @Suppress("DEPRECATION")
@@ -124,27 +168,51 @@ class AgentAccessibilityService : AccessibilityService() {
                         } catch (_: Exception) {
                         }
                     }
-                    if (root != null &&
-                        winId >= 0 &&
-                        dispId == expectedDisplayId &&
-                        pkg.isNotEmpty() &&
-                        !pkg.equals(packageName, ignoreCase = true)
-                    ) {
-                        found = WindowSignature(windowId = winId, displayId = dispId, packageName = pkg)
-                    } else {
-                        found = null
+                    observed.add(
+                        ObservedWindowInfo(
+                            kind = kind,
+                            windowId = winId,
+                            displayId = dispId,
+                            isActive = w.isActive,
+                            isFocused = w.isFocused,
+                            layer = w.layer,
+                            bounds = UiRect(wr.left, wr.top, wr.right, wr.bottom),
+                            rootPresent = rootPresent,
+                            rootThrewException = rootThrew,
+                            rootPackage = pkg,
+                            windowTitle = capStr(w.title?.toString().orEmpty(), 128),
+                            rootChildCount = rootChildCount,
+                        ),
+                    )
+                } finally {
+                    @Suppress("DEPRECATION")
+                    try {
+                        w.recycle()
+                    } catch (_: Exception) {
                     }
-                }
-            } finally {
-                @Suppress("DEPRECATION")
-                try {
-                    w.recycle()
-                } catch (_: Exception) {
                 }
             }
         }
-        return if (activeAppCount == 1) found else null
+        return WindowClassifier.classify(
+            serviceConnected = instanceRef.get() === this,
+            capabilities = caps,
+            windowsThrewException = threw,
+            windowsNullOrEmpty = empty,
+            expectedDisplayId = expectedDisplayId,
+            displayHeightPx = displayHeightPx,
+            selfPackage = packageName,
+            observedWindows = observed,
+        )
     }
+
+    /**
+     * Point-in-time verified active application window signature used before and after frame
+     * capture. Returns non-null ONLY when interactive window enumeration yields EXACTLY ONE
+     * active application window with non-null root, valid windowId >= 0, non-empty non-self
+     * packageName, and displayId matching `expectedDisplayId`.
+     */
+    fun peekActiveWindowSignature(expectedDisplayId: Int = Display.DEFAULT_DISPLAY): WindowSignature? =
+        observeWindowReadiness(expectedDisplayId = expectedDisplayId).signature
 
     /**
      * Lightweight point-in-time snapshot of the verified active window signature, its screen
@@ -260,8 +328,10 @@ class AgentAccessibilityService : AccessibilityService() {
         displayHeightPx: Int = 0,
         expectedDisplayId: Int = Display.DEFAULT_DISPLAY,
     ): CapturedTree {
+        val caps = readEffectiveCapabilities()
         val result = ArrayList<RawUiNode>(128)
         val sensitiveOverlayRects = ArrayList<UiRect>()
+        val observedWindows = ArrayList<ObservedWindowInfo>()
         data class WindowRecord(
             val kind: UiWindowKind,
             val id: Int,
@@ -273,31 +343,21 @@ class AgentAccessibilityService : AccessibilityService() {
         val windowRecords = ArrayList<WindowRecord>()
         var nextIndex = 0u
         var treeTruncated = false
-        var protectedWindowDetected = false
-        var protectedWindowReason = ""
-        var activeWindowId = -1
-        var activeDisplayId = -1
-        var activePackage = ""
-        var activeWindowBounds: UiRect? = null
-        var activeWindowLayer = 0
-        var activeAppWindowCount = 0u
         var windowsInspected = 0u
+        var windowsThrew = false
+        var windowsNullOrEmpty = false
+        var activeRootMissingOrThrew = false
 
-        var windowEnumerationComplete = true
         val interactiveWindows: List<AccessibilityWindowInfo> = try {
             val list = windows
             if (list.isNullOrEmpty()) {
-                windowEnumerationComplete = false
-                protectedWindowDetected = true
-                protectedWindowReason = "Interactive window enumeration returned empty; refusing unmarked root-only fallback"
+                windowsNullOrEmpty = true
                 emptyList()
             } else {
                 list
             }
-        } catch (e: Exception) {
-            windowEnumerationComplete = false
-            protectedWindowDetected = true
-            protectedWindowReason = "Interactive window enumeration threw exception: ${e.message}"
+        } catch (_: Exception) {
+            windowsThrew = true
             emptyList()
         }
 
@@ -320,46 +380,40 @@ class AgentAccessibilityService : AccessibilityService() {
                     win.getBoundsInScreen(wRect)
                     val uiWinRect = UiRect(wRect.left, wRect.top, wRect.right, wRect.bottom)
 
+                    var rootThrew = false
                     val root = try {
                         win.root
                     } catch (_: Exception) {
+                        rootThrew = true
                         if (winActive && winKind == UiWindowKind.APPLICATION) {
-                            windowEnumerationComplete = false
+                            activeRootMissingOrThrew = true
                         }
                         null
                     }
                     if (root == null && winActive && winKind == UiWindowKind.APPLICATION) {
-                        windowEnumerationComplete = false
+                        activeRootMissingOrThrew = true
                     }
+                    val rootChildCount = root?.childCount ?: 0
                     val rootPkg = capStr(root?.packageName?.toString().orEmpty().trim(), 160)
 
-                    if (winActive && winKind == UiWindowKind.APPLICATION) {
-                        activeAppWindowCount += 1u
-                        if (activeAppWindowCount == 1u) {
-                            activeWindowId = winId
-                            activeDisplayId = dispId
-                            activePackage = rootPkg
-                            activeWindowLayer = winLayer
-                            activeWindowBounds = if (wRect.width() > 0 && wRect.height() > 0) uiWinRect else null
-                        } else {
-                            // Ambiguous multiple active application windows -> fail closed.
-                            windowEnumerationComplete = false
-                            activeWindowId = -1
-                            activeDisplayId = -1
-                            activePackage = ""
-                            activeWindowBounds = null
-                        }
-                        if (root == null ||
-                            winId < 0 ||
-                            dispId != expectedDisplayId ||
-                            rootPkg.isEmpty() ||
-                            rootPkg.equals(packageName, ignoreCase = true)
-                        ) {
-                            windowEnumerationComplete = false
-                        }
-                    }
+                    observedWindows.add(
+                        ObservedWindowInfo(
+                            kind = winKind,
+                            windowId = winId,
+                            displayId = dispId,
+                            isActive = winActive,
+                            isFocused = winFocused,
+                            layer = winLayer,
+                            bounds = uiWinRect,
+                            rootPresent = root != null,
+                            rootThrewException = rootThrew,
+                            rootPackage = rootPkg,
+                            windowTitle = winTitle,
+                            rootChildCount = rootChildCount,
+                        ),
+                    )
 
-                    // Skip our own app/HUD window from protected detection; HUD bounds are masked separately.
+                    // Skip our own app/HUD window from overlay masking; HUD bounds are masked separately.
                     val isSelfWin = rootPkg.equals(packageName, ignoreCase = true)
                     if (wRect.width() > 0 && wRect.height() > 0) {
                         windowRecords.add(
@@ -369,10 +423,9 @@ class AgentAccessibilityService : AccessibilityService() {
 
                     if (!isSelfWin && wRect.width() > 0 && wRect.height() > 0) {
                         when (winKind) {
-                            UiWindowKind.INPUT_METHOD -> {
-                                // Always mask soft keyboard / IME area in JPEG and omit keys from prompt.
-                                sensitiveOverlayRects.add(uiWinRect)
-                            }
+                            UiWindowKind.INPUT_METHOD,
+                            UiWindowKind.ACCESSIBILITY_OVERLAY,
+                            -> sensitiveOverlayRects.add(uiWinRect)
                             UiWindowKind.SYSTEM -> {
                                 val titleLow = winTitle.lowercase()
                                 val isFullScreenSystem = displayHeightPx > 0 &&
@@ -383,18 +436,10 @@ class AgentAccessibilityService : AccessibilityService() {
                                     titleLow.contains("biometric") ||
                                     titleLow.contains("credential") ||
                                     titleLow.contains("autofill")
-                                if (isFullScreenSystem && (isNotificationOrLock || (root != null && root.childCount > 0))) {
-                                    protectedWindowDetected = true
-                                    if (protectedWindowReason.isEmpty()) {
-                                        protectedWindowReason = "System notification shade, lockscreen, or overlay active ($winTitle)"
-                                    }
-                                } else {
+                                if (!(isFullScreenSystem && (isNotificationOrLock || rootChildCount > 0))) {
                                     // Status bar, nav bar, heads-up notification banner -> mask in JPEG.
                                     sensitiveOverlayRects.add(uiWinRect)
                                 }
-                            }
-                            UiWindowKind.ACCESSIBILITY_OVERLAY -> {
-                                sensitiveOverlayRects.add(uiWinRect)
                             }
                             else -> Unit
                         }
@@ -429,14 +474,32 @@ class AgentAccessibilityService : AccessibilityService() {
             }
         }
 
-        val activeWindowValid = activeAppWindowCount == 1u &&
-            activeWindowId >= 0 &&
-            activeDisplayId == expectedDisplayId &&
-            activePackage.isNotEmpty() &&
-            !activePackage.equals(packageName, ignoreCase = true)
+        val nodeProtectedCode = detectProtectedNodeCode(result, packageName)
+        val classification = WindowClassifier.classify(
+            serviceConnected = instanceRef.get() === this,
+            capabilities = caps,
+            windowsThrewException = windowsThrew,
+            windowsNullOrEmpty = windowsNullOrEmpty,
+            expectedDisplayId = expectedDisplayId,
+            displayHeightPx = displayHeightPx,
+            selfPackage = packageName,
+            observedWindows = observedWindows,
+            nodeProtectedCode = nodeProtectedCode,
+        )
 
-        if (!activeWindowValid) {
-            windowEnumerationComplete = false
+        val sig = classification.signature
+        val activeWindowId = sig?.windowId ?: -1
+        val activeDisplayId = sig?.displayId ?: -1
+        val activePackage = sig?.packageName.orEmpty()
+        val activeWindowBounds = classification.activeWindowBounds
+        val activeWindowLayer = classification.activeWindowLayer
+        val activeAppWindowCount = classification.activeAppWindowCount.toUInt()
+        val windowEnumerationComplete = !windowsThrew && !windowsNullOrEmpty && !activeRootMissingOrThrew
+        val protectedWindowDetected = classification.code.isProtected
+        val protectedWindowReason = if (protectedWindowDetected) {
+            "STEP:${classification.code.name} ${classification.code.shortMessage}"
+        } else {
+            ""
         }
 
         val foreignWindowRects = ArrayList<UiRect>()
@@ -458,7 +521,7 @@ class AgentAccessibilityService : AccessibilityService() {
             treeTruncated = treeTruncated,
             windowsInspected = windowsInspected,
             windowEnumerationComplete = windowEnumerationComplete,
-            provenanceVerified = windowEnumerationComplete && activeWindowValid,
+            provenanceVerified = windowEnumerationComplete && classification.code == DiagCode.OK,
             protectedWindowDetected = protectedWindowDetected,
             protectedWindowReason = protectedWindowReason,
             sensitiveOverlayRects = sensitiveOverlayRects,
@@ -468,7 +531,46 @@ class AgentAccessibilityService : AccessibilityService() {
             frameGeneration = 0uL,
             frameTimestampNs = 0L,
         )
-        return CapturedTree(nodes = result, meta = meta)
+        return CapturedTree(nodes = result, meta = meta, classification = classification)
+    }
+
+    private fun detectProtectedNodeCode(nodes: List<RawUiNode>, selfPackage: String): DiagCode? {
+        val sysMarkers = arrayOf(
+            "keyguard",
+            "lockscreen",
+            "biometric",
+            "fingerprint",
+            "faceunlock",
+            "credential",
+            "autofill",
+            "passkey",
+            "notification_shade",
+            "status_bar_expanded",
+        )
+        for (node in nodes) {
+            if (node.packageName.equals(selfPackage, ignoreCase = true)) continue
+            val pkgLow = node.packageName.lowercase()
+            val titleLow = node.windowTitle.lowercase()
+            val idLow = node.viewId.lowercase()
+            val clsLow = node.className.lowercase()
+            val isSysOrGms = pkgLow.contains("systemui") ||
+                pkgLow == "android" ||
+                pkgLow.contains("biometric") ||
+                pkgLow.contains("gms") ||
+                node.windowKind == UiWindowKind.SYSTEM ||
+                node.windowKind == UiWindowKind.ACCESSIBILITY_OVERLAY
+            if (isSysOrGms && sysMarkers.any { titleLow.contains(it) || idLow.contains(it) || clsLow.contains(it) }) {
+                return DiagCode.PROT_CRED
+            }
+            if (titleLow.contains("biometric") ||
+                titleLow.contains("passkey") ||
+                titleLow.contains("autofill") ||
+                titleLow.contains("credential manager")
+            ) {
+                return DiagCode.PROT_CRED
+            }
+        }
+        return null
     }
 
     private data class TraverseResult(val nextIndex: UInt, val truncated: Boolean)

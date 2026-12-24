@@ -426,6 +426,24 @@
                 android:text="Emergency stop: tap Stop in HUD, notification, here, or press Volume Up/Down."
                 android:textColor="#94A3B8"
                 android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/diagLastPauseText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Last Pause: None"
+                android:textColor="#FBBF24"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/diagLastEndText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="Last Session End: None"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

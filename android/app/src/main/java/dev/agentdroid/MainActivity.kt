@@ -34,6 +34,8 @@ class MainActivity : Activity() {
     private lateinit var statusApiKey: TextView
     private lateinit var apiTestOutput: TextView
     private lateinit var sessionLogText: TextView
+    private lateinit var diagLastPauseText: TextView
+    private lateinit var diagLastEndText: TextView
 
     private lateinit var checkboxConsent: CheckBox
     private lateinit var inputApiKey: EditText
@@ -73,9 +75,11 @@ class MainActivity : Activity() {
             runOnUiThread {
                 statusBanner.text = "Phase 1 · ${SessionFactory.MODE_LABEL} · $status"
                 sessionLogText.text = status
+                refreshDiagnostics()
             }
         }
         refreshChecklist()
+        refreshDiagnostics()
         statusBanner.text = "Phase 1 · ${SessionFactory.MODE_LABEL} · ${SessionService.latestStatus()}"
     }
 
@@ -104,6 +108,8 @@ class MainActivity : Activity() {
         statusApiKey = findViewById(R.id.statusApiKey)
         apiTestOutput = findViewById(R.id.apiTestOutput)
         sessionLogText = findViewById(R.id.sessionLogText)
+        diagLastPauseText = findViewById(R.id.diagLastPauseText)
+        diagLastEndText = findViewById(R.id.diagLastEndText)
 
         checkboxConsent = findViewById(R.id.checkboxConsent)
         inputApiKey = findViewById(R.id.inputApiKey)
@@ -150,10 +156,13 @@ class MainActivity : Activity() {
             KeyStoreVault.setConsentGranted(this, isChecked)
             if (!isChecked) {
                 // Immediately terminate any running session when privacy consent is revoked.
-                SessionService.requestEmergencyStop("Privacy consent revoked by user")
+                SessionService.requestEmergencyStop(
+                    LocalDiagnostic(DiagPhase.STOP, DiagCode.CONSENT_REVOKED),
+                )
                 try {
                     val stopIntent = Intent(this, SessionService::class.java).apply {
                         action = SessionService.ACTION_STOP
+                        putExtra(SessionService.EXTRA_STOP_CODE, DiagCode.CONSENT_REVOKED.name)
                     }
                     startService(stopIntent)
                 } catch (_: Exception) {
@@ -227,10 +236,13 @@ class MainActivity : Activity() {
         }
 
         btnStop.setOnClickListener {
-            SessionService.requestEmergencyStop("Stopped from MainActivity")
+            SessionService.requestEmergencyStop(
+                LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_APP),
+            )
             try {
                 val stopIntent = Intent(this, SessionService::class.java).apply {
                     action = SessionService.ACTION_STOP
+                    putExtra(SessionService.EXTRA_STOP_CODE, DiagCode.USER_STOP_APP.name)
                 }
                 startService(stopIntent)
             } catch (_: Exception) {
@@ -358,10 +370,25 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun refreshDiagnostics() {
+        diagLastPauseText.text = "Last Pause: ${SessionService.latestPauseDiag(this)}"
+        diagLastEndText.text = "Last Session End: ${SessionService.latestEndDiag(this)}"
+    }
+
     private fun refreshChecklist() {
-        val a11yOk = AgentAccessibilityService.isConnected()
-        statusAccessibility.text = if (a11yOk) "Enabled" else "Not enabled (required)"
-        statusAccessibility.setTextColor(if (a11yOk) 0xFF4ADE80.toInt() else 0xFFFBBF24.toInt())
+        val a11ySvc = AgentAccessibilityService.current()
+        if (a11ySvc != null) {
+            val caps = a11ySvc.readEffectiveCapabilities()
+            val rw = if (caps.retrieveWindows) 1 else 0
+            val rc = if (caps.retrieveContent) 1 else 0
+            statusAccessibility.text = "Enabled (rw=$rw rc=$rc)"
+            statusAccessibility.setTextColor(
+                if (caps.retrieveWindows && caps.retrieveContent) 0xFF4ADE80.toInt() else 0xFFFBBF24.toInt(),
+            )
+        } else {
+            statusAccessibility.text = "Not enabled (required)"
+            statusAccessibility.setTextColor(0xFFFBBF24.toInt())
+        }
 
         val overlayOk = Settings.canDrawOverlays(this)
         statusOverlay.text = if (overlayOk) "Allowed" else "Not allowed (required)"

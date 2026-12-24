@@ -69,6 +69,11 @@ android {
             applicationIdSuffix = ".offlinetest"
             matchingFallbacks += listOf("debug")
         }
+        create("offlineDiag") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".offlinediag"
+            matchingFallbacks += listOf("debug")
+        }
     }
 
     compileOptions {
@@ -94,6 +99,10 @@ android {
             jniLibs.srcDir(normalJniLibsDir)
         }
         getByName("offlineTest") {
+            java.srcDir(generatedOfflineKotlinDir)
+            jniLibs.srcDir(offlineJniLibsDir)
+        }
+        getByName("offlineDiag") {
             java.srcDir(generatedOfflineKotlinDir)
             jniLibs.srcDir(offlineJniLibsDir)
         }
@@ -283,7 +292,7 @@ tasks.configureEach {
             dependsOn(generateUniFFIBindings)
             dependsOn(buildRustAndroidLibs)
         }
-        "preOfflineTestBuild" -> {
+        "preOfflineTestBuild", "preOfflineDiagBuild" -> {
             dependsOn(generateOfflineTestUniFFIBindings)
             dependsOn(buildOfflineTestRustAndroidLibs)
         }

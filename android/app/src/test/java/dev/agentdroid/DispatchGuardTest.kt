@@ -242,4 +242,40 @@ class DispatchGuardTest {
             ),
         )
     }
+
+    @Test
+    fun offlineDiagSelfPackageRejectedAndFixtureScopeEnforced() {
+        val diagSelf = "dev.agentdroid.offlinediag"
+        val foreignFarAway = listOf(UiRect(left = 0, top = 0, right = 80, bottom = 80))
+        // Self package rejected for UI actions even if matching target binding.
+        assertNotNull(
+            DispatchGuard.validateBeforeSideEffect(
+                AgentAction.TapNode("#1", 160, 160), binding(pkg = diagSelf),
+                stopped = false, sessionGenerationMatches = true, coordinatorGenerationMatches = true,
+                consentGranted = true, liveGeometry = baseGeom, liveSignature = sig(pkg = diagSelf),
+                activeWindowBounds = fullBounds, foreignWindowAndOverlayRects = foreignFarAway,
+                hudBounds = null, requiredTargetPackage = fixturePkg, selfPackage = diagSelf,
+            ),
+        )
+        // Even without requiredTargetPackage, selfPackage cannot receive UI actions.
+        assertNotNull(
+            DispatchGuard.validateBeforeSideEffect(
+                AgentAction.TapNode("#1", 160, 160), binding(pkg = diagSelf),
+                stopped = false, sessionGenerationMatches = true, coordinatorGenerationMatches = true,
+                consentGranted = true, liveGeometry = baseGeom, liveSignature = sig(pkg = diagSelf),
+                activeWindowBounds = fullBounds, foreignWindowAndOverlayRects = foreignFarAway,
+                hudBounds = null, requiredTargetPackage = null, selfPackage = diagSelf,
+            ),
+        )
+        // Fixture target remains allowed under offlineDiag selfPackage guard.
+        assertNull(
+            DispatchGuard.validateBeforeSideEffect(
+                AgentAction.TapNode("#1", 160, 160), binding(pkg = fixturePkg),
+                stopped = false, sessionGenerationMatches = true, coordinatorGenerationMatches = true,
+                consentGranted = true, liveGeometry = baseGeom, liveSignature = sig(pkg = fixturePkg),
+                activeWindowBounds = fullBounds, foreignWindowAndOverlayRects = foreignFarAway,
+                hudBounds = null, requiredTargetPackage = fixturePkg, selfPackage = diagSelf,
+            ),
+        )
+    }
 }

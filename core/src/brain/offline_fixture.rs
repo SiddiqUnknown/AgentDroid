@@ -80,10 +80,7 @@ impl BrainProvider for OfflineFixtureBrain {
             }
             return Ok(make_decision(
                 RawToolCall::Done {
-                    summary: format!(
-                        "Offline test provider refused non-fixture package `{}` (restricted to `{}`).",
-                        req.active_package, OFFLINE_FIXTURE_TARGET_PACKAGE
-                    ),
+                    summary: "Offline test provider refused non-fixture target window.".to_string(),
                 },
                 req.step_index,
             ));
@@ -99,8 +96,8 @@ impl BrainProvider for OfflineFixtureBrain {
             return Ok(make_decision(
                 RawToolCall::Done {
                     summary: format!(
-                        "Offline fixture scenario `{}` completed safely (step {}).",
-                        req.command, req.step_index
+                        "Offline fixture scenario completed safely (step {}).",
+                        req.step_index
                     ),
                 },
                 req.step_index,

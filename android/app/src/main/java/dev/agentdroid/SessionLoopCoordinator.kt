@@ -26,10 +26,15 @@ class SessionLoopCoordinator(
     private val confirmTtlMs: Long = 30_000L,
     private val visibilityRecoveryTimeoutMs: Long = 10_000L,
     private val maxEmptyFrameRetries: Int = 20,
+    private val maxFocusTransitionRetries: Int = 6,
+    private val focusTransitionRetryDelayMs: Long = 250L,
+    private val maxFocusTransitionWindowMs: Long = 2_500L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     enum class PauseOrigin {
         NONE,
         LOCAL_HUD_RETRY,
+        LOCAL_OBSERVATION_PAUSED,
         RUST_CORE_PAUSED,
     }
 
@@ -54,12 +59,17 @@ class SessionLoopCoordinator(
         object SkipUnchanged : StepResult()
         object NoFrameYet : StepResult()
         data class LocalHudHandoffFailed(val reason: String) : StepResult()
+        data class TransientFocusRetry(val diagnostic: LocalDiagnostic) : StepResult()
+        data class LocalPaused(val diagnostic: LocalDiagnostic) : StepResult()
         data class NeedsConfirmation(
             val confirmId: String,
             val summary: String,
             val reason: String,
         ) : StepResult()
-        data class PausedByCore(val reason: String) : StepResult()
+        data class PausedByCore(
+            val reason: String,
+            val diagnostic: LocalDiagnostic? = null,
+        ) : StepResult()
         data class Done(val summary: String) : StepResult()
         object Stopped : StepResult()
         data class RetryableStepError(val message: String, val delayMs: Long) : StepResult()
@@ -96,6 +106,8 @@ class SessionLoopCoordinator(
         fun updateNotification(text: String)
         fun emitStatus(status: String)
         fun onTerminalStop(reason: String)
+        fun recordPauseDiagnostic(diagnostic: LocalDiagnostic) = Unit
+        fun recordEndDiagnostic(diagnostic: LocalDiagnostic) = Unit
     }
 
     private val stopped = AtomicBoolean(false)
@@ -126,7 +138,17 @@ class SessionLoopCoordinator(
     @Volatile
     private var activeConfirmGeomSeq: Long = -1L
 
+    @Volatile
+    var lastPauseDiagnostic: LocalDiagnostic? = null
+        private set
+
+    @Volatile
+    var lastEndDiagnostic: LocalDiagnostic? = null
+        private set
+
     private var emptyFrameRetries: Int = 0
+    private var focusRetryCount: Int = 0
+    private var focusRetryWindowStartMs: Long = -1L
 
     fun isStopped(): Boolean = stopped.get()
 
@@ -139,6 +161,7 @@ class SessionLoopCoordinator(
         if (stopped.get()) return
         port.submitWorker {
             if (!stopped.get()) {
+                resetFocusRetryBudget()
                 scheduleNextStepOnWorker(delayMs)
             }
         }
@@ -245,11 +268,14 @@ class SessionLoopCoordinator(
                 return@submitWorker
             }
             when (pauseOrigin) {
-                PauseOrigin.LOCAL_HUD_RETRY -> {
+                PauseOrigin.LOCAL_HUD_RETRY,
+                PauseOrigin.LOCAL_OBSERVATION_PAUSED,
+                -> {
                     pauseOrigin = PauseOrigin.NONE
+                    resetFocusRetryBudget()
                     port.updateHud("Listening", showActionButton = false)
-                    port.updateNotification("Listening · Retrying capture")
-                    port.emitStatus("Retrying local HUD handoff.")
+                    port.updateNotification("Listening · Retrying observation")
+                    port.emitStatus("Retrying local check.")
                     scheduleNextStepOnWorker(150L)
                 }
                 PauseOrigin.RUST_CORE_PAUSED -> {
@@ -257,12 +283,16 @@ class SessionLoopCoordinator(
                     if (stopped.get()) return@submitWorker
                     if (ok) {
                         pauseOrigin = PauseOrigin.NONE
+                        resetFocusRetryBudget()
                         port.updateHud("Listening", showActionButton = false)
                         port.updateNotification("Listening · Resumed")
                         port.emitStatus("Resumed session.")
                         scheduleNextStepOnWorker(250L)
                     } else {
-                        terminateOnWorker("Stopped: session cannot resume (step cap or stopped)")
+                        terminateOnWorker(
+                            "Stopped: session cannot resume",
+                            LocalDiagnostic(DiagPhase.STOP, DiagCode.RESUME_UNAVAIL),
+                        )
                     }
                 }
                 PauseOrigin.NONE -> Unit
@@ -270,7 +300,7 @@ class SessionLoopCoordinator(
         }
     }
 
-    fun requestStop(reason: String) {
+    fun requestStop(reason: String, endDiag: LocalDiagnostic? = null) {
         if (!stopped.compareAndSet(false, true)) return
         cancelAllTimers()
         activeConfirmId.set(null)
@@ -280,12 +310,33 @@ class SessionLoopCoordinator(
         waitingForConfirm = false
         waitingForVisibility = false
         pauseOrigin = PauseOrigin.NONE
+        resetFocusRetryBudget()
+        if (endDiag != null) {
+            lastEndDiagnostic = endDiag
+            port.recordEndDiagnostic(endDiag)
+        }
         port.hideConfirmationCard()
         port.onTerminalStop(reason)
     }
 
-    private fun terminateOnWorker(reason: String) {
-        requestStop(reason)
+    private fun terminateOnWorker(reason: String, endDiag: LocalDiagnostic? = null) {
+        requestStop(reason, endDiag)
+    }
+
+    private fun resetFocusRetryBudget() {
+        focusRetryCount = 0
+        focusRetryWindowStartMs = -1L
+    }
+
+    private fun pauseLocallyOnWorker(origin: PauseOrigin, diag: LocalDiagnostic) {
+        emptyFrameRetries = 0
+        resetFocusRetryBudget()
+        pauseOrigin = origin
+        lastPauseDiagnostic = diag
+        port.recordPauseDiagnostic(diag)
+        port.updateHud(diag.formatHudLabel("Paused"), showActionButton = true, actionButtonLabel = "Retry")
+        port.updateNotification(diag.formatNotification())
+        port.emitStatus(diag.formatSummaryLine())
     }
 
     private fun handleGeometryOnWorker(eventSeq: Long, reason: String) {
@@ -390,12 +441,14 @@ class SessionLoopCoordinator(
         }
 
         if (port.isSessionDurationExceeded()) {
-            terminateOnWorker("Session stopped: maximum duration budget reached")
+            val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.BUDGET_DURATION)
+            terminateOnWorker(diag.formatNotification(), diag)
             return
         }
 
         if (!port.isConsentGranted()) {
-            terminateOnWorker("Stopped: privacy consent revoked")
+            val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.CONSENT_REVOKED)
+            terminateOnWorker(diag.formatNotification(), diag)
             return
         }
 
@@ -426,6 +479,7 @@ class SessionLoopCoordinator(
         when (result) {
             is StepResult.ReadyToExecute -> {
                 emptyFrameRetries = 0
+                resetFocusRetryBudget()
                 val exec = port.executeAndReportAction(
                     result.actionId,
                     result.payload,
@@ -446,26 +500,61 @@ class SessionLoopCoordinator(
             }
             is StepResult.SkipUnchanged -> {
                 emptyFrameRetries = 0
+                resetFocusRetryBudget()
                 port.updateHud("Listening", showActionButton = false)
                 scheduleNextStepOnWorker(350L)
             }
             is StepResult.NoFrameYet -> {
                 emptyFrameRetries += 1
                 if (emptyFrameRetries > maxEmptyFrameRetries) {
-                    terminateOnWorker("Screen capture produced no frames after retry budget")
+                    val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.NO_FRAME)
+                    terminateOnWorker(diag.formatNotification(), diag)
                     return
                 }
                 scheduleNextStepOnWorker(250L)
             }
             is StepResult.LocalHudHandoffFailed -> {
+                val diag = LocalDiagnostic(DiagPhase.CAP, DiagCode.HUD_HANDOFF)
+                pauseLocallyOnWorker(PauseOrigin.LOCAL_HUD_RETRY, diag)
+            }
+            is StepResult.LocalPaused -> {
+                val origin = if (result.diagnostic.code == DiagCode.HUD_HANDOFF) {
+                    PauseOrigin.LOCAL_HUD_RETRY
+                } else {
+                    PauseOrigin.LOCAL_OBSERVATION_PAUSED
+                }
+                pauseLocallyOnWorker(origin, result.diagnostic)
+            }
+            is StepResult.TransientFocusRetry -> {
                 emptyFrameRetries = 0
-                pauseOrigin = PauseOrigin.LOCAL_HUD_RETRY
-                port.updateHud("HUD Retry", showActionButton = true, actionButtonLabel = "Retry")
-                port.updateNotification("Paused locally: ${result.reason}")
-                port.emitStatus("HUD retry needed: ${result.reason}")
+                val diag = result.diagnostic
+                // Safety invariant: protected or non-transient reasons MUST NEVER be retried.
+                if (diag.code.isProtected || !diag.code.isTransientFocus) {
+                    pauseLocallyOnWorker(PauseOrigin.LOCAL_OBSERVATION_PAUSED, diag)
+                    return
+                }
+                val nowMs = clockMs()
+                if (focusRetryWindowStartMs < 0L) {
+                    focusRetryWindowStartMs = nowMs
+                }
+                focusRetryCount += 1
+                val withinWindow = (nowMs - focusRetryWindowStartMs) < maxFocusTransitionWindowMs
+                if (focusRetryCount <= maxFocusTransitionRetries && withinWindow) {
+                    port.updateHud(
+                        "Waiting focus ($focusRetryCount/$maxFocusTransitionRetries)",
+                        showActionButton = false,
+                    )
+                    port.updateNotification(
+                        "${diag.formatCompact()} · Waiting focus ($focusRetryCount/$maxFocusTransitionRetries)",
+                    )
+                    scheduleNextStepOnWorker(focusTransitionRetryDelayMs)
+                } else {
+                    pauseLocallyOnWorker(PauseOrigin.LOCAL_OBSERVATION_PAUSED, diag)
+                }
             }
             is StepResult.NeedsConfirmation -> {
                 emptyFrameRetries = 0
+                resetFocusRetryBudget()
                 waitingForConfirm = true
                 workerConfirmId = result.confirmId
                 activeConfirmGeomSeq = geomSeqBeforeStep
@@ -486,7 +575,8 @@ class SessionLoopCoordinator(
                     } catch (_: Exception) {
                     }
                     if (!displayed && !stopped.get() && geometryEventSeq.get() == geomSeqBeforeStep) {
-                        terminateOnWorker("Stopped fail-closed: confirmation HUD could not be displayed")
+                        val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.CONF_HUD_FAIL)
+                        terminateOnWorker(diag.formatNotification(), diag)
                     }
                     return
                 }
@@ -496,26 +586,38 @@ class SessionLoopCoordinator(
             }
             is StepResult.PausedByCore -> {
                 emptyFrameRetries = 0
+                resetFocusRetryBudget()
                 pauseOrigin = PauseOrigin.RUST_CORE_PAUSED
-                port.updateHud("Paused", showActionButton = true, actionButtonLabel = "Resume")
-                port.updateNotification("Paused: ${result.reason}")
-                port.emitStatus("Paused: ${result.reason}")
+                val diag = result.diagnostic ?: LocalDiagnostic.fromCoreReason(result.reason)
+                lastPauseDiagnostic = diag
+                port.recordPauseDiagnostic(diag)
+                port.updateHud(
+                    diag.formatHudLabel("Paused"),
+                    showActionButton = true,
+                    actionButtonLabel = "Resume",
+                )
+                port.updateNotification(diag.formatNotification())
+                port.emitStatus(diag.formatSummaryLine())
             }
             is StepResult.Done -> {
                 emptyFrameRetries = 0
-                port.emitStatus("Done: ${result.summary}")
-                terminateOnWorker("Done: ${result.summary}")
+                resetFocusRetryBudget()
+                val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.DONE)
+                port.emitStatus(diag.formatSummaryLine())
+                terminateOnWorker(diag.formatNotification(), diag)
             }
             is StepResult.Stopped -> {
                 terminateOnWorker("Stopped")
             }
             is StepResult.RetryableStepError -> {
                 emptyFrameRetries = 0
+                resetFocusRetryBudget()
                 port.updateHud("Listening", showActionButton = false)
                 port.emitStatus(result.message)
                 scheduleNextStepOnWorker(result.delayMs)
             }
             is StepResult.FatalError -> {
+                resetFocusRetryBudget()
                 port.emitStatus(result.message)
                 terminateOnWorker(result.message)
             }

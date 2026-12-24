@@ -504,10 +504,10 @@ fn detect_protected_node_reason(node: &RawUiNode, self_package: &str) -> Option<
                 || id_lower.contains(marker)
                 || class_lower.contains(marker)
             {
-                return Some(format!(
-                    "Protected system/credential overlay detected ({}, marker={marker})",
-                    node.package_name
-                ));
+                return Some(
+                    "STEP:PROT_CRED Protected credential, biometric, or keyguard overlay detected."
+                        .to_string(),
+                );
             }
         }
     }
@@ -517,13 +517,44 @@ fn detect_protected_node_reason(node: &RawUiNode, self_package: &str) -> Option<
         || title_lower.contains("autofill")
         || title_lower.contains("credential manager")
     {
-        return Some(format!(
-            "Protected credential/autofill dialog detected ({})",
-            node.window_title
-        ));
+        return Some(
+            "STEP:PROT_CRED Protected credential or autofill dialog detected.".to_string(),
+        );
     }
 
     None
+}
+
+fn sanitize_meta_protected_reason(raw: &str) -> String {
+    let trimmed = raw.trim();
+    const ALLOWED_PREFIXES: &[(&str, &str)] = &[
+        (
+            "STEP:PROT_CRED",
+            "STEP:PROT_CRED Protected credential, biometric, or keyguard overlay detected.",
+        ),
+        (
+            "STEP:PROT_SYS_SHADE",
+            "STEP:PROT_SYS_SHADE System notification shade or lockscreen active.",
+        ),
+        (
+            "STEP:PROT_OTP",
+            "STEP:PROT_OTP Protected verification code detected.",
+        ),
+        (
+            "STEP:PROT_SECURE_DARK",
+            "STEP:PROT_SECURE_DARK Dark or blank application content detected.",
+        ),
+        (
+            "STEP:PROT_INSUFF_AREA",
+            "STEP:PROT_INSUFF_AREA Insufficient unmasked application content area.",
+        ),
+    ];
+    for (prefix, msg) in ALLOWED_PREFIXES {
+        if trimmed.starts_with(prefix) {
+            return (*msg).to_string();
+        }
+    }
+    "STEP:PROT_CRED Protected or sensitive window active.".to_string()
 }
 
 pub fn is_self_package(package_name: &str, self_package: &str) -> bool {
@@ -654,53 +685,77 @@ impl UiSnapshot {
         }
 
         // Strict provenance & single verified active application window validation.
-        // Rejects invalid metadata (windowId < 0, empty/self package, displayId < 0, active count != 1)
-        // EVEN WHEN `window_enumeration_complete == true` AND `provenance_verified == true`.
+        // Priority 1: PROTECTED checks ALWAYS take priority over capability/enumeration/window errors.
         let mut protected_reason = if meta.protected_window_detected {
-            Some(if meta.protected_window_reason.trim().is_empty() {
-                "Protected or sensitive system/credential window active.".to_string()
-            } else {
-                meta.protected_window_reason.clone()
-            })
-        } else if !meta.window_enumeration_complete || meta.windows_inspected == 0 {
-            Some(
-                "Accessibility interactive window enumeration failed or was partial; pausing fail-closed."
-                    .to_string(),
-            )
-        } else if meta.active_app_window_count != 1 {
-            Some(format!(
-                "Expected exactly 1 verified active application window, got {}; pausing fail-closed.",
-                meta.active_app_window_count
-            ))
-        } else if meta.active_window_id < 0 {
-            Some(
-                "Active application window ID is missing/negative; pausing fail-closed."
-                    .to_string(),
-            )
-        } else if meta.active_display_id < 0 {
-            Some(
-                "Active application display ID is invalid; pausing fail-closed."
-                    .to_string(),
-            )
-        } else if meta.active_package.trim().is_empty()
-            || is_self_package(&meta.active_package, self_package)
-        {
-            Some(
-                "Active application package is empty or targets self; pausing fail-closed."
-                    .to_string(),
-            )
-        } else if !meta.provenance_verified {
-            Some(
-                "Frame/window provenance or HUD capture handoff could not be verified; pausing fail-closed."
-                    .to_string(),
-            )
-        } else if meta.window_changed_during_capture {
-            Some("Active window changed during frame/tree capture; pausing fail-closed.".to_string())
-        } else if meta.tree_truncated {
-            Some("Accessibility tree was truncated and could not be fully verified for sensitive fields.".to_string())
+            Some(sanitize_meta_protected_reason(&meta.protected_window_reason))
         } else {
-            None
+            raw_nodes
+                .iter()
+                .find_map(|node| detect_protected_node_reason(node, self_package))
         };
+
+        // Priority 2: Specific enumeration & active-window failure branches (checked even when
+        // `window_enumeration_complete == true` AND `provenance_verified == true`).
+        if protected_reason.is_none() {
+            protected_reason = if meta.windows_inspected == 0 {
+                Some(
+                    "STEP:WIN_EMPTY Accessibility interactive window list was empty; pausing fail-closed."
+                        .to_string(),
+                )
+            } else if meta.active_app_window_count == 0 {
+                Some(
+                    "STEP:WIN_ZERO_APP No active application window found; pausing fail-closed."
+                        .to_string(),
+                )
+            } else if meta.active_app_window_count > 1 {
+                Some(
+                    "STEP:WIN_MULTI_APP Multiple active application windows detected; pausing fail-closed."
+                        .to_string(),
+                )
+            } else if meta.active_window_id < 0 {
+                Some(
+                    "STEP:WIN_NEG_ID Active application window ID is missing or negative; pausing fail-closed."
+                        .to_string(),
+                )
+            } else if meta.active_display_id < 0 {
+                Some(
+                    "STEP:DISP_MISMATCH Active application display ID is invalid; pausing fail-closed."
+                        .to_string(),
+                )
+            } else if meta.active_package.trim().is_empty() {
+                Some(
+                    "STEP:PKG_EMPTY Active application package is empty; pausing fail-closed."
+                        .to_string(),
+                )
+            } else if is_self_package(&meta.active_package, self_package) {
+                Some(
+                    "STEP:PKG_SELF Active application window targets self package; pausing fail-closed."
+                        .to_string(),
+                )
+            } else if !meta.window_enumeration_complete {
+                Some(
+                    "STEP:ROOT_NULL Active window root missing or interactive enumeration partial; pausing fail-closed."
+                        .to_string(),
+                )
+            } else if meta.window_changed_during_capture {
+                Some(
+                    "STEP:PRE_POST_MISMATCH Active window changed during frame/tree capture; pausing fail-closed."
+                        .to_string(),
+                )
+            } else if !meta.provenance_verified {
+                Some(
+                    "STEP:PRE_POST_MISMATCH Frame/window provenance or HUD handoff unverified; pausing fail-closed."
+                        .to_string(),
+                )
+            } else if meta.tree_truncated {
+                Some(
+                    "STEP:TREE_TRUNCATED Accessibility tree was truncated; pausing fail-closed."
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+        }
 
         // Pass 1: identify directly sensitive nodes, verify active-window consistency, and compute
         // active application window bounds strictly from the verified active window.
@@ -713,9 +768,6 @@ impl UiSnapshot {
         let mut matched_active_app_nodes = 0usize;
 
         for node in &raw_nodes {
-            if protected_reason.is_none() {
-                protected_reason = detect_protected_node_reason(node, self_package);
-            }
             if !node.visible || !node.bounds.is_valid_area() {
                 continue;
             }
@@ -768,7 +820,7 @@ impl UiSnapshot {
             && matched_active_app_nodes == 0
         {
             protected_reason = Some(
-                "No visible nodes matched the verified active application window; refusing inactive/other-window content."
+                "STEP:NO_ACTIVE_NODES No visible nodes matched verified active application window; pausing fail-closed."
                     .to_string(),
             );
         }

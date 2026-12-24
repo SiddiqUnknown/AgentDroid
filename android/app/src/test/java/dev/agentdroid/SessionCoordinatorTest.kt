@@ -42,6 +42,8 @@ class SessionCoordinatorTest {
         val geometryNotifyCalls = AtomicInteger(0)
         val stepCalls = AtomicInteger(0)
         val terminalStops = CopyOnWriteArrayList<String>()
+        val pauseDiags = CopyOnWriteArrayList<LocalDiagnostic>()
+        val endDiags = CopyOnWriteArrayList<LocalDiagnostic>()
 
         var consentGranted: Boolean = true
         var durationExceeded: Boolean = false
@@ -123,6 +125,14 @@ class SessionCoordinatorTest {
         override fun emitStatus(status: String) = Unit
         override fun onTerminalStop(reason: String) {
             terminalStops.add(reason)
+        }
+
+        override fun recordPauseDiagnostic(diagnostic: LocalDiagnostic) {
+            pauseDiags.add(diagnostic)
+        }
+
+        override fun recordEndDiagnostic(diagnostic: LocalDiagnostic) {
+            endDiags.add(diagnostic)
         }
 
         fun drainWorker() {
@@ -267,7 +277,8 @@ class SessionCoordinatorTest {
         port.drainWorker()
         assertEquals(2, port.stepCalls.get())
         assertTrue(coord.isStopped())
-        assertTrue(port.terminalStops.last().contains("completed after local retry"))
+        assertTrue(port.terminalStops.last().startsWith("STOP:DONE"))
+        assertEquals(DiagCode.DONE, coord.lastEndDiagnostic?.code)
     }
 
     @Test
@@ -367,5 +378,158 @@ class SessionCoordinatorTest {
         )
         assertEquals(1, port.geometryNotifyCalls.get())
         assertEquals(1, port.activeTimers().size)
+    }
+
+    @Test
+    fun scenario9_transientFocusRetryRecoversToFixtureActionWithoutRepeatingActionOrStaleFrame() {
+        val port = TestPort()
+        var now = 1_000L
+        val coord = SessionLoopCoordinator(
+            port,
+            maxFocusTransitionRetries = 4,
+            focusTransitionRetryDelayMs = 200L,
+            maxFocusTransitionWindowMs = 2_000L,
+            clockMs = { now },
+        )
+        val seq = AtomicInteger(0)
+        port.nextStepHandler = {
+            when (seq.incrementAndGet()) {
+                1 -> SessionLoopCoordinator.StepResult.TransientFocusRetry(
+                    LocalDiagnostic(DiagPhase.PRE, DiagCode.PKG_SELF),
+                )
+                2 -> SessionLoopCoordinator.StepResult.TransientFocusRetry(
+                    LocalDiagnostic(DiagPhase.PRE, DiagCode.WIN_ZERO_APP),
+                )
+                3 -> SessionLoopCoordinator.StepResult.ReadyToExecute("tap-open-profile", "profile")
+                else -> SessionLoopCoordinator.StepResult.Done("ok")
+            }
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+        assertEquals(1, port.stepCalls.get())
+        assertEquals(0, port.sideEffectsExecuted.size)
+        assertEquals(1, port.activeTimers().size)
+
+        now += 200L
+        port.activeTimers()[0].fireIfActive()
+        port.drainWorker()
+        assertEquals(2, port.stepCalls.get())
+        assertEquals(0, port.sideEffectsExecuted.size)
+
+        now += 200L
+        port.activeTimers()[0].fireIfActive()
+        port.drainWorker()
+        assertEquals(3, port.stepCalls.get())
+        assertEquals(1, port.sideEffectsExecuted.size)
+        assertEquals("tap-open-profile", port.sideEffectsExecuted[0].first)
+
+        port.activeTimers()[0].fireIfActive()
+        port.drainWorker()
+        assertTrue(coord.isStopped())
+        assertEquals(1, port.sideEffectsExecuted.size)
+        assertEquals(0, port.resumeCoreCalls.get())
+        assertEquals(DiagCode.DONE, coord.lastEndDiagnostic?.code)
+    }
+
+    @Test
+    fun scenario10_transientFocusRetryExhaustedFailsClosedToLocalRetryWithoutRustResume() {
+        val port = TestPort()
+        var now = 0L
+        val coord = SessionLoopCoordinator(
+            port,
+            maxFocusTransitionRetries = 2,
+            focusTransitionRetryDelayMs = 200L,
+            maxFocusTransitionWindowMs = 2_000L,
+            clockMs = { now },
+        )
+        port.nextStepHandler = {
+            SessionLoopCoordinator.StepResult.TransientFocusRetry(
+                LocalDiagnostic(DiagPhase.PRE, DiagCode.WIN_ZERO_APP),
+            )
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker() // retry 1
+        now += 200L
+        port.activeTimers()[0].fireIfActive()
+        port.drainWorker() // retry 2
+        now += 200L
+        port.activeTimers()[0].fireIfActive()
+        port.drainWorker() // exhausted -> pause locally
+
+        assertEquals(3, port.stepCalls.get())
+        assertEquals(SessionLoopCoordinator.PauseOrigin.LOCAL_OBSERVATION_PAUSED, coord.pauseOrigin)
+        assertEquals(DiagCode.WIN_ZERO_APP, coord.lastPauseDiagnostic?.code)
+        assertEquals("Retry", port.hudUpdates.last().third)
+        assertTrue(port.hudUpdates.last().second)
+        assertEquals(0, port.sideEffectsExecuted.size)
+
+        coord.onHudActionButtonPressed()
+        port.drainWorker()
+        assertEquals(0, port.resumeCoreCalls.get())
+    }
+
+    @Test
+    fun scenario11_protectedWindowNeverRetriedAndFailsClosedImmediately() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port, maxFocusTransitionRetries = 5)
+        port.nextStepHandler = {
+            SessionLoopCoordinator.StepResult.TransientFocusRetry(
+                LocalDiagnostic(DiagPhase.POST, DiagCode.PROT_CRED),
+            )
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+
+        assertEquals(1, port.stepCalls.get())
+        assertEquals(0, port.activeTimers().size)
+        assertEquals(SessionLoopCoordinator.PauseOrigin.LOCAL_OBSERVATION_PAUSED, coord.pauseOrigin)
+        assertEquals(DiagCode.PROT_CRED, coord.lastPauseDiagnostic?.code)
+        assertEquals(0, port.sideEffectsExecuted.size)
+    }
+
+    @Test
+    fun scenario12_stopDuringFocusRetryTerminatesAndPreservesLastPauseAndEndReason() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port, maxFocusTransitionRetries = 1, focusTransitionRetryDelayMs = 200L)
+        val stepSeq = AtomicInteger(0)
+        port.nextStepHandler = {
+            when (stepSeq.incrementAndGet()) {
+                1 -> SessionLoopCoordinator.StepResult.LocalPaused(
+                    LocalDiagnostic(DiagPhase.PRE, DiagCode.WIN_EMPTY),
+                )
+                else -> SessionLoopCoordinator.StepResult.TransientFocusRetry(
+                    LocalDiagnostic(DiagPhase.PRE, DiagCode.WIN_ZERO_APP),
+                )
+            }
+        }
+
+        // First trigger a local pause so lastPauseDiagnostic is recorded.
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+        assertEquals(DiagCode.WIN_EMPTY, coord.lastPauseDiagnostic?.code)
+
+        // Retry locally into a transient focus-retry timer, then Stop mid-retry.
+        coord.onHudActionButtonPressed()
+        port.drainWorker()
+        assertEquals(1, port.activeTimers().size)
+        port.activeTimers()[0].fireIfActive()
+        port.drainWorker()
+        assertEquals(2, port.stepCalls.get())
+        assertEquals(1, port.activeTimers().size)
+        val pendingTimer = port.activeTimers()[0]
+
+        coord.requestStop("Stopped via volume key", LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_VOL))
+        assertTrue(coord.isStopped())
+        assertTrue(pendingTimer.cancelled)
+        pendingTimer.fireIfActive()
+        port.drainWorker()
+        assertEquals(2, port.stepCalls.get())
+        assertEquals(DiagCode.WIN_EMPTY, coord.lastPauseDiagnostic?.code)
+        assertEquals(DiagCode.USER_STOP_VOL, coord.lastEndDiagnostic?.code)
+        assertEquals(1, port.pauseDiags.size)
+        assertEquals(1, port.endDiags.size)
     }
 }

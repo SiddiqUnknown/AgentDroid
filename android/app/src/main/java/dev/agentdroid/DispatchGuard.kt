@@ -60,6 +60,7 @@ object DispatchGuard {
         foreignWindowAndOverlayRects: List<UiRect>,
         hudBounds: UiRect?,
         requiredTargetPackage: String?,
+        selfPackage: String? = null,
     ): String? {
         if (stopped || !sessionGenerationMatches) {
             return "Session stopped or generation superseded"
@@ -115,6 +116,13 @@ object DispatchGuard {
             !liveSignature.packageName.equals(target.packageName, ignoreCase = true)
         ) {
             return "Live window/display/package mismatch before side effect"
+        }
+
+        if (selfPackage != null &&
+            (target.packageName.equals(selfPackage, ignoreCase = true) ||
+                liveSignature.packageName.equals(selfPackage, ignoreCase = true))
+        ) {
+            return "Self package window cannot receive UI actions"
         }
 
         if (requiredTargetPackage != null) {

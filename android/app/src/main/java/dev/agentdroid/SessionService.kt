@@ -46,15 +46,22 @@ class SessionService : Service() {
         val timer: ScheduledExecutorService,
     ) {
         val stopped = AtomicBoolean(false)
+        val pendingStopDiag = AtomicReference<LocalDiagnostic?>(null)
         val startedAtElapsedMs: Long = SystemClock.elapsedRealtime()
         lateinit var coordinator: SessionLoopCoordinator
 
         fun isStopped(): Boolean = stopped.get()
 
-        fun stopAndTeardown() {
+        fun stopAndTeardown(endDiag: LocalDiagnostic? = null) {
             if (!stopped.compareAndSet(false, true)) return
+            if (endDiag != null) {
+                pendingStopDiag.compareAndSet(null, endDiag)
+            }
             if (::coordinator.isInitialized) {
-                coordinator.requestStop("Stopped")
+                coordinator.requestStop(
+                    endDiag?.formatNotification() ?: "Stopped",
+                    endDiag,
+                )
             }
             try {
                 session.stop()
@@ -103,7 +110,9 @@ class SessionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopActiveSession("Stopped by user")
+                val rawCode = intent.getStringExtra(EXTRA_STOP_CODE).orEmpty()
+                val code = DiagCode.values().find { it.name == rawCode } ?: DiagCode.USER_STOP_NOTIF
+                stopActiveSession(LocalDiagnostic(DiagPhase.STOP, code))
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -251,7 +260,9 @@ class SessionService : Service() {
         val overlay = Hud(
             context = this,
             onStopRequested = {
-                controllerHolder.get()?.let { stopController(it, "Stopped via HUD") }
+                controllerHolder.get()?.let {
+                    stopController(it, LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_HUD))
+                }
             },
             onResumeRequested = {
                 controllerHolder.get()?.let { c ->
@@ -293,8 +304,10 @@ class SessionService : Service() {
         val capture = ScreenCapture(
             context = this,
             mediaProjection = projection,
-            onProjectionRevoked = { reason ->
-                controllerHolder.get()?.let { stopController(it, reason) }
+            onProjectionRevoked = { _ ->
+                controllerHolder.get()?.let {
+                    stopController(it, LocalDiagnostic(DiagPhase.STOP, DiagCode.PROJ_REVOKED))
+                }
             },
             onGeometryChanged = { reason, _ ->
                 controllerHolder.get()?.let { c ->
@@ -337,6 +350,8 @@ class SessionService : Service() {
         controllerHolder.set(controller)
         activeControllerRef.set(controller)
 
+        recordPauseDiag(this, "None (current session)")
+        recordEndDiag(this, "Running")
         emitStatus("Active · Listening (${SessionFactory.MODE_LABEL}, max $maxSteps steps, session=$gen)")
         updateNotification(controller, "Listening · Tap Stop or Volume key to abort")
         controller.coordinator.startInitialLoop(delayMs = 300L)
@@ -473,7 +488,19 @@ class SessionService : Service() {
                 }
 
                 override fun onTerminalStop(reason: String) {
-                    stopController(controller, reason)
+                    val diag = controller.pendingStopDiag.get()
+                        ?: controller.coordinator.lastEndDiagnostic
+                        ?: LocalDiagnostic(DiagPhase.STOP, DiagCode.SERVICE_DESTROYED)
+                    stopController(controller, diag, reason)
+                }
+
+                override fun recordPauseDiagnostic(diagnostic: LocalDiagnostic) {
+                    recordPauseDiag(this@SessionService, diagnostic.formatSummaryLine())
+                }
+
+                override fun recordEndDiagnostic(diagnostic: LocalDiagnostic) {
+                    controller.pendingStopDiag.set(diagnostic)
+                    recordEndDiag(this@SessionService, diagnostic.formatSummaryLine())
                 }
             },
             confirmTtlMs = CONFIRM_TTL_MS,
@@ -494,7 +521,10 @@ class SessionService : Service() {
         if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
 
         val a11y = AgentAccessibilityService.current()
-            ?: return SessionLoopCoordinator.StepResult.FatalError("Accessibility Service disconnected")
+            ?: run {
+                val diag = LocalDiagnostic(DiagPhase.PRE, DiagCode.A11Y_DISCONNECTED)
+                return SessionLoopCoordinator.StepResult.LocalPaused(diag)
+            }
 
         val freshHudBounds = controller.hud.refreshBoundsSync()
         try {
@@ -507,7 +537,19 @@ class SessionService : Service() {
             return SessionLoopCoordinator.StepResult.NoFrameYet
         }
 
-        val beforeSig = a11y.peekActiveWindowSignature(expectedDisplayId = geomBefore.displayId)
+        val preObs = a11y.observeWindowReadiness(
+            expectedDisplayId = geomBefore.displayId,
+            displayHeightPx = geomBefore.height,
+        )
+        if (preObs.code != DiagCode.OK) {
+            val diag = LocalDiagnostic(DiagPhase.PRE, preObs.code, preObs.capabilities, preObs.counts)
+            return if (!diag.code.isProtected && diag.code.isTransientFocus) {
+                SessionLoopCoordinator.StepResult.TransientFocusRetry(diag)
+            } else {
+                SessionLoopCoordinator.StepResult.LocalPaused(diag)
+            }
+        }
+        val beforeSig = preObs.signature!!
 
         val sid = controller.session.sessionId().toLong()
         val epoch = controller.session.currentEpoch().toLong()
@@ -517,46 +559,114 @@ class SessionService : Service() {
         val captured = when (captureOutcome) {
             is CaptureOutcome.Captured -> captureOutcome
             is CaptureOutcome.NoFrameYet -> return SessionLoopCoordinator.StepResult.NoFrameYet
-            is CaptureOutcome.HandoffFailed ->
-                return SessionLoopCoordinator.StepResult.LocalHudHandoffFailed(captureOutcome.reason)
+            is CaptureOutcome.HandoffFailed -> {
+                val diag = LocalDiagnostic(
+                    DiagPhase.CAP,
+                    DiagCode.HUD_HANDOFF,
+                    preObs.capabilities,
+                    preObs.counts,
+                )
+                return SessionLoopCoordinator.StepResult.LocalPaused(diag)
+            }
         }
 
         val capturedTree = a11y.captureTree(
             displayHeightPx = geomBefore.height,
             expectedDisplayId = geomBefore.displayId,
         )
-        val afterSig = a11y.peekActiveWindowSignature(expectedDisplayId = geomBefore.displayId)
+        val afterObs = a11y.observeWindowReadiness(
+            expectedDisplayId = geomBefore.displayId,
+            displayHeightPx = geomBefore.height,
+        )
         val geomAfter = controller.screenCapture.currentGeometry()
         if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
 
-        // Strict pre/post active-window signature & tree correlation across ALL fields
-        // (windowId, displayId, packageName). Missing either signature fails closed.
-        val signaturesValidAndMatched = beforeSig != null &&
-            afterSig != null &&
+        // Priority 1: Protected window/overlay/node ALWAYS fails closed immediately (zero retries).
+        if (capturedTree.classification.code.isProtected) {
+            val diag = LocalDiagnostic(
+                DiagPhase.POST,
+                capturedTree.classification.code,
+                capturedTree.classification.capabilities,
+                capturedTree.classification.counts,
+            )
+            return SessionLoopCoordinator.StepResult.LocalPaused(diag)
+        }
+        if (afterObs.code.isProtected) {
+            val diag = LocalDiagnostic(DiagPhase.POST, afterObs.code, afterObs.capabilities, afterObs.counts)
+            return SessionLoopCoordinator.StepResult.LocalPaused(diag)
+        }
+
+        // Priority 2: Classification failure on captured tree or post-capture window snapshot.
+        if (capturedTree.classification.code != DiagCode.OK) {
+            val diag = LocalDiagnostic(
+                DiagPhase.POST,
+                capturedTree.classification.code,
+                capturedTree.classification.capabilities,
+                capturedTree.classification.counts,
+            )
+            return if (diag.code.isTransientFocus) {
+                SessionLoopCoordinator.StepResult.TransientFocusRetry(diag)
+            } else {
+                SessionLoopCoordinator.StepResult.LocalPaused(diag)
+            }
+        }
+        if (afterObs.code != DiagCode.OK) {
+            val diag = LocalDiagnostic(DiagPhase.POST, afterObs.code, afterObs.capabilities, afterObs.counts)
+            return if (diag.code.isTransientFocus) {
+                SessionLoopCoordinator.StepResult.TransientFocusRetry(diag)
+            } else {
+                SessionLoopCoordinator.StepResult.LocalPaused(diag)
+            }
+        }
+        if (capturedTree.meta.treeTruncated) {
+            val diag = LocalDiagnostic(
+                DiagPhase.POST,
+                DiagCode.TREE_TRUNCATED,
+                afterObs.capabilities,
+                afterObs.counts,
+            )
+            return SessionLoopCoordinator.StepResult.LocalPaused(diag)
+        }
+
+        val geometryChanged = geomBefore.width != geomAfter.width ||
+            geomBefore.height != geomAfter.height ||
+            geomBefore.rotationDegrees != geomAfter.rotationDegrees ||
+            geomBefore.displayId != geomAfter.displayId
+        if (geometryChanged || !geomAfter.contentVisible || !geomAfter.geometryVerified) {
+            return SessionLoopCoordinator.StepResult.NoFrameYet
+        }
+
+        val afterSig = afterObs.signature
+        val signaturesValidAndMatched = afterSig != null &&
             beforeSig == afterSig &&
             capturedTree.meta.activeAppWindowCount == 1u &&
             capturedTree.meta.activeWindowId == beforeSig.windowId &&
             capturedTree.meta.activeDisplayId == beforeSig.displayId &&
             capturedTree.meta.activeDisplayId == geomBefore.displayId &&
             capturedTree.meta.activePackage == beforeSig.packageName
+        if (!signaturesValidAndMatched) {
+            val diag = LocalDiagnostic(
+                DiagPhase.POST,
+                DiagCode.PRE_POST_MISMATCH,
+                afterObs.capabilities,
+                afterObs.counts,
+            )
+            return SessionLoopCoordinator.StepResult.TransientFocusRetry(diag)
+        }
 
-        val geometryChanged = geomBefore.width != geomAfter.width ||
-            geomBefore.height != geomAfter.height ||
-            geomBefore.rotationDegrees != geomAfter.rotationDegrees ||
-            geomBefore.displayId != geomAfter.displayId
-
-        val windowChanged = !signaturesValidAndMatched || geometryChanged
-        val provenanceOk = capturedTree.meta.provenanceVerified &&
-            signaturesValidAndMatched &&
-            captured.hudHideVerified &&
-            captured.frameGeneration > 0L &&
-            captured.frameTimestampNs > 0L &&
-            geomAfter.contentVisible &&
-            geomAfter.geometryVerified
+        if (!captured.hudHideVerified || captured.frameGeneration <= 0L || captured.frameTimestampNs <= 0L) {
+            val diag = LocalDiagnostic(
+                DiagPhase.CAP,
+                DiagCode.FRAME_STALE,
+                afterObs.capabilities,
+                afterObs.counts,
+            )
+            return SessionLoopCoordinator.StepResult.LocalPaused(diag)
+        }
 
         val correlatedMeta = capturedTree.meta.copy(
-            windowChangedDuringCapture = windowChanged,
-            provenanceVerified = provenanceOk,
+            windowChangedDuringCapture = false,
+            provenanceVerified = capturedTree.meta.provenanceVerified,
             frameGeneration = captured.frameGeneration.toULong(),
             frameTimestampNs = captured.frameTimestampNs,
         )
@@ -569,8 +679,10 @@ class SessionService : Service() {
             controller.session.step(captured.frameId.toULong(), capturedTree.nodes, correlatedMeta)
         } catch (e: AgentException) {
             return mapStepException(controller, e)
-        } catch (e: Exception) {
-            return SessionLoopCoordinator.StepResult.FatalError("Unexpected error: ${e.message}")
+        } catch (_: Exception) {
+            val diag = LocalDiagnostic(DiagPhase.STEP, DiagCode.PROVIDER_ERR)
+            controller.pendingStopDiag.set(diag)
+            return SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification())
         }
 
         if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
@@ -586,9 +698,26 @@ class SessionService : Service() {
                 reason = outcome.confirmation.reason,
             )
             is StepOutcome.SkipUnchanged -> SessionLoopCoordinator.StepResult.SkipUnchanged
-            is StepOutcome.Paused -> SessionLoopCoordinator.StepResult.PausedByCore(outcome.reason)
+            is StepOutcome.Paused -> {
+                val diag = LocalDiagnostic.fromCoreReason(
+                    outcome.reason,
+                    afterObs.capabilities,
+                    afterObs.counts,
+                )
+                SessionLoopCoordinator.StepResult.PausedByCore(diag.formatNotification(), diag)
+            }
             is StepOutcome.Done -> SessionLoopCoordinator.StepResult.Done(outcome.summary)
-            is StepOutcome.Stopped -> SessionLoopCoordinator.StepResult.Stopped
+            is StepOutcome.Stopped -> {
+                val stopCode = try {
+                    controller.session.lastStopCode()
+                } catch (_: Exception) {
+                    ""
+                }
+                val diag = LocalDiagnostic.fromStopCode(stopCode, DiagCode.SERVICE_DESTROYED)
+                controller.pendingStopDiag.set(diag)
+                recordEndDiag(this, diag.formatSummaryLine())
+                SessionLoopCoordinator.StepResult.Stopped
+            }
         }
     }
 
@@ -714,25 +843,28 @@ class SessionService : Service() {
                 foreignWindowAndOverlayRects = foreignAndOverlays,
                 hudBounds = controller.hud.currentBounds(),
                 requiredTargetPackage = SessionFactory.REQUIRED_TARGET_PACKAGE,
+                selfPackage = packageName,
             )
         }
 
         val result = if (preVerifyError != null) {
-            emitStatus("Blocked before execution: $preVerifyError")
+            val dispDiag = LocalDiagnostic(DiagPhase.DISP, DiagCode.DISP_GUARD)
+            emitStatus(dispDiag.formatSummaryLine())
             ActionExecutionResult(
                 success = false,
-                message = "Pre-execution live verification rejected action: $preVerifyError",
+                message = "Pre-execution live verification rejected action",
             )
         } else {
             val guardError = preDispatchGuard()
             if (guardError != null) {
-                emitStatus("Blocked at dispatch boundary: $guardError")
+                val dispDiag = LocalDiagnostic(DiagPhase.DISP, DiagCode.DISP_GUARD)
+                emitStatus(dispDiag.formatSummaryLine())
                 if (!isCurrent(controller) || !controller.coordinator.isGenerationCurrent(expectedGeomSeq)) {
                     return SessionLoopCoordinator.ExecutionResult.AbortedStale
                 }
                 ActionExecutionResult(
                     success = false,
-                    message = "Dispatch guard rejected action: $guardError",
+                    message = "Dispatch guard rejected action",
                 )
             } else {
                 controller.hud.updateStatus("Acting...")
@@ -770,35 +902,64 @@ class SessionService : Service() {
         }
         // If Rust transitioned terminally to Stopped (e.g. max_steps exhausted), NEVER retry.
         if (coreState is AgentState.Stopped) {
-            return SessionLoopCoordinator.StepResult.FatalError("Stopped: $msg")
+            val stopCode = try {
+                controller.session.lastStopCode()
+            } catch (_: Exception) {
+                ""
+            }
+            val diag = LocalDiagnostic.fromStopCode(stopCode, DiagCode.PROVIDER_ERR)
+            controller.pendingStopDiag.set(diag)
+            recordEndDiag(this, diag.formatSummaryLine())
+            return SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification())
         }
         return when (e) {
             is AgentException.Cancelled -> SessionLoopCoordinator.StepResult.Stopped
-            is AgentException.Timeout,
-            is AgentException.LoopDetected,
-            -> SessionLoopCoordinator.StepResult.PausedByCore(msg)
+            is AgentException.Timeout -> {
+                val diag = LocalDiagnostic(DiagPhase.STEP, DiagCode.MODEL_TIMEOUT)
+                SessionLoopCoordinator.StepResult.PausedByCore(diag.formatNotification(), diag)
+            }
+            is AgentException.LoopDetected -> {
+                val diag = LocalDiagnostic(DiagPhase.STEP, DiagCode.LOOP_DETECTED)
+                SessionLoopCoordinator.StepResult.PausedByCore(diag.formatNotification(), diag)
+            }
             is AgentException.SafetyBlocked ->
-                SessionLoopCoordinator.StepResult.RetryableStepError("Safety blocked action: $msg", 500L)
+                SessionLoopCoordinator.StepResult.RetryableStepError("STEP:DISP_GUARD · Safety blocked action", 500L)
             is AgentException.InvalidToolResponse ->
-                SessionLoopCoordinator.StepResult.RetryableStepError("Model returned invalid action: $msg", 400L)
-            else -> SessionLoopCoordinator.StepResult.FatalError("Stopped after error: $msg")
+                SessionLoopCoordinator.StepResult.RetryableStepError("STEP:PROVIDER_ERR · Model returned invalid action", 400L)
+            else -> {
+                val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.PROVIDER_ERR)
+                controller.pendingStopDiag.set(diag)
+                SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification())
+            }
         }
     }
 
-    private fun stopController(controller: SessionController, reason: String) {
+    private fun stopController(
+        controller: SessionController,
+        endDiag: LocalDiagnostic,
+        displayReason: String? = null,
+    ) {
         val wasActive = activeControllerRef.compareAndSet(controller, null)
-        controller.stopAndTeardown()
         if (wasActive) {
-            emitStatus(reason)
+            recordEndDiag(this, endDiag.formatSummaryLine())
+        }
+        controller.stopAndTeardown(endDiag)
+        if (wasActive) {
+            emitStatus(displayReason ?: endDiag.formatSummaryLine())
             stopServiceCleanly()
         }
     }
 
-    fun stopActiveSession(reason: String) {
+    fun stopActiveSession(endDiag: LocalDiagnostic) {
         val controller = activeControllerRef.getAndSet(null)
-        controller?.stopAndTeardown()
-        emitStatus(reason)
+        recordEndDiag(this, endDiag.formatSummaryLine())
+        controller?.stopAndTeardown(endDiag)
+        emitStatus(endDiag.formatSummaryLine())
         stopServiceCleanly()
+    }
+
+    fun stopActiveSession(reason: String) {
+        stopActiveSession(LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_APP))
     }
 
     private fun stopServiceCleanly() {
@@ -809,8 +970,24 @@ class SessionService : Service() {
         stopSelf()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val active = activeControllerRef.getAndSet(null)
+        if (active != null) {
+            val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.SERVICE_DESTROYED)
+            recordEndDiag(this, diag.formatSummaryLine())
+            active.stopAndTeardown(diag)
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
-        activeControllerRef.getAndSet(null)?.stopAndTeardown()
+        val active = activeControllerRef.getAndSet(null)
+        if (active != null) {
+            val diag = active.pendingStopDiag.get()
+                ?: LocalDiagnostic(DiagPhase.STOP, DiagCode.SERVICE_DESTROYED)
+            recordEndDiag(this, diag.formatSummaryLine())
+            active.stopAndTeardown(diag)
+        }
         activeServiceRef.compareAndSet(this, null)
         super.onDestroy()
     }
@@ -842,6 +1019,7 @@ class SessionService : Service() {
 
         val stopIntent = Intent(this, SessionService::class.java).apply {
             action = ACTION_STOP
+            putExtra(EXTRA_STOP_CODE, DiagCode.USER_STOP_NOTIF.name)
         }
         val stopPending = PendingIntent.getService(
             this,
@@ -854,6 +1032,7 @@ class SessionService : Service() {
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentTitle("AgentDroid Active")
             .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
             .setOngoing(true)
             .setContentIntent(contentPending)
             .addAction(
@@ -880,6 +1059,7 @@ class SessionService : Service() {
         const val EXTRA_COMMAND = "command"
         const val EXTRA_MODEL = "model"
         const val EXTRA_MAX_STEPS = "max_steps"
+        const val EXTRA_STOP_CODE = "stop_code"
 
         private const val CHANNEL_ID = "agentdroid_session_channel"
         private const val NOTIFICATION_ID = 4101
@@ -890,6 +1070,8 @@ class SessionService : Service() {
 
         private val activeServiceRef = AtomicReference<SessionService?>(null)
         private val latestStatusRef = AtomicReference("Idle")
+        private val latestPauseDiagRef = AtomicReference<String?>(null)
+        private val latestEndDiagRef = AtomicReference<String?>(null)
 
         @Volatile
         var statusListener: ((String) -> Unit)? = null
@@ -898,8 +1080,36 @@ class SessionService : Service() {
 
         fun latestStatus(): String = latestStatusRef.get()
 
+        fun latestPauseDiag(context: Context): String =
+            latestPauseDiagRef.get() ?: KeyStoreVault.loadLastPauseDiag(context)
+
+        fun latestEndDiag(context: Context): String =
+            latestEndDiagRef.get() ?: KeyStoreVault.loadLastEndDiag(context)
+
+        fun requestEmergencyStop(endDiag: LocalDiagnostic) {
+            activeServiceRef.get()?.stopActiveSession(endDiag)
+        }
+
         fun requestEmergencyStop(reason: String = "Emergency stop triggered") {
-            activeServiceRef.get()?.stopActiveSession(reason)
+            requestEmergencyStop(LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_APP))
+        }
+
+        private fun recordPauseDiag(context: Context, line: String) {
+            val clean = line.take(160)
+            latestPauseDiagRef.set(clean)
+            try {
+                KeyStoreVault.saveLastPauseDiag(context, clean)
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun recordEndDiag(context: Context, line: String) {
+            val clean = line.take(160)
+            latestEndDiagRef.set(clean)
+            try {
+                KeyStoreVault.saveLastEndDiag(context, clean)
+            } catch (_: Exception) {
+            }
         }
 
         private fun emitStatus(status: String) {

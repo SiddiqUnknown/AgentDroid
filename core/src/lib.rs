@@ -45,6 +45,10 @@ impl Session {
         self.core.state()
     }
 
+    pub fn last_stop_code(&self) -> String {
+        self.core.last_stop_code()
+    }
+
     pub fn set_hud_bounds(&self, bounds: Option<UiRect>) {
         self.core.set_hud_bounds(bounds);
     }

@@ -19,6 +19,8 @@ object KeyStoreVault {
     private const val KEY_MODEL = "gemini_model"
     private const val KEY_MAX_STEPS = "max_steps_v1"
     private const val KEY_CONSENT = "privacy_consent_v1"
+    private const val KEY_LAST_PAUSE_DIAG = "last_pause_diag_v1"
+    private const val KEY_LAST_END_DIAG = "last_end_diag_v1"
     private const val GCM_IV_BYTES = 12
     private const val GCM_TAG_BITS = 128
     const val DEFAULT_MODEL = "gemini-3.8-flash"
@@ -126,4 +128,18 @@ object KeyStoreVault {
 
     fun isConsentGranted(context: Context): Boolean =
         prefs(context).getBoolean(KEY_CONSENT, false)
+
+    fun saveLastPauseDiag(context: Context, summary: String) {
+        prefs(context).edit().putString(KEY_LAST_PAUSE_DIAG, summary.take(160)).apply()
+    }
+
+    fun loadLastPauseDiag(context: Context): String =
+        prefs(context).getString(KEY_LAST_PAUSE_DIAG, "None").orEmpty().ifEmpty { "None" }
+
+    fun saveLastEndDiag(context: Context, summary: String) {
+        prefs(context).edit().putString(KEY_LAST_END_DIAG, summary.take(160)).apply()
+    }
+
+    fun loadLastEndDiag(context: Context): String =
+        prefs(context).getString(KEY_LAST_END_DIAG, "None").orEmpty().ifEmpty { "None" }
 }

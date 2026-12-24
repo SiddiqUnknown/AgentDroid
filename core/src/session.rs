@@ -180,6 +180,7 @@ struct SessionInner {
     pending_action: Option<PendingAction>,
     history: Vec<HistoryTurn>,
     recent_action_keys: Vec<String>,
+    last_stop_code: String,
 }
 
 impl SessionInner {
@@ -308,6 +309,7 @@ impl SessionCore {
                 pending_action: None,
                 history: Vec::new(),
                 recent_action_keys: Vec::new(),
+                last_stop_code: String::new(),
             }),
         })
     }
@@ -325,6 +327,14 @@ impl SessionCore {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .state
+            .clone()
+    }
+
+    pub fn last_stop_code(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_stop_code
             .clone()
     }
 
@@ -367,6 +377,7 @@ impl SessionCore {
         inner.pending_action = None;
         inner.history.clear();
         inner.recent_action_keys.clear();
+        inner.last_stop_code.clear();
         inner.state = AgentState::Listening;
         frame::register_session_epoch(self.session_id, new_epoch);
         Ok(inner.state.clone())
@@ -387,6 +398,7 @@ impl SessionCore {
         if inner.is_session_budget_expired() {
             let new_epoch = self.cancel.cancel_and_interrupt();
             inner.epoch = new_epoch;
+            inner.last_stop_code = "BUDGET_DURATION".to_string();
             inner.state = AgentState::Stopped;
             inner.purge_sensitive_state(self.session_id, new_epoch);
             return Err(AgentError::InvalidState {
@@ -396,6 +408,7 @@ impl SessionCore {
         if inner.step_count >= inner.config.max_steps {
             let new_epoch = self.cancel.cancel_and_interrupt();
             inner.epoch = new_epoch;
+            inner.last_stop_code = "BUDGET_STEPS".to_string();
             inner.state = AgentState::Stopped;
             inner.purge_sensitive_state(self.session_id, new_epoch);
             return Err(AgentError::InvalidState {
@@ -539,6 +552,7 @@ impl SessionCore {
             if inner.is_session_budget_expired() {
                 let new_epoch = self.cancel.cancel_and_interrupt();
                 inner.epoch = new_epoch;
+                inner.last_stop_code = "BUDGET_DURATION".to_string();
                 inner.state = AgentState::Stopped;
                 inner.purge_sensitive_state(self.session_id, new_epoch);
                 return Ok(StepOutcome::Stopped);
@@ -548,6 +562,7 @@ impl SessionCore {
             if inner.step_count >= inner.config.max_steps {
                 let new_epoch = self.cancel.cancel_and_interrupt();
                 inner.epoch = new_epoch;
+                inner.last_stop_code = "BUDGET_STEPS".to_string();
                 inner.state = AgentState::Stopped;
                 inner.purge_sensitive_state(self.session_id, new_epoch);
                 return Ok(StepOutcome::Stopped);
@@ -557,62 +572,22 @@ impl SessionCore {
                 return Err(AgentError::FrameNotFound { frame_id });
             };
 
+            // Priority 1: PROTECTED checks ALWAYS take precedence over geometry/display/provenance errors.
             if frame.is_black_or_secure {
                 inner.state = AgentState::Paused;
                 inner.last_frame_hash = None;
                 inner.last_tree_hash = None;
                 return Ok(StepOutcome::Paused {
-                    reason: frame.black_reason.clone().unwrap_or_else(|| {
-                        "Dark or blank frame detected; pausing fail-closed.".to_string()
-                    }),
+                    reason: "STEP:PROT_SECURE_DARK Dark or blank frame detected; pausing fail-closed."
+                        .to_string(),
                 });
-            }
-
-            if frame.geometry.single_app_cropped {
-                inner.state = AgentState::Paused;
-                inner.last_frame_hash = None;
-                inner.last_tree_hash = None;
-                return Ok(StepOutcome::Paused {
-                    reason: frame
-                        .geometry
-                        .geometry_reject_reason
-                        .clone()
-                        .unwrap_or_else(|| {
-                            "Partial/unverified capture geometry detected. Restart with full default display."
-                                .to_string()
-                        }),
-                });
-            }
-
-            // Strict frame <-> tree display & producer provenance binding.
-            if meta.active_display_id != frame.geometry.display_id {
-                inner.state = AgentState::Paused;
-                inner.last_frame_hash = None;
-                inner.last_tree_hash = None;
-                return Ok(StepOutcome::Paused {
-                    reason: format!(
-                        "Active window displayId ({}) does not match captured displayId ({}); pausing fail-closed.",
-                        meta.active_display_id, frame.geometry.display_id
-                    ),
-                });
-            }
-            if frame.frame_generation > 0 || meta.frame_generation > 0 {
-                if frame.frame_generation != meta.frame_generation
-                    || frame.frame_timestamp_ns != meta.frame_timestamp_ns
-                    || frame.frame_timestamp_ns <= 0
-                {
-                    inner.state = AgentState::Paused;
-                    inner.last_frame_hash = None;
-                    inner.last_tree_hash = None;
-                    return Ok(StepOutcome::Paused {
-                        reason: "Frame generation/timestamp provenance mismatch with UI tree; pausing fail-closed."
-                            .to_string(),
-                    });
-                }
             }
 
             let snapshot_id = inner.next_snapshot_id;
             inner.next_snapshot_id += 1;
+            let meta_display_id = meta.active_display_id;
+            let meta_frame_gen = meta.frame_generation;
+            let meta_frame_ts = meta.frame_timestamp_ns;
             let snapshot = UiSnapshot::build_with_meta(
                 snapshot_id,
                 nodes,
@@ -621,7 +596,53 @@ impl SessionCore {
                 meta,
             );
 
-            // Fail-closed pause on protected/credential/keyguard/truncated/unverified/invalid-window.
+            if let Some(ref reason) = snapshot.protected_reason {
+                if reason.starts_with("STEP:PROT_") {
+                    inner.state = AgentState::Paused;
+                    inner.last_frame_hash = None;
+                    inner.last_tree_hash = None;
+                    return Ok(StepOutcome::Paused {
+                        reason: reason.clone(),
+                    });
+                }
+            }
+
+            if frame.geometry.single_app_cropped {
+                inner.state = AgentState::Paused;
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
+                return Ok(StepOutcome::Paused {
+                    reason: "STEP:GEOM_UNVERIFIED Partial or unverified capture geometry; pausing fail-closed."
+                        .to_string(),
+                });
+            }
+
+            // Strict frame <-> tree display & producer provenance binding.
+            if meta_display_id != frame.geometry.display_id {
+                inner.state = AgentState::Paused;
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
+                return Ok(StepOutcome::Paused {
+                    reason: "STEP:DISP_MISMATCH Active window display does not match captured display; pausing fail-closed."
+                        .to_string(),
+                });
+            }
+            if frame.frame_generation > 0 || meta_frame_gen > 0 {
+                if frame.frame_generation != meta_frame_gen
+                    || frame.frame_timestamp_ns != meta_frame_ts
+                    || frame.frame_timestamp_ns <= 0
+                {
+                    inner.state = AgentState::Paused;
+                    inner.last_frame_hash = None;
+                    inner.last_tree_hash = None;
+                    return Ok(StepOutcome::Paused {
+                        reason: "STEP:FRAME_STALE Frame generation or timestamp provenance mismatch; pausing fail-closed."
+                            .to_string(),
+                    });
+                }
+            }
+
+            // Fail-closed pause on remaining enumeration/invalid-window/truncation reasons.
             if let Some(ref reason) = snapshot.protected_reason {
                 inner.state = AgentState::Paused;
                 inner.last_frame_hash = None;
@@ -648,6 +669,7 @@ impl SessionCore {
                     if inner.total_idle_skips > MAX_TOTAL_IDLE_SKIPS {
                         let new_epoch = self.cancel.cancel_and_interrupt();
                         inner.epoch = new_epoch;
+                        inner.last_stop_code = "BUDGET_IDLE".to_string();
                         inner.state = AgentState::Stopped;
                         inner.purge_sensitive_state(self.session_id, new_epoch);
                         return Ok(StepOutcome::Stopped);
@@ -691,11 +713,11 @@ impl SessionCore {
         if !matches!(lum_assessment, ContentLuminanceAssessment::VisibleContent) {
             let reason = match lum_assessment {
                 ContentLuminanceAssessment::InsufficientUnmaskedArea { .. } => {
-                    "Insufficient unmasked application content area after excluding overlays and chrome; pausing fail-closed."
+                    "STEP:PROT_INSUFF_AREA Insufficient unmasked application area after excluding overlays/chrome; pausing fail-closed."
                         .to_string()
                 }
                 ContentLuminanceAssessment::DarkOrProtectedContent { .. } => {
-                    "Application content region is dark/blank after excluding overlays and system chrome; pausing fail-closed."
+                    "STEP:PROT_SECURE_DARK Application content is dark/blank after excluding overlays/chrome; pausing fail-closed."
                         .to_string()
                 }
                 ContentLuminanceAssessment::VisibleContent => unreachable!(),
@@ -748,6 +770,7 @@ impl SessionCore {
             if inner.step_count >= inner.config.max_steps {
                 let new_epoch = self.cancel.cancel_and_interrupt();
                 inner.epoch = new_epoch;
+                inner.last_stop_code = "BUDGET_STEPS".to_string();
                 inner.state = AgentState::Stopped;
                 inner.purge_sensitive_state(self.session_id, new_epoch);
                 return Ok(StepOutcome::Stopped);
@@ -793,6 +816,7 @@ impl SessionCore {
             if inner.step_count >= inner.config.max_steps {
                 let new_epoch = cancel.cancel_and_interrupt();
                 inner.epoch = new_epoch;
+                inner.last_stop_code = "BUDGET_STEPS".to_string();
                 inner.state = AgentState::Stopped;
                 inner.purge_sensitive_state(sid, new_epoch);
             } else if pause_if_remaining {
@@ -1386,6 +1410,9 @@ impl SessionCore {
         frame::mark_session_stopped(self.session_id, new_epoch);
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.epoch = new_epoch;
+        if inner.last_stop_code.is_empty() {
+            inner.last_stop_code = "USER_STOP".to_string();
+        }
         inner.state = AgentState::Stopped;
         inner.purge_sensitive_state(self.session_id, new_epoch);
         AgentState::Stopped
