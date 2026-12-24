@@ -12,7 +12,7 @@ This guide explains how to run **100% offline, zero-API-key, zero-`INTERNET`** p
 
 ## Build Commands
 
-Run sequentially from `D:\AgentDroid\AgentDroid\android` (with `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_NDK_HOME` configured):
+Run sequentially from the repository `android/` directory (with `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_NDK_HOME` configured):
 
 ```powershell
 .\gradlew.bat :app:assembleOfflineTest --no-daemon

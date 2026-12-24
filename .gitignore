@@ -22,3 +22,13 @@
 *.iml
 .DS_Store
 Thumbs.db
+
+# CI staging & local signing/secret files
+/dist/
+*.jks
+*.keystore
+*.p12
+*.pem
+keystore.properties
+.env
+.env.*
