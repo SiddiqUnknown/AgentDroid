@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -20,7 +21,13 @@ import dev.agentdroid.uniffi.UiRect
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+data class HudCaptureHandoff(
+    val verified: Boolean,
+    val commitTimestampNs: Long,
+)
 
 class Hud(
     private val context: Context,
@@ -223,17 +230,71 @@ class Hud(
     }
 
     /**
-     * Temporarily hides the HUD view while acquiring a screen frame so the agent never sees
-     * or misclicks its own overlay.
+     * Temporarily hides or restores the HUD view while acquiring a screen frame.
+     * When hiding, waits for a Choreographer frame callback after `View.INVISIBLE` is applied so
+     * the UI thread has committed the hide pass and returns the monotonic commit timestamp for
+     * frame timestamp/generation verification. Returns `verified = false` if handoff fails.
      */
-    fun setHiddenForCaptureSync(hidden: Boolean) {
-        runOnMainSync(200L) {
-            if (dismissed) return@runOnMainSync
-            rootView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
-            if (!hidden) {
-                updateBoundsLocked()
+    fun setHiddenForCaptureSync(hidden: Boolean): HudCaptureHandoff {
+        if (dismissed) {
+            return HudCaptureHandoff(verified = false, commitTimestampNs = 0L)
+        }
+        val commitNs = AtomicLong(0L)
+        val verified = AtomicBoolean(false)
+
+        if (!hidden) {
+            val ok = runOnMainSync(250L) {
+                if (dismissed) return@runOnMainSync
+                val v = rootView
+                if (v != null && v.isAttachedToWindow) {
+                    v.visibility = View.VISIBLE
+                    updateBoundsLocked()
+                    commitNs.set(System.nanoTime())
+                    verified.set(true)
+                }
+            }
+            return HudCaptureHandoff(verified = ok && verified.get(), commitTimestampNs = commitNs.get())
+        }
+
+        val frameLatch = CountDownLatch(1)
+        val posted = mainHandler.post {
+            if (dismissed) {
+                frameLatch.countDown()
+                return@post
+            }
+            val v = rootView
+            if (v == null || !v.isAttachedToWindow) {
+                frameLatch.countDown()
+                return@post
+            }
+            v.visibility = View.INVISIBLE
+            v.invalidate()
+            try {
+                Choreographer.getInstance().postFrameCallback { frameTimeNanos ->
+                    // Wait one additional vsync tick so SurfaceFlinger receives the invisible surface state.
+                    Choreographer.getInstance().postFrameCallback { secondFrameNs ->
+                        commitNs.set(maxOf(secondFrameNs, frameTimeNanos, System.nanoTime()))
+                        verified.set(!dismissed && v.visibility == View.INVISIBLE)
+                        frameLatch.countDown()
+                    }
+                }
+            } catch (_: Exception) {
+                frameLatch.countDown()
             }
         }
+        if (!posted) {
+            return HudCaptureHandoff(verified = false, commitTimestampNs = 0L)
+        }
+        val awaited = try {
+            frameLatch.await(300L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        return HudCaptureHandoff(
+            verified = awaited && verified.get(),
+            commitTimestampNs = commitNs.get(),
+        )
     }
 
     fun dismiss() {

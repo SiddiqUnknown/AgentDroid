@@ -330,6 +330,31 @@
                 android:textColor="#F8FAFC"
                 android:textColorHint="#64748B"
                 android:textSize="14sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="Max Steps per Session (Hard Limit: 1–100)"
+                android:textColor="#E2E8F0"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <EditText
+                android:id="@+id/inputMaxSteps"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_input"
+                android:hint="20"
+                android:inputType="number"
+                android:maxLength="3"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="20"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#64748B"
+                android:textSize="14sp" />
         </LinearLayout>
 
         <!-- Command & Session Control Card -->

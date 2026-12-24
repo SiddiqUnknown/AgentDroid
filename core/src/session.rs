@@ -11,18 +11,21 @@ use crate::brain::{
     AgentAction, BrainError, BrainProvider, BrainRequest, CancelSignal, HistoryTurn, RawToolCall,
     ScrollDirection,
 };
-use crate::frame::{self, FrameGeometry, DEFAULT_JPEG_QUALITY};
+use crate::frame::{self, ContentLuminanceAssessment, FrameGeometry, DEFAULT_JPEG_QUALITY};
 use crate::safety::{
-    build_action_target_binding, evaluate_action_with_geometry, generate_confirm_id,
-    verify_action_binding_against_live, verify_pending_against_latest_with_geometry,
-    ActionTargetBinding, ConfirmationRequest, PendingConfirmation, SafetyDecision,
-    TargetFingerprint, DEFAULT_CONFIRM_TTL_MS,
+    build_action_target_binding, capture_trajectory_anchors, evaluate_action_with_geometry,
+    generate_confirm_id, verify_action_binding_against_live,
+    verify_pending_against_latest_with_geometry, ActionTargetBinding, ConfirmationRequest,
+    PendingConfirmation, SafetyDecision, TargetFingerprint, TrajectoryAnchor,
+    DEFAULT_CONFIRM_TTL_MS,
 };
 use crate::tree::{
     truncate_utf8_bytes, RawUiNode, UiRect, UiSnapshot, UiTreeMeta, DEFAULT_SELF_PACKAGE,
 };
 
 pub const DEFAULT_MAX_STEPS: u32 = 20;
+pub const MIN_MAX_STEPS: u32 = 1;
+pub const MAX_MAX_STEPS: u32 = 100;
 pub const DEFAULT_STEP_TIMEOUT_MS: u64 = 25_000;
 pub const DEFAULT_MAX_SESSION_DURATION_MS: u64 = 180_000;
 const MAX_HISTORY_TURNS: usize = 16;
@@ -30,7 +33,6 @@ const MAX_HISTORY_BYTES: usize = 64 * 1024;
 const MAX_REPORT_MSG_BYTES: usize = 512;
 const MAX_CONSECUTIVE_UNREPORTED_SKIPS: u32 = 2;
 const MAX_TOTAL_IDLE_SKIPS: u32 = 24;
-const RESUME_STEP_EXTENSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SessionConfig {
@@ -149,6 +151,7 @@ struct PendingAction {
     thought_signature: Option<String>,
     action: AgentAction,
     target_binding: ActionTargetBinding,
+    trajectory_anchors: Vec<TrajectoryAnchor>,
     confirmed_risk_category: Option<String>,
     confirmed_fingerprint: Option<TargetFingerprint>,
 }
@@ -160,9 +163,6 @@ struct SessionInner {
     epoch: u64,
     command: String,
     step_count: u32,
-    step_budget: u32,
-    resume_extensions_left: u32,
-    paused_at_step_limit: bool,
     session_started_at: Option<Instant>,
     consecutive_skips: u32,
     total_idle_skips: u32,
@@ -197,7 +197,6 @@ impl SessionInner {
         self.last_tree_hash = None;
         self.pending_result_for_model = false;
         self.consecutive_skips = 0;
-        self.paused_at_step_limit = false;
         frame::mark_session_stopped(session_id, new_epoch);
     }
 
@@ -253,10 +252,14 @@ impl SessionCore {
         validate_model_name(&config.model).map_err(|e| AgentError::InvalidConfig {
             msg: format!("{e:?}"),
         })?;
-        if config.max_steps == 0 {
-            config.max_steps = DEFAULT_MAX_STEPS;
+        if config.max_steps < MIN_MAX_STEPS || config.max_steps > MAX_MAX_STEPS {
+            return Err(AgentError::InvalidConfig {
+                msg: format!(
+                    "max_steps must be between {MIN_MAX_STEPS} and {MAX_MAX_STEPS}, got {}",
+                    config.max_steps
+                ),
+            });
         }
-        config.max_steps = config.max_steps.clamp(1, 100);
         if config.step_timeout_ms == 0 {
             config.step_timeout_ms = DEFAULT_STEP_TIMEOUT_MS;
         }
@@ -276,7 +279,6 @@ impl SessionCore {
         let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
         let cancel = Arc::new(CancelSignal::new());
         let epoch = cancel.current_epoch();
-        let initial_budget = config.max_steps;
 
         Ok(Self {
             session_id,
@@ -289,9 +291,6 @@ impl SessionCore {
                 epoch,
                 command: String::new(),
                 step_count: 0,
-                step_budget: initial_budget,
-                resume_extensions_left: 1,
-                paused_at_step_limit: false,
                 session_started_at: None,
                 consecutive_skips: 0,
                 total_idle_skips: 0,
@@ -355,9 +354,6 @@ impl SessionCore {
         inner.epoch = new_epoch;
         inner.command = trimmed;
         inner.step_count = 0;
-        inner.step_budget = inner.config.max_steps;
-        inner.resume_extensions_left = 1;
-        inner.paused_at_step_limit = false;
         inner.session_started_at = Some(Instant::now());
         inner.consecutive_skips = 0;
         inner.total_idle_skips = 0;
@@ -396,20 +392,17 @@ impl SessionCore {
                 msg: "Session maximum duration exceeded; cannot resume".to_string(),
             });
         }
-        if inner.paused_at_step_limit {
-            if inner.resume_extensions_left == 0 {
-                let new_epoch = self.cancel.cancel_and_interrupt();
-                inner.epoch = new_epoch;
-                inner.state = AgentState::Stopped;
-                inner.purge_sensitive_state(self.session_id, new_epoch);
-                return Err(AgentError::InvalidState {
-                    msg: "Maximum step budget and continuation limit reached; session stopped."
-                        .to_string(),
-                });
-            }
-            inner.resume_extensions_left -= 1;
-            inner.step_budget = inner.step_budget.saturating_add(RESUME_STEP_EXTENSION);
-            inner.paused_at_step_limit = false;
+        if inner.step_count >= inner.config.max_steps {
+            let new_epoch = self.cancel.cancel_and_interrupt();
+            inner.epoch = new_epoch;
+            inner.state = AgentState::Stopped;
+            inner.purge_sensitive_state(self.session_id, new_epoch);
+            return Err(AgentError::InvalidState {
+                msg: format!(
+                    "Hard max_steps limit ({}) reached; cannot resume session.",
+                    inner.config.max_steps
+                ),
+            });
         }
         inner.last_frame_hash = None;
         inner.last_tree_hash = None;
@@ -441,11 +434,13 @@ impl SessionCore {
         inner.latest_snapshot = Some(snapshot);
     }
 
-    /// Cancels any pending confirmation when display rotation/resize changes geometry.
-    pub fn notify_geometry_changed(&self, reason: String) {
+    /// Cancels any pending confirmation when display rotation/resize/visibility changes geometry,
+    /// clears stale frame/geometry caches, and returns the resulting state so the Android worker
+    /// can deterministically schedule exactly one next step (or stop cleanly).
+    pub fn notify_geometry_changed(&self, reason: String) -> AgentState {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.state == AgentState::Stopped {
-            return;
+        if inner.state == AgentState::Stopped || self.cancel.is_cancelled() {
+            return AgentState::Stopped;
         }
         if let Some(_pending) = inner.pending_confirm.take() {
             if let Some(turn) = inner.pending_confirm_turn.take() {
@@ -463,8 +458,11 @@ impl SessionCore {
                 inner.state = AgentState::Listening;
             }
         }
+        inner.latest_geometry = None;
         inner.last_frame_hash = None;
         inner.last_tree_hash = None;
+        frame::clear_session_frame(self.session_id);
+        inner.state.clone()
     }
 
     /// Runs a single agent turn with default `UiTreeMeta`.
@@ -515,24 +513,13 @@ impl SessionCore {
                 return Ok(StepOutcome::Stopped);
             }
 
-            // Deterministic step limit without Listening <-> Paused ping-pong.
-            if inner.step_count >= inner.step_budget {
-                if inner.resume_extensions_left > 0 {
-                    inner.paused_at_step_limit = true;
-                    inner.state = AgentState::Paused;
-                    return Ok(StepOutcome::Paused {
-                        reason: format!(
-                            "Reached step limit ({} steps). Tap Resume for up to {} final steps or Stop.",
-                            inner.step_budget, RESUME_STEP_EXTENSION
-                        ),
-                    });
-                } else {
-                    let new_epoch = self.cancel.cancel_and_interrupt();
-                    inner.epoch = new_epoch;
-                    inner.state = AgentState::Stopped;
-                    inner.purge_sensitive_state(self.session_id, new_epoch);
-                    return Ok(StepOutcome::Stopped);
-                }
+            // Hard cap on steps per session (no bonus steps on Resume).
+            if inner.step_count >= inner.config.max_steps {
+                let new_epoch = self.cancel.cancel_and_interrupt();
+                inner.epoch = new_epoch;
+                inner.state = AgentState::Stopped;
+                inner.purge_sensitive_state(self.session_id, new_epoch);
+                return Ok(StepOutcome::Stopped);
             }
 
             let Some(frame) = frame::get_session_frame(self.session_id, frame_id) else {
@@ -576,7 +563,7 @@ impl SessionCore {
                 meta,
             );
 
-            // Fail-closed pause on protected/credential/keyguard/truncated/mismatched window.
+            // Fail-closed pause on protected/credential/keyguard/truncated/unverified/mismatched window.
             if let Some(ref reason) = snapshot.protected_reason {
                 inner.state = AgentState::Paused;
                 inner.last_frame_hash = None;
@@ -586,14 +573,30 @@ impl SessionCore {
                 });
             }
 
-            // Also check whether the active application window bounds inside the frame are pure black.
-            if let Some(win_bounds) = snapshot.active_window_bounds {
-                if frame.is_display_region_black(&win_bounds) {
+            // Evaluate application content luminance & unmasked area AFTER excluding ALL known
+            // overlays (HUD, IME, system/overlay mask rects) and system chrome bands!
+            match frame.assess_app_content_excluding_overlays(
+                snapshot.active_window_bounds,
+                &snapshot.sensitive_rects,
+                inner.hud_bounds,
+            ) {
+                ContentLuminanceAssessment::VisibleContent => {}
+                ContentLuminanceAssessment::InsufficientUnmaskedArea { .. } => {
                     inner.state = AgentState::Paused;
                     inner.last_frame_hash = None;
                     inner.last_tree_hash = None;
                     return Ok(StepOutcome::Paused {
-                        reason: "Active application window rendered black (FLAG_SECURE).".to_string(),
+                        reason: "Insufficient unmasked application content area after excluding overlays and chrome; pausing fail-closed."
+                            .to_string(),
+                    });
+                }
+                ContentLuminanceAssessment::DarkOrProtectedContent { .. } => {
+                    inner.state = AgentState::Paused;
+                    inner.last_frame_hash = None;
+                    inner.last_tree_hash = None;
+                    return Ok(StepOutcome::Paused {
+                        reason: "Application content region is dark/blank after excluding overlays and system chrome; pausing fail-closed."
+                            .to_string(),
                     });
                 }
             }
@@ -639,7 +642,7 @@ impl SessionCore {
                 api_key: (*inner.api_key).clone(),
                 command: inner.command.clone(),
                 step_index: inner.step_count + 1,
-                max_steps: inner.step_budget,
+                max_steps: inner.config.max_steps,
                 history: inner.history.clone(),
                 timeout: Duration::from_millis(inner.config.step_timeout_ms),
             }
@@ -764,6 +767,7 @@ impl SessionCore {
                         thought_signature: decision.thought_signature,
                         action: AgentAction::Wait { duration_ms: 100 },
                         target_binding: dummy_binding,
+                        trajectory_anchors: Vec::new(),
                         confirmed_risk_category: None,
                         confirmed_fingerprint: None,
                     },
@@ -835,6 +839,7 @@ impl SessionCore {
                         thought_signature: decision.thought_signature,
                         action: resolved_action,
                         target_binding,
+                        trajectory_anchors: Vec::new(),
                         confirmed_risk_category: None,
                         confirmed_fingerprint: None,
                     },
@@ -867,6 +872,7 @@ impl SessionCore {
                         thought_signature: decision.thought_signature,
                         action: resolved_action,
                         target_binding,
+                        trajectory_anchors: Vec::new(),
                         confirmed_risk_category: None,
                         confirmed_fingerprint: None,
                     },
@@ -897,6 +903,8 @@ impl SessionCore {
                     &prepared.frame.geometry,
                     &risk_category,
                 );
+                let trajectory_anchors =
+                    capture_trajectory_anchors(&resolved_action, &prepared.snapshot);
                 let ttl = Duration::from_millis(inner.config.confirm_ttl_ms);
                 let pending = PendingConfirmation {
                     confirm_id: confirm_id.clone(),
@@ -922,6 +930,7 @@ impl SessionCore {
                     thought_signature: decision.thought_signature,
                     action: resolved_action,
                     target_binding,
+                    trajectory_anchors,
                     confirmed_risk_category: Some(risk_category.clone()),
                     confirmed_fingerprint: Some(target_fingerprint),
                 });
@@ -956,6 +965,8 @@ impl SessionCore {
                     &prepared.frame.geometry,
                     "allow",
                 );
+                let trajectory_anchors =
+                    capture_trajectory_anchors(&resolved_action, &prepared.snapshot);
                 inner.pending_action = Some(PendingAction {
                     action_id: action_id.clone(),
                     call_id: decision.call_id,
@@ -965,6 +976,7 @@ impl SessionCore {
                     thought_signature: decision.thought_signature,
                     action: resolved_action.clone(),
                     target_binding: target_binding.clone(),
+                    trajectory_anchors,
                     confirmed_risk_category: None,
                     confirmed_fingerprint: None,
                 });
@@ -1130,6 +1142,7 @@ impl SessionCore {
         let verify_res = verify_action_binding_against_live(
             &pending.action,
             &pending.target_binding,
+            &pending.trajectory_anchors,
             pending.confirmed_risk_category.as_deref(),
             pending.confirmed_fingerprint.as_ref(),
             &live_snapshot,

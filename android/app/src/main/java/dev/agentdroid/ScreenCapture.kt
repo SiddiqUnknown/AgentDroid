@@ -14,6 +14,7 @@ import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class CaptureGeometry(
     val width: Int,
@@ -24,11 +25,24 @@ data class CaptureGeometry(
     val geometryVerified: Boolean,
 )
 
+sealed class CaptureOutcome {
+    data class Captured(
+        val frameId: Long,
+        val frameTimestampNs: Long,
+        val frameGeneration: Long,
+        val hudHideVerified: Boolean,
+    ) : CaptureOutcome()
+
+    object NoFrameYet : CaptureOutcome()
+
+    data class HandoffFailed(val reason: String) : CaptureOutcome()
+}
+
 class ScreenCapture(
     private val context: Context,
     private val mediaProjection: MediaProjection,
     private val onProjectionRevoked: (reason: String) -> Unit,
-    private val onGeometryChanged: (reason: String) -> Unit,
+    private val onGeometryChanged: (reason: String, geometryReady: Boolean) -> Unit,
 ) {
     private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -38,13 +52,16 @@ class ScreenCapture(
 
     // Serializes Image/DirectByteBuffer JNI usage against ImageReader.close() and resize/surface swaps.
     private val lock = Any()
+    private val frameSignalLock = Object()
     private val stopping = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+    private val availableFrameGeneration = AtomicLong(0L)
 
     private var callbackRegistered = false
     private var displayListenerRegistered = false
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var lastDeliveredTimestampNs: Long = 0L
 
     @Volatile
     private var displayWidth: Int = 0
@@ -70,6 +87,33 @@ class ScreenCapture(
     @Volatile
     private var geometryVerified: Boolean = false
 
+    private val imageAvailableListener = ImageReader.OnImageAvailableListener {
+        if (!stopping.get() && !closed.get()) {
+            availableFrameGeneration.incrementAndGet()
+            synchronized(frameSignalLock) {
+                frameSignalLock.notifyAll()
+            }
+        }
+    }
+
+    private fun computeGeometryVerifiedLocked(
+        dispW: Int,
+        dispH: Int,
+        contentW: Int,
+        contentH: Int,
+        visible: Boolean,
+    ): Boolean {
+        if (!visible || dispW <= 0 || dispH <= 0 || contentW <= 0 || contentH <= 0) {
+            return false
+        }
+        if (dispW != dispH && contentW != contentH && (dispW > dispH) != (contentW > contentH)) {
+            return false
+        }
+        val wOk = kotlin.math.abs(contentW - dispW) * 100 <= dispW * 2
+        val hOk = kotlin.math.abs(contentH - dispH) * 100 <= dispH * 2
+        return wOk && hOk && virtualDisplay != null && imageReader != null
+    }
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             if (!stopping.get() && !closed.get()) {
@@ -80,16 +124,20 @@ class ScreenCapture(
         override fun onCapturedContentResize(width: Int, height: Int) {
             if (stopping.get() || closed.get()) return
             try {
+                val ready: Boolean
                 synchronized(lock) {
                     capturedContentWidth = width
                     capturedContentHeight = height
-                    // Mark geometry unverified if reported captured content diverges from full default display.
-                    geometryVerified = width > 0 && height > 0 &&
-                        displayWidth > 0 && displayHeight > 0 &&
-                        kotlin.math.abs(width - displayWidth) * 100 <= displayWidth * 2 &&
-                        kotlin.math.abs(height - displayHeight) * 100 <= displayHeight * 2
+                    geometryVerified = computeGeometryVerifiedLocked(
+                        displayWidth,
+                        displayHeight,
+                        capturedContentWidth,
+                        capturedContentHeight,
+                        capturedContentVisible,
+                    )
+                    ready = geometryVerified
                 }
-                onGeometryChanged("Captured content resized to ${width}x${height}")
+                onGeometryChanged("Captured content resized to ${width}x${height}", ready)
             } catch (e: Exception) {
                 onProjectionRevoked("Captured content resize error: ${e.message}")
             }
@@ -98,15 +146,38 @@ class ScreenCapture(
         override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
             if (stopping.get() || closed.get()) return
             try {
+                val ready: Boolean
+                val msg: String
                 synchronized(lock) {
                     capturedContentVisible = isVisible
                     if (!isVisible) {
                         geometryVerified = false
+                        ready = false
+                        msg = "Captured content became invisible (app-only or occluded projection)"
+                    } else {
+                        // Re-read current default display metrics and re-verify geometry before
+                        // restoring safe status after visibility returns.
+                        val metrics = readDisplayMetrics()
+                        displayWidth = metrics.width
+                        displayHeight = metrics.height
+                        displayDpi = metrics.dpi
+                        rotationDegrees = metrics.rotationDegrees
+                        geometryVerified = computeGeometryVerifiedLocked(
+                            displayWidth,
+                            displayHeight,
+                            capturedContentWidth,
+                            capturedContentHeight,
+                            true,
+                        )
+                        ready = geometryVerified
+                        msg = if (ready) {
+                            "Captured content visibility restored and geometry re-verified"
+                        } else {
+                            "Captured content visibility restored but geometry remains unverified (${capturedContentWidth}x${capturedContentHeight} vs ${displayWidth}x${displayHeight})"
+                        }
                     }
                 }
-                if (!isVisible) {
-                    onGeometryChanged("Captured content became invisible (app-only or occluded projection)")
-                }
+                onGeometryChanged(msg, ready)
             } catch (e: Exception) {
                 onProjectionRevoked("Captured visibility callback error: ${e.message}")
             }
@@ -150,9 +221,9 @@ class ScreenCapture(
                 capturedContentWidth = metrics.width
                 capturedContentHeight = metrics.height
                 capturedContentVisible = true
-                geometryVerified = metrics.width > 0 && metrics.height > 0
 
                 val reader = ImageReader.newInstance(metrics.width, metrics.height, PixelFormat.RGBA_8888, 2)
+                reader.setOnImageAvailableListener(imageAvailableListener, captureHandler)
                 val vd = try {
                     mediaProjection.createVirtualDisplay(
                         "AgentDroidCapture",
@@ -173,6 +244,13 @@ class ScreenCapture(
                 }
                 imageReader = reader
                 virtualDisplay = vd
+                geometryVerified = computeGeometryVerifiedLocked(
+                    displayWidth,
+                    displayHeight,
+                    capturedContentWidth,
+                    capturedContentHeight,
+                    capturedContentVisible,
+                )
             } catch (e: Exception) {
                 cleanupLocked()
                 captureThread.quitSafely()
@@ -183,17 +261,18 @@ class ScreenCapture(
 
     /**
      * Reconfigures the SINGLE existing VirtualDisplay using `resize()` + `setSurface()` with a
-     * serialized ImageReader swap. NEVER calls `mediaProjection.createVirtualDisplay()` a second time
-     * (which throws SecurityException on Android 14).
+     * serialized ImageReader swap. NEVER calls `mediaProjection.createVirtualDisplay()` a second time.
      */
     private fun resizeSingleVirtualDisplay(metrics: MetricsSnapshot) {
         var changed = false
+        var ready = false
         synchronized(lock) {
             if (stopping.get() || closed.get()) return
             val vd = virtualDisplay ?: return
             val oldReader = imageReader
 
             val newReader = ImageReader.newInstance(metrics.width, metrics.height, PixelFormat.RGBA_8888, 2)
+            newReader.setOnImageAvailableListener(imageAvailableListener, captureHandler)
             try {
                 vd.resize(metrics.width, metrics.height, metrics.dpi)
                 vd.setSurface(newReader.surface)
@@ -208,6 +287,7 @@ class ScreenCapture(
 
             imageReader = newReader
             try {
+                oldReader?.setOnImageAvailableListener(null, null)
                 oldReader?.close()
             } catch (_: Exception) {
             }
@@ -218,12 +298,21 @@ class ScreenCapture(
             rotationDegrees = metrics.rotationDegrees
             capturedContentWidth = metrics.width
             capturedContentHeight = metrics.height
-            geometryVerified = capturedContentVisible && metrics.width > 0 && metrics.height > 0
+            lastDeliveredTimestampNs = 0L
+            geometryVerified = computeGeometryVerifiedLocked(
+                displayWidth,
+                displayHeight,
+                capturedContentWidth,
+                capturedContentHeight,
+                capturedContentVisible,
+            )
+            ready = geometryVerified
             changed = true
         }
         if (changed) {
             onGeometryChanged(
                 "Display changed to ${metrics.width}x${metrics.height} (rot=${metrics.rotationDegrees})",
+                ready,
             )
         }
     }
@@ -241,41 +330,81 @@ class ScreenCapture(
 
     /**
      * Non-blocking stop notification: immediately prevents any new capture/JNI ingest from starting
-     * without waiting on the capture lock. Call `close()` separately for resource teardown.
+     * and wakes any waiting frame signal without blocking on the capture lock.
      */
     fun markStopping() {
         stopping.set(true)
+        synchronized(frameSignalLock) {
+            frameSignalLock.notifyAll()
+        }
     }
 
     /**
-     * Acquires the latest RGBA frame and runs synchronous JNI ingest strictly inside `synchronized(lock)`
-     * so `Image` and its `DirectByteBuffer` can NEVER outlive `ImageReader.close()` or surface swaps.
+     * Synchronizes HUD hide handoff via Choreographer commit timestamp, waits for a fresh frame
+     * generation / timestamp rather than relying only on a fixed 50ms sleep, and runs synchronous
+     * JNI ingest strictly inside `synchronized(lock)` so `Image`/`DirectByteBuffer` can NEVER
+     * outlive `ImageReader.close()` or surface swaps.
      */
-    fun captureAndIngest(sessionId: Long, sessionEpoch: Long, hud: Hud?): Long? {
-        if (stopping.get() || closed.get()) return null
+    fun captureAndIngest(sessionId: Long, sessionEpoch: Long, hud: Hud?): CaptureOutcome {
+        if (stopping.get() || closed.get()) {
+            return CaptureOutcome.HandoffFailed("Capture stopped")
+        }
 
-        // Hide HUD briefly so the captured frame excludes our own overlay.
-        hud?.setHiddenForCaptureSync(true)
+        val genBeforeHide = availableFrameGeneration.get()
+        val handoff = hud?.setHiddenForCaptureSync(true)
+            ?: HudCaptureHandoff(verified = true, commitTimestampNs = System.nanoTime())
+        if (!handoff.verified) {
+            hud?.setHiddenForCaptureSync(false)
+            return CaptureOutcome.HandoffFailed(
+                "HUD hide handoff failed or timed out; refusing unverified capture",
+            )
+        }
+
         try {
-            // Allow one compositor frame (~50ms) so the surface reflects hidden HUD.
-            try {
-                Thread.sleep(50)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return null
+            if (stopping.get() || closed.get()) {
+                return CaptureOutcome.HandoffFailed("Capture stopped during HUD handoff")
             }
-            if (stopping.get() || closed.get()) return null
+
+            // Wait on ImageReader's OnImageAvailableListener for a new compositor frame generated
+            // after the HUD hide commit (bounded 220ms wait instead of blind 50ms sleep).
+            val waitDeadlineNs = System.nanoTime() + 220_000_000L
+            synchronized(frameSignalLock) {
+                while (!stopping.get() &&
+                    !closed.get() &&
+                    availableFrameGeneration.get() <= genBeforeHide
+                ) {
+                    val remainingMs = (waitDeadlineNs - System.nanoTime()) / 1_000_000L
+                    if (remainingMs <= 0L) break
+                    try {
+                        frameSignalLock.wait(remainingMs.coerceAtMost(40L))
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return CaptureOutcome.HandoffFailed("Interrupted waiting for post-hide frame")
+                    }
+                }
+            }
+            if (stopping.get() || closed.get()) {
+                return CaptureOutcome.HandoffFailed("Capture stopped before frame acquire")
+            }
 
             synchronized(lock) {
-                if (stopping.get() || closed.get()) return null
-                val reader = imageReader ?: return null
+                if (stopping.get() || closed.get()) {
+                    return CaptureOutcome.HandoffFailed("Capture closed before acquire")
+                }
+                val reader = imageReader ?: return CaptureOutcome.NoFrameYet
                 val image = try {
                     reader.acquireLatestImage()
                 } catch (_: Exception) {
                     null
-                } ?: return null
+                } ?: return CaptureOutcome.NoFrameYet
 
                 try {
+                    val frameTsNs = image.timestamp
+                    val currentGen = availableFrameGeneration.get()
+                    val postHideVerified = (currentGen > genBeforeHide) ||
+                        (frameTsNs >= handoff.commitTimestampNs) ||
+                        (lastDeliveredTimestampNs == 0L && frameTsNs > 0L)
+
                     val plane = image.planes[0]
                     val buffer = plane.buffer
                     val imgW = image.width
@@ -283,8 +412,6 @@ class ScreenCapture(
                     val rowStride = plane.rowStride
                     val pixelStride = plane.pixelStride
 
-                    // Pass exact visibility & captured content dimensions without faking display size
-                    // when visibility == false.
                     val frameId = NativeFrame.ingestForSession(
                         directByteBuffer = buffer,
                         width = imgW,
@@ -304,7 +431,17 @@ class ScreenCapture(
                         contentVisible = capturedContentVisible,
                         geometryVerified = geometryVerified,
                     )
-                    return if (frameId > 0L) frameId else null
+                    return if (frameId > 0L) {
+                        lastDeliveredTimestampNs = frameTsNs
+                        CaptureOutcome.Captured(
+                            frameId = frameId,
+                            frameTimestampNs = frameTsNs,
+                            frameGeneration = currentGen,
+                            hudHideVerified = postHideVerified,
+                        )
+                    } else {
+                        CaptureOutcome.NoFrameYet
+                    }
                 } finally {
                     // Always close Image strictly inside `synchronized(lock)` before releasing lock.
                     try {
@@ -319,7 +456,7 @@ class ScreenCapture(
     }
 
     fun close() {
-        stopping.set(true)
+        markStopping()
         if (!closed.compareAndSet(false, true)) return
         synchronized(lock) {
             cleanupLocked()
@@ -352,6 +489,7 @@ class ScreenCapture(
         }
         virtualDisplay = null
         try {
+            imageReader?.setOnImageAvailableListener(null, null)
             imageReader?.close()
         } catch (_: Exception) {
         }

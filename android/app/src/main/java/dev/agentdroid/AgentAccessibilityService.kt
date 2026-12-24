@@ -130,9 +130,21 @@ class AgentAccessibilityService : AccessibilityService() {
         var activePackage = ""
         var windowsInspected = 0u
 
+        var windowEnumerationComplete = true
         val interactiveWindows: List<AccessibilityWindowInfo> = try {
-            windows ?: emptyList()
-        } catch (_: Exception) {
+            val list = windows
+            if (list.isNullOrEmpty()) {
+                windowEnumerationComplete = false
+                protectedWindowDetected = true
+                protectedWindowReason = "Interactive window enumeration returned empty; refusing unmarked root-only fallback"
+                emptyList()
+            } else {
+                list
+            }
+        } catch (e: Exception) {
+            windowEnumerationComplete = false
+            protectedWindowDetected = true
+            protectedWindowReason = "Interactive window enumeration threw exception: ${e.message}"
             emptyList()
         }
 
@@ -158,7 +170,13 @@ class AgentAccessibilityService : AccessibilityService() {
                     val root = try {
                         win.root
                     } catch (_: Exception) {
+                        if (winActive && winKind == UiWindowKind.APPLICATION) {
+                            windowEnumerationComplete = false
+                        }
                         null
+                    }
+                    if (root == null && winActive && winKind == UiWindowKind.APPLICATION) {
+                        windowEnumerationComplete = false
                     }
                     val rootPkg = capStr(root?.packageName?.toString().orEmpty(), 160)
 
@@ -233,29 +251,6 @@ class AgentAccessibilityService : AccessibilityService() {
                     }
                 }
             }
-        } else {
-            val root = rootInActiveWindow
-            if (root != null) {
-                windowsInspected = 1u
-                activeWindowId = root.windowId
-                activePackage = capStr(root.packageName?.toString().orEmpty(), 160)
-                val traverseResult = traverseWindowRoot(
-                    root = root,
-                    winId = activeWindowId,
-                    dispId = Display.DEFAULT_DISPLAY,
-                    winKind = UiWindowKind.APPLICATION,
-                    winActive = true,
-                    winFocused = true,
-                    winLayer = 1,
-                    winTitle = "",
-                    result = result,
-                    startIndex = nextIndex,
-                    maxNodes = maxNodes,
-                )
-                if (traverseResult.truncated) {
-                    treeTruncated = true
-                }
-            }
         }
 
         val meta = UiTreeMeta(
@@ -264,6 +259,8 @@ class AgentAccessibilityService : AccessibilityService() {
             activePackage = activePackage,
             treeTruncated = treeTruncated,
             windowsInspected = windowsInspected,
+            windowEnumerationComplete = windowEnumerationComplete,
+            provenanceVerified = true,
             protectedWindowDetected = protectedWindowDetected,
             protectedWindowReason = protectedWindowReason,
             sensitiveOverlayRects = sensitiveOverlayRects,

@@ -378,13 +378,15 @@ pub fn ingest_rgba_slice(
             || (interior_non_black.saturating_mul(1000) / interior_total) < 3);
 
     let is_black_or_secure = is_empty_alpha || is_whole_black || is_interior_black;
+    // Note: pixel luminance is a fail-closed dark/blank screen heuristic and does not by itself
+    // definitively prove or disprove Android compositor FLAG_SECURE state.
     let black_reason = if is_empty_alpha {
         Some("Empty/transparent frame received (capture unavailable or protected)".to_string())
     } else if is_whole_black {
-        Some("Black or FLAG_SECURE protected screen detected".to_string())
+        Some("Dark or blank frame detected; pausing fail-closed".to_string())
     } else if is_interior_black {
         Some(
-            "Protected/black application content region detected (FLAG_SECURE with visible system chrome)"
+            "Dark/blank application content region detected alongside visible system chrome; pausing fail-closed"
                 .to_string(),
         )
     } else {
@@ -432,50 +434,151 @@ pub fn ingest_rgba_slice(
     })
 }
 
+/// Result of evaluating unmasked application content area and luminance after excluding
+/// known overlays (HUD, IME, system bars, sensitive overlay rects) and system chrome bands.
+/// Note: luminance checks are a fail-closed dark/blank content safeguard and cannot by themselves
+/// definitively identify Android `FLAG_SECURE` across all OEM compositors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentLuminanceAssessment {
+    VisibleContent,
+    InsufficientUnmaskedArea {
+        unmasked_pixels: usize,
+        total_content_pixels: usize,
+    },
+    DarkOrProtectedContent {
+        max_channel: u8,
+        non_black_thousandths: usize,
+    },
+}
+
 impl SessionFrame {
-    /// Checks whether a specific display rectangle (such as the active application window bounds)
-    /// is virtually pure black in the captured RGB pixels (indicating a FLAG_SECURE window).
-    pub fn is_display_region_black(&self, display_rect: &UiRect) -> bool {
-        let Some((l, t, r, b)) = self.geometry.display_rect_to_encoded(display_rect) else {
-            return false;
-        };
-        let w = self.geometry.encoded_width as usize;
-        // Inset slightly to avoid window borders/chrome at exact edges.
-        let rw = r.saturating_sub(l);
-        let rh = b.saturating_sub(t);
-        if rw < 16 || rh < 16 {
-            return false;
-        }
-        let x0 = l + (rw / 10);
-        let x1 = r - (rw / 10);
-        let y0 = t + (rh / 10);
-        let y1 = b - (rh / 10);
-        if x1 <= x0 || y1 <= y0 {
-            return false;
+    /// Evaluates the application content region AFTER excluding known overlays (HUD, IME, system
+    /// bars, overlay mask rects) and typical top/bottom system chrome bands.
+    /// Fails closed if too little unmasked app area remains or if the unmasked app pixels are dark.
+    pub fn assess_app_content_excluding_overlays(
+        &self,
+        app_region: Option<UiRect>,
+        excluded_display_rects: &[UiRect],
+        hud_bounds: Option<UiRect>,
+    ) -> ContentLuminanceAssessment {
+        let ew = self.geometry.encoded_width;
+        let eh = self.geometry.encoded_height;
+        if ew == 0 || eh == 0 {
+            return ContentLuminanceAssessment::InsufficientUnmaskedArea {
+                unmasked_pixels: 0,
+                total_content_pixels: 0,
+            };
         }
 
-        let mut total = 0usize;
-        let mut non_black = 0usize;
-        let mut max_ch = 0u8;
+        // System chrome exclusion band (top/bottom 12% for status/nav bars, side 4% edges).
+        let chrome_l = (ew * 4) / 100;
+        let chrome_r = (ew * 96) / 100;
+        let chrome_t = (eh * 12) / 100;
+        let chrome_b = (eh * 88) / 100;
+
+        let display_area = (self.geometry.display_width as i64)
+            .saturating_mul(self.geometry.display_height as i64);
+        let use_app_region = app_region.filter(|r| {
+            r.is_valid_area() && display_area > 0 && r.area().saturating_mul(100) / display_area >= 20
+        });
+
+        let (x0, y0, x1, y1) = if let Some(ref region) = use_app_region {
+            if let Some((rl, rt, rr, rb)) = self.geometry.display_rect_to_encoded(region) {
+                let il = rl.max(chrome_l);
+                let ir = rr.min(chrome_r);
+                let it = rt.max(chrome_t);
+                let ib = rb.min(chrome_b);
+                if ir > il && ib > it {
+                    (il, it, ir, ib)
+                } else {
+                    (rl, rt, rr, rb)
+                }
+            } else {
+                (chrome_l, chrome_t, chrome_r, chrome_b)
+            }
+        } else {
+            (chrome_l, chrome_t, chrome_r, chrome_b)
+        };
+
+        if x1 <= x0 || y1 <= y0 {
+            return ContentLuminanceAssessment::InsufficientUnmaskedArea {
+                unmasked_pixels: 0,
+                total_content_pixels: 0,
+            };
+        }
+
+        // Convert all known overlays/masks + HUD into encoded pixel rects to exclude from scoring.
+        let mut excluded: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for rect in excluded_display_rects {
+            if let Some(m) = self.geometry.display_rect_to_encoded(rect) {
+                excluded.push(m);
+            }
+        }
+        if let Some(hud) = hud_bounds {
+            if let Some(m) = self.geometry.display_rect_to_encoded(&hud) {
+                excluded.push(m);
+            }
+        }
+
+        let w = ew as usize;
+        let mut total_content_pixels: usize = 0;
+        let mut unmasked_pixels: usize = 0;
+        let mut non_black_unmasked: usize = 0;
+        let mut max_channel: u8 = 0;
+
         for y in y0..y1 {
             let row = (y as usize) * w * 3;
             for x in x0..x1 {
+                total_content_pixels += 1;
+                if excluded
+                    .iter()
+                    .any(|&(el, et, er, eb)| x >= el && x < er && y >= et && y < eb)
+                {
+                    continue;
+                }
                 let idx = row + (x as usize) * 3;
                 if idx + 2 < self.rgb_pixels.len() {
+                    unmasked_pixels += 1;
                     let mx = self.rgb_pixels[idx]
                         .max(self.rgb_pixels[idx + 1])
                         .max(self.rgb_pixels[idx + 2]);
-                    total += 1;
-                    if mx > max_ch {
-                        max_ch = mx;
+                    if mx > max_channel {
+                        max_channel = mx;
                     }
                     if mx > 4 {
-                        non_black += 1;
+                        non_black_unmasked += 1;
                     }
                 }
             }
         }
-        total > 0 && (max_ch <= 4 || (non_black.saturating_mul(1000) / total) < 3)
+
+        if total_content_pixels == 0
+            || unmasked_pixels == 0
+            || unmasked_pixels.saturating_mul(100) / total_content_pixels < 15
+        {
+            return ContentLuminanceAssessment::InsufficientUnmaskedArea {
+                unmasked_pixels,
+                total_content_pixels,
+            };
+        }
+
+        let non_black_thousandths = non_black_unmasked.saturating_mul(1000) / unmasked_pixels;
+        if max_channel <= 4 || non_black_thousandths < 3 {
+            return ContentLuminanceAssessment::DarkOrProtectedContent {
+                max_channel,
+                non_black_thousandths,
+            };
+        }
+
+        ContentLuminanceAssessment::VisibleContent
+    }
+
+    /// Checks whether a specific display rectangle is virtually dark in the captured RGB pixels.
+    pub fn is_display_region_black(&self, display_rect: &UiRect) -> bool {
+        !matches!(
+            self.assess_app_content_excluding_overlays(Some(*display_rect), &[], None),
+            ContentLuminanceAssessment::VisibleContent
+        )
     }
 
     /// Masks sensitive node rects and HUD bounds to solid black BEFORE JPEG encoding.

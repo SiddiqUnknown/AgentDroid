@@ -1076,11 +1076,76 @@ pub fn verify_pending_against_latest_with_geometry(
     Err("Confirmation target could not be re-verified (stale)".to_string())
 }
 
+/// Captures the bound target context at a specific trajectory point (start, midpoint, or end)
+/// for Swipe and Scroll actions so live pre-execution verification detects target swaps even
+/// within the same window and bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrajectoryAnchor {
+    pub x: i32,
+    pub y: i32,
+    pub window_id: Option<i32>,
+    pub display_id: Option<i32>,
+    pub package_name: Option<String>,
+    pub view_id: Option<String>,
+    pub class_name: Option<String>,
+    pub label: Option<String>,
+    pub ancestor_signature: Option<String>,
+    pub bounds: Option<UiRect>,
+}
+
+/// Captures start, midpoint, and end target anchors along a Swipe or Scroll trajectory.
+pub fn capture_trajectory_anchors(
+    action: &AgentAction,
+    snapshot: &UiSnapshot,
+) -> Vec<TrajectoryAnchor> {
+    let points = match action {
+        AgentAction::Swipe {
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            ..
+        }
+        | AgentAction::Scroll {
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            ..
+        } => {
+            let mid_x = start_x.saturating_add((end_x - start_x) / 2);
+            let mid_y = start_y.saturating_add((end_y - start_y) / 2);
+            vec![(*start_x, *start_y), (mid_x, mid_y), (*end_x, *end_y)]
+        }
+        _ => return Vec::new(),
+    };
+
+    points
+        .into_iter()
+        .map(|(px, py)| {
+            let hit = snapshot.hit_test_raw(px, py).into_iter().next();
+            TrajectoryAnchor {
+                x: px,
+                y: py,
+                window_id: hit.map(|n| n.window_id),
+                display_id: hit.map(|n| n.display_id),
+                package_name: hit.map(|n| n.package_name.clone()),
+                view_id: hit.map(|n| n.view_id.clone()),
+                class_name: hit.map(|n| short_class_name(&n.class_name)),
+                label: hit.map(node_primary_label),
+                ancestor_signature: hit.map(|n| snapshot.ancestor_signature(n.index)),
+                bounds: hit.map(|n| n.bounds),
+            }
+        })
+        .collect()
+}
+
 /// Live pre-execution gate called right before Android dispatches ANY OS side effect
 /// (both after HTTP latency for normal actions AND after user approval for confirmed actions).
 pub fn verify_action_binding_against_live(
     action: &AgentAction,
     binding: &ActionTargetBinding,
+    trajectory_anchors: &[TrajectoryAnchor],
     confirmed_risk_category: Option<&str>,
     confirmed_fingerprint: Option<&TargetFingerprint>,
     live_snapshot: &UiSnapshot,
@@ -1124,8 +1189,75 @@ pub fn verify_action_binding_against_live(
         };
     }
 
-    // 2. Re-evaluate safety policy on the live tree right now.
-    let live_decision = evaluate_action_with_geometry(action, live_snapshot, Some(live_geom));
+    // 2. Verify live active window & package before resolving control identity.
+    if binding.window_id >= 0
+        && live_snapshot.meta.active_window_id >= 0
+        && live_snapshot.meta.active_window_id != binding.window_id
+    {
+        return Err(format!(
+            "Active window changed before execution (expected {}, live {})",
+            binding.window_id, live_snapshot.meta.active_window_id
+        ));
+    }
+    if !binding.package_name.is_empty()
+        && !live_snapshot.meta.active_package.is_empty()
+        && live_snapshot.meta.active_package != binding.package_name
+    {
+        return Err(format!(
+            "Active package changed before execution (expected `{}`, live `{}`)",
+            binding.package_name, live_snapshot.meta.active_package
+        ));
+    }
+
+    // 3. Re-evaluate safety policy on the live tree right now.
+    // For TapNode, resolve by bound node identity so compact #id renumbering elsewhere on screen
+    // never breaks identity matching, while still checking context & coordinate occlusion below.
+    let live_decision = if let AgentAction::TapNode { x, y, .. } = action {
+        if !live_geom.is_in_display_bounds(*x, *y) {
+            SafetyDecision::Block {
+                reason: format!("TapNode ({x},{y}) outside live display"),
+            }
+        } else if let Some(reason) = check_self_or_hud_coords(*x, *y, live_snapshot) {
+            SafetyDecision::Block { reason }
+        } else if let Some(bound_live) = find_live_node_by_binding(live_snapshot, binding, false) {
+            let mut ctx = live_snapshot.related_context_nodes(bound_live.index, 4, 16);
+            for extra in collect_context_for_point(live_snapshot, *x, *y) {
+                if !ctx.iter().any(|n| n.index == extra.index) {
+                    ctx.push(extra);
+                }
+            }
+            let (sens, risk) = inspect_nodes_for_sensitivity_or_risk(live_snapshot, &ctx);
+            if let Some(reason) = sens {
+                SafetyDecision::PauseForManualInput { reason }
+            } else if let Some(hit) = risk {
+                SafetyDecision::RequireConfirmation {
+                    summary: format!("Tap \"{}\"", hit.display_label),
+                    reason: format!(
+                        "Matched high-risk control keyword `{}` ({})",
+                        hit.keyword, hit.category
+                    ),
+                    risk_category: hit.category.to_string(),
+                    target_fingerprint: build_fingerprint(
+                        live_snapshot,
+                        binding.node_id.clone(),
+                        Some((*x, *y)),
+                        Some(bound_live),
+                        hit.category,
+                        Some(&hit),
+                    ),
+                }
+            } else {
+                SafetyDecision::Allow
+            }
+        } else {
+            SafetyDecision::Block {
+                reason: "Bound TapNode target no longer exists or changed in live tree".to_string(),
+            }
+        }
+    } else {
+        evaluate_action_with_geometry(action, live_snapshot, Some(live_geom))
+    };
+
     match &live_decision {
         SafetyDecision::Block { reason } => return Err(reason.clone()),
         SafetyDecision::PauseForManualInput { reason } => return Err(reason.clone()),
@@ -1176,30 +1308,29 @@ pub fn verify_action_binding_against_live(
         }
     }
 
-    // 3. Verify live window, package, and target identity for pointer/node/text actions.
-    if binding.window_id >= 0
-        && live_snapshot.meta.active_window_id >= 0
-        && live_snapshot.meta.active_window_id != binding.window_id
-    {
-        return Err(format!(
-            "Active window changed before execution (expected {}, live {})",
-            binding.window_id, live_snapshot.meta.active_window_id
-        ));
-    }
-    if !binding.package_name.is_empty()
-        && !live_snapshot.meta.active_package.is_empty()
-        && live_snapshot.meta.active_package != binding.package_name
-    {
-        return Err(format!(
-            "Active package changed before execution (expected `{}`, live `{}`)",
-            binding.package_name, live_snapshot.meta.active_package
-        ));
-    }
-
+    // 4. Action-specific identity, occlusion, and trajectory validation.
     match action {
-        AgentAction::Tap { x, y }
-        | AgentAction::TapNode { x, y, .. }
-        | AgentAction::LongPress { x, y, .. } => {
+        AgentAction::TapNode { x, y, .. } => {
+            let Some(bound_live) = find_live_node_by_binding(live_snapshot, binding, false) else {
+                return Err(
+                    "Bound TapNode target no longer exists or changed in live tree".to_string(),
+                );
+            };
+            if bound_live.window_kind != UiWindowKind::Application {
+                return Err("Bound TapNode target is not in an application window".to_string());
+            }
+            if !bound_live.bounds.contains_point(*x, *y) {
+                return Err(
+                    "Bound TapNode live bounds no longer contain target point".to_string(),
+                );
+            }
+            // Separate security hit-test at (x, y): allow benign non-interactive decorative child
+            // labels inside the bound node (e.g. "Profile" TextView inside "Open profile" button)
+            // and ancestor containers behind it, but reject any unrelated/covering/interactive control!
+            verify_no_occluding_or_replacing_control(live_snapshot, bound_live, *x, *y)?;
+            Ok(())
+        }
+        AgentAction::Tap { x, y } | AgentAction::LongPress { x, y, .. } => {
             if confirmed_risk_category == Some("untagged_target") {
                 return Ok(());
             }
@@ -1207,43 +1338,7 @@ pub fn verify_action_binding_against_live(
             let Some(primary) = hits.first().copied() else {
                 return Err("Target node disappeared from live tree before execution".to_string());
             };
-            let matches_primary = node_matches_identity(
-                primary,
-                live_snapshot,
-                if binding.window_id >= 0 {
-                    Some(binding.window_id)
-                } else {
-                    None
-                },
-                Some(binding.display_id),
-                if binding.package_name.is_empty() {
-                    None
-                } else {
-                    Some(binding.package_name.as_str())
-                },
-                if binding.label.is_empty() {
-                    None
-                } else {
-                    Some(binding.label.as_str())
-                },
-                if binding.view_id.is_empty() {
-                    None
-                } else {
-                    Some(binding.view_id.as_str())
-                },
-                if binding.class_name.is_empty() {
-                    None
-                } else {
-                    Some(binding.class_name.as_str())
-                },
-                binding.bounds,
-                if binding.ancestor_signature.is_empty() {
-                    None
-                } else {
-                    Some(binding.ancestor_signature.as_str())
-                },
-            );
-            if !matches_primary {
+            if !node_matches_binding(primary, live_snapshot, binding, false) {
                 return Err(
                     "Live target at execution coordinates no longer matches bound control/ancestor/bounds"
                         .to_string(),
@@ -1269,38 +1364,7 @@ pub fn verify_action_binding_against_live(
             };
             let matched = candidates.iter().any(|n| {
                 !live_snapshot.is_node_effectively_sensitive(n.index)
-                    && node_matches_identity(
-                        n,
-                        live_snapshot,
-                        if binding.window_id >= 0 {
-                            Some(binding.window_id)
-                        } else {
-                            None
-                        },
-                        Some(binding.display_id),
-                        if binding.package_name.is_empty() {
-                            None
-                        } else {
-                            Some(binding.package_name.as_str())
-                        },
-                        None, // Editable text changes as user/agent types; bind window/pkg/view_id/class/bounds/ancestor.
-                        if binding.view_id.is_empty() {
-                            None
-                        } else {
-                            Some(binding.view_id.as_str())
-                        },
-                        if binding.class_name.is_empty() {
-                            None
-                        } else {
-                            Some(binding.class_name.as_str())
-                        },
-                        binding.bounds,
-                        if binding.ancestor_signature.is_empty() {
-                            None
-                        } else {
-                            Some(binding.ancestor_signature.as_str())
-                        },
-                    )
+                    && node_matches_binding(n, live_snapshot, binding, true)
             });
             if !matched {
                 return Err(
@@ -1310,7 +1374,207 @@ pub fn verify_action_binding_against_live(
             }
             Ok(())
         }
-        AgentAction::Swipe { .. } | AgentAction::Scroll { .. } => Ok(()),
+        AgentAction::Swipe {
+            start_x, start_y, ..
+        }
+        | AgentAction::Scroll {
+            start_x, start_y, ..
+        } => {
+            // Re-validate origin target identity at (start_x, start_y).
+            let start_hits = live_snapshot.hit_test_raw(*start_x, *start_y);
+            if binding.bounds.is_some() {
+                let Some(top_start) = start_hits.first().copied() else {
+                    return Err(
+                        "Swipe/Scroll origin target disappeared from live tree before execution"
+                            .to_string(),
+                    );
+                };
+                if !node_matches_binding_strict_label(top_start, live_snapshot, binding) {
+                    return Err(
+                        "Swipe/Scroll origin target changed identity/label/viewId/ancestor before execution"
+                            .to_string(),
+                    );
+                }
+            } else if !start_hits.is_empty() {
+                return Err(
+                    "Unexpected control appeared at Swipe/Scroll origin before execution"
+                        .to_string(),
+                );
+            }
+
+            // Re-validate all captured trajectory anchors (start, midpoint, end).
+            for anchor in trajectory_anchors {
+                let live_hits = live_snapshot.hit_test_raw(anchor.x, anchor.y);
+                if anchor.bounds.is_some() {
+                    let Some(top_hit) = live_hits.first().copied() else {
+                        return Err(format!(
+                            "Swipe/Scroll trajectory target at ({}, {}) disappeared before execution",
+                            anchor.x, anchor.y
+                        ));
+                    };
+                    if !node_matches_anchor(top_hit, live_snapshot, anchor) {
+                        return Err(format!(
+                            "Swipe/Scroll trajectory control at ({}, {}) changed before execution",
+                            anchor.x, anchor.y
+                        ));
+                    }
+                } else if !live_hits.is_empty() {
+                    return Err(format!(
+                        "Unexpected control appeared along Swipe/Scroll trajectory at ({}, {})",
+                        anchor.x, anchor.y
+                    ));
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
+}
+
+fn node_matches_binding(
+    node: &RawUiNode,
+    snapshot: &UiSnapshot,
+    binding: &ActionTargetBinding,
+    ignore_label: bool,
+) -> bool {
+    node_matches_identity(
+        node,
+        snapshot,
+        if binding.window_id >= 0 {
+            Some(binding.window_id)
+        } else {
+            None
+        },
+        Some(binding.display_id),
+        if binding.package_name.is_empty() {
+            None
+        } else {
+            Some(binding.package_name.as_str())
+        },
+        if ignore_label || binding.label.is_empty() {
+            None
+        } else {
+            Some(binding.label.as_str())
+        },
+        if binding.view_id.is_empty() {
+            None
+        } else {
+            Some(binding.view_id.as_str())
+        },
+        if binding.class_name.is_empty() {
+            None
+        } else {
+            Some(binding.class_name.as_str())
+        },
+        binding.bounds,
+        if binding.ancestor_signature.is_empty() {
+            None
+        } else {
+            Some(binding.ancestor_signature.as_str())
+        },
+    )
+}
+
+/// Strict variant used for Swipe/Scroll origin nodes where even changing from empty->non-empty
+/// label or non-empty->empty label or viewId indicates target replacement.
+fn node_matches_binding_strict_label(
+    node: &RawUiNode,
+    snapshot: &UiSnapshot,
+    binding: &ActionTargetBinding,
+) -> bool {
+    if !node_primary_label(node).eq_ignore_ascii_case(&binding.label) {
+        return false;
+    }
+    if node.view_id != binding.view_id {
+        return false;
+    }
+    node_matches_binding(node, snapshot, binding, false)
+}
+
+fn node_matches_anchor(
+    node: &RawUiNode,
+    snapshot: &UiSnapshot,
+    anchor: &TrajectoryAnchor,
+) -> bool {
+    if let Some(ref expected_label) = anchor.label {
+        if !node_primary_label(node).eq_ignore_ascii_case(expected_label) {
+            return false;
+        }
+    }
+    if let Some(ref expected_vid) = anchor.view_id {
+        if &node.view_id != expected_vid {
+            return false;
+        }
+    }
+    node_matches_identity(
+        node,
+        snapshot,
+        anchor.window_id,
+        anchor.display_id,
+        anchor.package_name.as_deref(),
+        anchor.label.as_deref(),
+        anchor.view_id.as_deref(),
+        anchor.class_name.as_deref(),
+        anchor.bounds,
+        anchor.ancestor_signature.as_deref(),
+    )
+}
+
+fn find_live_node_by_binding<'a>(
+    snapshot: &'a UiSnapshot,
+    binding: &ActionTargetBinding,
+    require_editable: bool,
+) -> Option<&'a RawUiNode> {
+    snapshot.raw_nodes.iter().find(|n| {
+        n.visible
+            && n.window_kind == UiWindowKind::Application
+            && (!require_editable || n.editable)
+            && !is_self_package(&n.package_name, &snapshot.self_package)
+            && node_matches_binding(n, snapshot, binding, require_editable)
+    })
+}
+
+/// Security hit-test separating node identity from occlusion/replacement checks:
+/// Allows the bound node itself, ancestor containers behind it, and benign non-interactive
+/// decorative child labels inside the bound node; rejects any unrelated/covering/replacing control
+/// or interactive child that could hijack the tap.
+fn verify_no_occluding_or_replacing_control(
+    snapshot: &UiSnapshot,
+    bound: &RawUiNode,
+    x: i32,
+    y: i32,
+) -> Result<(), String> {
+    let hits = snapshot.hit_test_raw(x, y);
+    for hit in hits {
+        if hit.index == bound.index {
+            continue;
+        }
+        // Ancestor container wraps the button from behind — not an occluding overlay.
+        if snapshot.is_descendant_of(bound.index, hit.index) {
+            continue;
+        }
+        // Decorative non-interactive child inside the bound button (e.g. TextView "Profile"
+        // inside clickable "Open profile" container) is allowed when same window/package & safe.
+        if snapshot.is_descendant_of(hit.index, bound.index) {
+            if hit.window_id == bound.window_id
+                && hit.display_id == bound.display_id
+                && hit.package_name == bound.package_name
+                && !hit.clickable
+                && !hit.editable
+                && !snapshot.is_node_effectively_sensitive(hit.index)
+            {
+                continue;
+            }
+            return Err(
+                "Bound TapNode target contains an interactive or sensitive child control at tap point"
+                    .to_string(),
+            );
+        }
+        // Any other hit at (x, y) is an unrelated sibling, popup, dialog, or higher-layer overlay.
+        return Err(
+            "Bound TapNode target is obscured or replaced by another control at execution point"
+                .to_string(),
+        );
+    }
+    Ok(())
 }

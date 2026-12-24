@@ -17,10 +17,14 @@ object KeyStoreVault {
     private const val PREFS_NAME = "agentdroid_vault_prefs"
     private const val KEY_API_BLOB = "enc_api_key_v1"
     private const val KEY_MODEL = "gemini_model"
+    private const val KEY_MAX_STEPS = "max_steps_v1"
     private const val KEY_CONSENT = "privacy_consent_v1"
     private const val GCM_IV_BYTES = 12
     private const val GCM_TAG_BITS = 128
     const val DEFAULT_MODEL = "gemini-3.8-flash"
+    const val DEFAULT_MAX_STEPS = 20
+    const val MIN_MAX_STEPS = 1
+    const val MAX_MAX_STEPS = 100
 
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -105,6 +109,16 @@ object KeyStoreVault {
 
     fun loadModel(context: Context): String =
         prefs(context).getString(KEY_MODEL, DEFAULT_MODEL)?.trim().orEmpty().ifEmpty { DEFAULT_MODEL }
+
+    fun saveMaxSteps(context: Context, maxSteps: Int) {
+        val clean = maxSteps.coerceIn(MIN_MAX_STEPS, MAX_MAX_STEPS)
+        prefs(context).edit().putInt(KEY_MAX_STEPS, clean).apply()
+    }
+
+    fun loadMaxSteps(context: Context): Int {
+        val raw = prefs(context).getInt(KEY_MAX_STEPS, DEFAULT_MAX_STEPS)
+        return raw.coerceIn(MIN_MAX_STEPS, MAX_MAX_STEPS)
+    }
 
     fun setConsentGranted(context: Context, granted: Boolean) {
         prefs(context).edit().putBoolean(KEY_CONSENT, granted).apply()

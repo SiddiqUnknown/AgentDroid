@@ -38,6 +38,7 @@ class MainActivity : Activity() {
     private lateinit var checkboxConsent: CheckBox
     private lateinit var inputApiKey: EditText
     private lateinit var inputModel: EditText
+    private lateinit var inputMaxSteps: EditText
     private lateinit var inputCommand: EditText
 
     private lateinit var btnAccessibility: Button
@@ -52,6 +53,7 @@ class MainActivity : Activity() {
 
     private var pendingCommand: String? = null
     private var pendingModel: String? = null
+    private var pendingMaxSteps: Int = KeyStoreVault.DEFAULT_MAX_STEPS
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -106,6 +108,7 @@ class MainActivity : Activity() {
         checkboxConsent = findViewById(R.id.checkboxConsent)
         inputApiKey = findViewById(R.id.inputApiKey)
         inputModel = findViewById(R.id.inputModel)
+        inputMaxSteps = findViewById(R.id.inputMaxSteps)
         inputCommand = findViewById(R.id.inputCommand)
 
         btnAccessibility = findViewById(R.id.btnAccessibility)
@@ -128,6 +131,7 @@ class MainActivity : Activity() {
             KeyStoreVault.DEFAULT_MODEL
         }
         inputModel.setText(savedModel.ifBlank { fallbackModel })
+        inputMaxSteps.setText(KeyStoreVault.loadMaxSteps(this).toString())
     }
 
     @SuppressLint("BatteryLife")
@@ -280,10 +284,26 @@ class MainActivity : Activity() {
             return
         }
 
+        val rawMaxSteps = inputMaxSteps.text?.toString()?.trim().orEmpty()
+        val parsedMaxSteps = rawMaxSteps.toIntOrNull()
+        if (parsedMaxSteps == null ||
+            parsedMaxSteps < KeyStoreVault.MIN_MAX_STEPS ||
+            parsedMaxSteps > KeyStoreVault.MAX_MAX_STEPS
+        ) {
+            Toast.makeText(
+                this,
+                "Max steps must be an integer between ${KeyStoreVault.MIN_MAX_STEPS} and ${KeyStoreVault.MAX_MAX_STEPS}.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+
         val model = inputModel.text?.toString()?.trim().orEmpty().ifEmpty { KeyStoreVault.DEFAULT_MODEL }
         KeyStoreVault.saveModel(this, model)
+        KeyStoreVault.saveMaxSteps(this, parsedMaxSteps)
         pendingCommand = command
         pendingModel = model
+        pendingMaxSteps = parsedMaxSteps
 
         // Android 14+: request full default-display capture (avoid single-app partial share).
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -302,8 +322,10 @@ class MainActivity : Activity() {
         if (requestCode == REQ_MEDIA_PROJECTION) {
             val command = pendingCommand
             val model = pendingModel
+            val maxSteps = pendingMaxSteps
             pendingCommand = null
             pendingModel = null
+            pendingMaxSteps = KeyStoreVault.DEFAULT_MAX_STEPS
             if (resultCode != RESULT_OK || data == null || command.isNullOrEmpty()) {
                 sessionLogText.text = "Screen capture consent cancelled."
                 return
@@ -318,6 +340,7 @@ class MainActivity : Activity() {
                 putExtra(SessionService.EXTRA_PROJECTION_DATA, data)
                 putExtra(SessionService.EXTRA_COMMAND, command)
                 putExtra(SessionService.EXTRA_MODEL, model)
+                putExtra(SessionService.EXTRA_MAX_STEPS, maxSteps)
             }
             startForegroundService(svcIntent)
             // MainActivity can be finished or backgrounded safely while SessionService runs.

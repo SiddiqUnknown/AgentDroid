@@ -59,30 +59,31 @@ Output artifacts:
 ```text
 Android App (dev.agentdroid, Kotlin + Platform XML)
  ├── MainActivity            FLAG_SECURE onboarding/API key window, consent revocation -> immediate Stop,
- │                           Android 14 default-display MediaProjectionConfig, KeyStoreVault, Test API Key
+ │                           Android 14 default-display MediaProjectionConfig, KeyStoreVault, Test API Key,
+ │                           configurable hard max_steps (1–100, default 20)
  ├── KeyStoreVault           Android Keystore AES-256-GCM (IV + ciphertext, allowBackup=false)
  ├── SessionService          Foreground mediaProjection service, generation-isolated SessionController,
  │                           frame<->tree correlation, pre-execution live verifyBeforeExecute gate,
- │                           confirmation display proof + TTL timer, non-blocking Stop
+ │                           serialized Confirm cancellation & visibility recovery timer, non-blocking Stop
  ├── ScreenCapture           Single VirtualDisplay (resize + setSurface on rotation), ImageReader(maxImages=2),
- │                           serialized Image/DirectByteBuffer JNI lock, strict visibility/geometry reporting
+ │                           Choreographer HUD handoff + frame generation/timestamp sync, serialized JNI lock
  ├── Hud                     XML overlay status pill + STOP + Confirm/Cancel (filterTouchesWhenObscured=true,
- │                           synchronous display verification & fresh bounds refresh)
- ├── AgentAccessibilityService  Multi-window interactive tree capture, direct TapNode ACTION_CLICK,
- │                              strict bound editable TypeText (no clipboard fallback), exact Rust Scroll path,
- │                              per-side-effect cancel gates, Volume Up/Down emergency Stop
+ │                           synchronous display verification, Choreographer hide commit & fresh bounds)
+ ├── AgentAccessibilityService  Strict multi-window enumeration (fail-closed if incomplete), direct TapNode
+ │                              ACTION_CLICK, strict bound editable TypeText (no clipboard fallback), exact
+ │                              Rust Scroll path, per-side-effect cancel gates, Volume Up/Down emergency Stop
  └── NativeFrame (JNI) ──► Rust Core (agentdroid_core, cdylib + rlib)
                             ├── frame_jni.rs   Zero-clone DirectByteBuffer borrow + checked overflow validation
                             ├── frame.rs       Atomic (session_id, epoch, !stopped) frame store, <=1280px downscale,
-                            │                  interior content FLAG_SECURE detection, strict geometry check,
+                            │                  overlay/chrome-excluded dark-content safeguard, strict geometry check,
                             │                  sensitive-rect pixel masking before native Rust JPEG encode
                             ├── tree.rs        Multi-window pruning, cross-node OTP/code redaction, IME/System masking,
-                            │                  credential/truncated/window-swap fail-closed detection, byte budgets
+                            │                  enumeration/provenance/credential/truncated/window-swap fail-closed checks
                             ├── safety.rs      Deterministic EN+ID risk rules, full gesture trajectory checks,
                             │                  fail-closed untagged taps, trigger+ancestor+TTL Confirm binding,
-                            │                  live pre-execution re-validation
+                            │                  identity+occlusion TapNode and trajectory-anchored Swipe/Scroll live verification
                             ├── session.rs     Epoch/generation non-blocking HTTP cancel, off-mutex JPEG encode,
-                            │                  bounded static-screen flush, monotonic budgets, deterministic step cap
+                            │                  bounded static-screen flush, monotonic budgets, hard max_steps cap (no Resume bonus)
                             └── brain/gemini_http.rs  rustls(ring)+webpki-roots, strict host guard for x-goog-api-key,
                                                       cancellable DNS/TCP connect, wire functionCall/Response `id` +
                                                       thoughtSignature preservation, strict 10-tool parser
@@ -99,8 +100,8 @@ Android App (dev.agentdroid, Kotlin + Platform XML)
 1. **Explicit Consent & Immediate Revocation:** Nothing is captured or transmitted while idle. Starting a session requires explicit privacy consent and a fresh Android 14 `MediaProjection` grant (default display). Unchecking the consent box immediately triggers session stop. `MainActivity` sets `WindowManager.LayoutParams.FLAG_SECURE` to protect onboarding and API key entry.
 2. **Key & In-Memory State Handling:** API keys are encrypted at rest with Android Keystore AES-256-GCM (`allowBackup="false"`, `fullBackupContent="false"`, empty `dataExtractionRules`), excluded from `savedInstanceState` and Intent extras, and never logged. On `stop()` / `Drop`, Rust explicitly `zeroize`s the `SessionInner` API key, command string, and owned frame pixel buffers and clears session history. **Honest limit:** transient JVM `String` instances (e.g., during key load/FFI handoff) and short-lived Rust serialization buffers remain managed by the JVM garbage collector / allocator until reclaimed or overwritten; AgentDroid does not claim absolute zeroing of all transient heap copies.
 3. **Host-Locked Credential Header:** `x-goog-api-key` is sent **only** over HTTPS (`rustls` + `webpki-roots`) to `https://generativelanguage.googleapis.com` (never in URL queries or third-party hosts).
-4. **Sensitive Screen, Overlay & Field Protection:** Password/OTP/PIN nodes—including cross-node/sibling verification codes—are redacted to `[REDACTED_SENSITIVE]` in the UI tree and masked black in pixel buffers *before* JPEG encoding. Soft keyboards (`TYPE_INPUT_METHOD`), status bar/heads-up notifications (`TYPE_SYSTEM`), and overlays are masked out of JPEG and omitted from the prompt. Credential/autofill/biometric/keyguard overlays, truncated/unverified trees, window switches during capture, and `FLAG_SECURE` content regions (even with bright system chrome) pause fail-closed without calling Gemini. `TypeText` targets only verified live editable non-sensitive fields via `ACTION_SET_TEXT` without clipboard fallback.
-5. **Deterministic High-Risk Gate & Live Pre-Execution Re-Validation:** Controls matching EN/ID payment, send/submit, or destructive keywords (and untagged/ambiguous targets or gesture trajectories crossing risky controls) require local HUD confirmation. Confirmations are single-use, bound to `(session, epoch, snapshot, triggering control identity, risk category, ancestor context, window/display/package, bounds, geometry)`, guarded by a monotonic TTL, and require verifiable HUD display. Every action (normal and confirmed) is re-validated against the live UI tree and display geometry immediately before OS dispatch.
+4. **Sensitive Screen, Overlay & Field Protection:** Password/OTP/PIN nodes—including cross-node/sibling verification codes—are redacted to `[REDACTED_SENSITIVE]` in the UI tree and masked black in pixel buffers *before* JPEG encoding. Soft keyboards (`TYPE_INPUT_METHOD`), status bar/heads-up notifications (`TYPE_SYSTEM`), and overlays are masked out of JPEG and omitted from the prompt. Credential/autofill/biometric/keyguard overlays, failed/partial interactive window enumeration (no unmarked root-only fallback), unverified HUD hide handoff/provenance, truncated trees, window switches during capture, insufficient unmasked app area, and dark/blank application content (evaluated *after* excluding known overlays and system chrome) pause fail-closed without calling Gemini. **Honest limit:** pixel luminance checks are a fail-closed dark/blank content safeguard and cannot by themselves definitively identify or prove Android `FLAG_SECURE` state across all OEM compositors; actual HiOS/Android 14 `FLAG_SECURE` window and tree behavior must be verified on physical hardware. `TypeText` targets only verified live editable non-sensitive fields via `ACTION_SET_TEXT` without clipboard fallback.
+5. **Deterministic High-Risk Gate, Live Pre-Execution Re-Validation & Hard Step Limit:** Controls matching EN/ID payment, send/submit, or destructive keywords (and untagged/ambiguous targets or gesture trajectories crossing risky controls) require local HUD confirmation. Confirmations are single-use, bound to `(session, epoch, snapshot, triggering control identity, risk category, ancestor context, window/display/package, bounds, geometry)`, guarded by a monotonic TTL, and require verifiable HUD display. Every action (normal and confirmed) is re-validated against the live UI tree and display geometry immediately before OS dispatch (`TapNode` resolves bound identity with separate occlusion/replacement checks; `Swipe`/`Scroll` validate origin and trajectory anchors). `max_steps` (default `20`, configurable `1–100`) is a hard per-session limit with zero bonus steps on `Resume`.
 6. **Emergency Stop Semantics:** Tapping **STOP** (HUD, foreground notification, or `MainActivity`) or pressing hardware **Volume Up / Volume Down** immediately flips the per-session generation stop state, shuts down active HTTP sockets, marks the Rust frame store stopped, and blocks subsequent sub-actions and steps. **Honest limit:** once a gesture has already been accepted by Android's OS `AccessibilityService.dispatchGesture()` pipeline, the OS may still finish that in-flight touch stroke even after Stop is triggered; all subsequent actions and steps are aborted.
 
 ---

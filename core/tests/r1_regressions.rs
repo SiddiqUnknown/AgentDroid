@@ -1004,8 +1004,8 @@ fn r1_p1_6_scroll_trajectory_and_typetext_strict_editable() {
     ));
 }
 
-/// P1-8: Step limit pause -> resume grants bounded continuation without Listening<->Paused ping-pong,
-/// then stops terminally once final cap is reached; session duration budget stops cleanly.
+/// P1-8 (updated for R2 hard cap): Reaching `max_steps` terminates cleanly as Stopped without
+/// Listening<->Paused ping-pong or bonus Resume steps; session duration budget stops cleanly.
 #[test]
 fn r1_p1_8_step_limit_resume_without_ping_pong_and_duration_budget() {
     let wait_decision = || {
@@ -1016,16 +1016,14 @@ fn r1_p1_8_step_limit_resume_without_ping_pong_and_duration_budget() {
             thought_signature: None,
         })
     };
-    // max_steps=1 -> step 1 runs, next step pauses at limit, resume grants +5 steps (steps 2..6),
-    // then hitting step 6 terminates cleanly as Stopped (no ping-pong!).
-    let brain = ScriptedBrain::new((0..8).map(|_| wait_decision()).collect());
+    let brain = ScriptedBrain::new((0..4).map(|_| wait_decision()).collect());
     let session = SessionCore::with_provider(
         SessionConfig {
             max_steps: 1,
             ..SessionConfig::default()
         },
         "k".into(),
-        brain,
+        brain.clone(),
     )
     .unwrap();
     session.start("Run bounded steps".into()).unwrap();
@@ -1054,25 +1052,12 @@ fn r1_p1_8_step_limit_resume_without_ping_pong_and_duration_budget() {
         .report(action_id, ActionExecutionResult { success: true, message: "ok".into() })
         .unwrap();
 
-    // Step limit reached -> Paused once
-    let paused = session.step(next_f(), vec![]).unwrap();
-    assert!(matches!(paused, StepOutcome::Paused { .. }));
-
-    // Resume extends budget by 5 steps -> next step executes (NOT Paused ping-pong!)
-    session.resume().unwrap();
-    for step_num in 2..=6 {
-        let StepOutcome::ExecuteAction { action_id, .. } = session.step(next_f(), vec![]).unwrap() else {
-            panic!("expected step {step_num} action after resume");
-        };
-        session
-            .report(action_id, ActionExecutionResult { success: true, message: "ok".into() })
-            .unwrap();
-    }
-
-    // After continuation cap is exhausted -> stops terminally!
+    // Hard step cap reached -> stops terminally (zero bonus steps on Resume!)
     let terminal = session.step(next_f(), vec![]).unwrap();
     assert_eq!(terminal, StepOutcome::Stopped);
     assert_eq!(session.state(), AgentState::Stopped);
+    assert!(session.resume().is_err());
+    assert_eq!(brain.call_count(), 1);
 
     // Session duration monotonic budget test
     let brain2 = ScriptedBrain::new(vec![wait_decision()]);

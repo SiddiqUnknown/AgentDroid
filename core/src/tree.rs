@@ -134,6 +134,8 @@ pub struct UiTreeMeta {
     pub active_package: String,
     pub tree_truncated: bool,
     pub windows_inspected: u32,
+    pub window_enumeration_complete: bool,
+    pub provenance_verified: bool,
     pub protected_window_detected: bool,
     pub protected_window_reason: String,
     pub sensitive_overlay_rects: Vec<UiRect>,
@@ -148,6 +150,8 @@ impl Default for UiTreeMeta {
             active_package: String::new(),
             tree_truncated: false,
             windows_inspected: 1,
+            window_enumeration_complete: true,
+            provenance_verified: true,
             protected_window_detected: false,
             protected_window_reason: String::new(),
             sensitive_overlay_rects: Vec::new(),
@@ -528,13 +532,23 @@ impl UiSnapshot {
             }
         }
 
-        // Detect protected window / credential / autofill / keyguard / truncated / mismatched capture.
+        // Detect protected window / incomplete enumeration / unverified provenance / truncated / swap.
         let mut protected_reason = if meta.protected_window_detected {
             Some(if meta.protected_window_reason.trim().is_empty() {
                 "Protected or sensitive system/credential window active.".to_string()
             } else {
                 meta.protected_window_reason.clone()
             })
+        } else if !meta.window_enumeration_complete || meta.windows_inspected == 0 {
+            Some(
+                "Accessibility interactive window enumeration failed or was partial; pausing fail-closed."
+                    .to_string(),
+            )
+        } else if !meta.provenance_verified {
+            Some(
+                "Frame/window provenance or HUD capture handoff could not be verified; pausing fail-closed."
+                    .to_string(),
+            )
         } else if meta.window_changed_during_capture {
             Some("Active window changed during frame/tree capture; pausing fail-closed.".to_string())
         } else if meta.tree_truncated {
@@ -562,19 +576,21 @@ impl UiSnapshot {
                 continue;
             }
 
-            // Track active application window bounds (largest visible container in active window).
+            // Track active application window bounds as the union of visible nodes in the active app window.
             if node.window_kind == UiWindowKind::Application
                 && (node.window_active
                     || (meta.active_window_id >= 0 && node.window_id == meta.active_window_id)
                     || meta.active_window_id < 0)
             {
-                let replace = match active_window_bounds {
-                    None => true,
-                    Some(prev) => node.bounds.area() > prev.area(),
-                };
-                if replace {
-                    active_window_bounds = Some(node.bounds);
-                }
+                active_window_bounds = Some(match active_window_bounds {
+                    None => node.bounds,
+                    Some(prev) => UiRect {
+                        left: prev.left.min(node.bounds.left),
+                        top: prev.top.min(node.bounds.top),
+                        right: prev.right.max(node.bounds.right),
+                        bottom: prev.bottom.max(node.bounds.bottom),
+                    },
+                });
             }
 
             if is_raw_node_sensitive(node) {
@@ -767,6 +783,27 @@ impl UiSnapshot {
         self.raw_by_index
             .get(&raw_index)
             .and_then(|&pos| self.raw_nodes.get(pos))
+    }
+
+    /// Returns true if `candidate_index` is a strict descendant of `ancestor_index` in the
+    /// same window hierarchy.
+    pub fn is_descendant_of(&self, candidate_index: u32, ancestor_index: u32) -> bool {
+        if candidate_index == ancestor_index {
+            return false;
+        }
+        let mut cur = self.raw_node(candidate_index).and_then(|n| n.parent_index);
+        let mut hops = 0usize;
+        while let Some(pid) = cur {
+            if pid == ancestor_index {
+                return true;
+            }
+            hops += 1;
+            if hops >= 32 {
+                break;
+            }
+            cur = self.raw_node(pid).and_then(|n| n.parent_index);
+        }
+        false
     }
 
     /// Returns all visible raw nodes whose bounds contain (x, y), ordered highest window layer first,

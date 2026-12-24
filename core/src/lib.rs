@@ -61,8 +61,8 @@ impl Session {
         self.core.refresh_snapshot_with_meta(nodes, meta);
     }
 
-    pub fn notify_geometry_changed(&self, reason: String) {
-        self.core.notify_geometry_changed(reason);
+    pub fn notify_geometry_changed(&self, reason: String) -> AgentState {
+        self.core.notify_geometry_changed(reason)
     }
 
     pub fn step(
