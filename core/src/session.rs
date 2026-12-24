@@ -11,7 +11,9 @@ use crate::brain::{
     AgentAction, BrainError, BrainProvider, BrainRequest, CancelSignal, HistoryTurn, RawToolCall,
     ScrollDirection,
 };
-use crate::frame::{self, ContentLuminanceAssessment, FrameGeometry, DEFAULT_JPEG_QUALITY};
+use crate::frame::{
+    self, ContentLuminanceAssessment, FrameDarkKind, FrameGeometry, DEFAULT_JPEG_QUALITY,
+};
 use crate::safety::{
     build_action_target_binding, capture_trajectory_anchors, enforce_allowed_target_package,
     evaluate_action_with_geometry, generate_confirm_id, verify_action_binding_against_live,
@@ -58,6 +60,21 @@ impl Default for SessionConfig {
             max_session_duration_ms: DEFAULT_MAX_SESSION_DURATION_MS,
         }
     }
+}
+
+/// Privacy-safe frame status enum recorded on each `step()` outcome for local diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum StepFrameStatus {
+    None,
+    Ok,
+    EmptyAlpha,
+    WholeDark,
+    InteriorDark,
+    Cropped,
+    InsuffArea,
+    DarkContent,
+    DisplayMismatch,
+    StaleProvenance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -181,6 +198,8 @@ struct SessionInner {
     history: Vec<HistoryTurn>,
     recent_action_keys: Vec<String>,
     last_stop_code: String,
+    last_frame_status: StepFrameStatus,
+    last_pruned_node_count: u32,
 }
 
 impl SessionInner {
@@ -310,6 +329,8 @@ impl SessionCore {
                 history: Vec::new(),
                 recent_action_keys: Vec::new(),
                 last_stop_code: String::new(),
+                last_frame_status: StepFrameStatus::None,
+                last_pruned_node_count: 0,
             }),
         })
     }
@@ -336,6 +357,20 @@ impl SessionCore {
             .unwrap_or_else(|p| p.into_inner())
             .last_stop_code
             .clone()
+    }
+
+    pub fn last_frame_status(&self) -> StepFrameStatus {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_frame_status
+    }
+
+    pub fn last_pruned_node_count(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_pruned_node_count
     }
 
     pub fn set_hud_bounds(&self, bounds: Option<UiRect>) {
@@ -378,6 +413,8 @@ impl SessionCore {
         inner.history.clear();
         inner.recent_action_keys.clear();
         inner.last_stop_code.clear();
+        inner.last_frame_status = StepFrameStatus::None;
+        inner.last_pruned_node_count = 0;
         inner.state = AgentState::Listening;
         frame::register_session_epoch(self.session_id, new_epoch);
         Ok(inner.state.clone())
@@ -568,6 +605,9 @@ impl SessionCore {
                 return Ok(StepOutcome::Stopped);
             }
 
+            inner.last_frame_status = StepFrameStatus::None;
+            inner.last_pruned_node_count = 0;
+
             let Some(frame) = frame::get_session_frame(self.session_id, frame_id) else {
                 return Err(AgentError::FrameNotFound { frame_id });
             };
@@ -577,10 +617,25 @@ impl SessionCore {
                 inner.state = AgentState::Paused;
                 inner.last_frame_hash = None;
                 inner.last_tree_hash = None;
-                return Ok(StepOutcome::Paused {
-                    reason: "STEP:PROT_SECURE_DARK Dark or blank frame detected; pausing fail-closed."
-                        .to_string(),
-                });
+                let (status, reason) = match frame.dark_kind {
+                    FrameDarkKind::EmptyAlpha => (
+                        StepFrameStatus::EmptyAlpha,
+                        "STEP:PROT_EMPTY_FRAME Empty or transparent frame received; pausing fail-closed."
+                            .to_string(),
+                    ),
+                    FrameDarkKind::WholeDark => (
+                        StepFrameStatus::WholeDark,
+                        "STEP:PROT_SECURE_DARK Dark or blank frame detected; pausing fail-closed."
+                            .to_string(),
+                    ),
+                    FrameDarkKind::InteriorDark | FrameDarkKind::None => (
+                        StepFrameStatus::InteriorDark,
+                        "STEP:PROT_SECURE_DARK Dark or blank application content region detected; pausing fail-closed."
+                            .to_string(),
+                    ),
+                };
+                inner.last_frame_status = status;
+                return Ok(StepOutcome::Paused { reason });
             }
 
             let snapshot_id = inner.next_snapshot_id;
@@ -595,6 +650,12 @@ impl SessionCore {
                 inner.hud_bounds,
                 meta,
             );
+            inner.last_pruned_node_count = snapshot.pruned.len().min(u32::MAX as usize) as u32;
+            inner.last_frame_status = if frame.geometry.single_app_cropped {
+                StepFrameStatus::Cropped
+            } else {
+                StepFrameStatus::Ok
+            };
 
             if let Some(ref reason) = snapshot.protected_reason {
                 if reason.starts_with("STEP:PROT_") {
@@ -611,6 +672,7 @@ impl SessionCore {
                 inner.state = AgentState::Paused;
                 inner.last_frame_hash = None;
                 inner.last_tree_hash = None;
+                inner.last_frame_status = StepFrameStatus::Cropped;
                 return Ok(StepOutcome::Paused {
                     reason: "STEP:GEOM_UNVERIFIED Partial or unverified capture geometry; pausing fail-closed."
                         .to_string(),
@@ -622,6 +684,7 @@ impl SessionCore {
                 inner.state = AgentState::Paused;
                 inner.last_frame_hash = None;
                 inner.last_tree_hash = None;
+                inner.last_frame_status = StepFrameStatus::DisplayMismatch;
                 return Ok(StepOutcome::Paused {
                     reason: "STEP:DISP_MISMATCH Active window display does not match captured display; pausing fail-closed."
                         .to_string(),
@@ -635,6 +698,7 @@ impl SessionCore {
                     inner.state = AgentState::Paused;
                     inner.last_frame_hash = None;
                     inner.last_tree_hash = None;
+                    inner.last_frame_status = StepFrameStatus::StaleProvenance;
                     return Ok(StepOutcome::Paused {
                         reason: "STEP:FRAME_STALE Frame generation or timestamp provenance mismatch; pausing fail-closed."
                             .to_string(),
@@ -648,7 +712,7 @@ impl SessionCore {
                 inner.last_frame_hash = None;
                 inner.last_tree_hash = None;
                 return Ok(StepOutcome::Paused {
-                    reason: reason.clone(),
+                    reason: ensure_step_code_prefix(reason.clone()),
                 });
             }
 
@@ -711,15 +775,17 @@ impl SessionCore {
             prepared.hud_bounds,
         );
         if !matches!(lum_assessment, ContentLuminanceAssessment::VisibleContent) {
-            let reason = match lum_assessment {
-                ContentLuminanceAssessment::InsufficientUnmaskedArea { .. } => {
+            let (frame_status, reason) = match lum_assessment {
+                ContentLuminanceAssessment::InsufficientUnmaskedArea { .. } => (
+                    StepFrameStatus::InsuffArea,
                     "STEP:PROT_INSUFF_AREA Insufficient unmasked application area after excluding overlays/chrome; pausing fail-closed."
-                        .to_string()
-                }
-                ContentLuminanceAssessment::DarkOrProtectedContent { .. } => {
+                        .to_string(),
+                ),
+                ContentLuminanceAssessment::DarkOrProtectedContent { .. } => (
+                    StepFrameStatus::DarkContent,
                     "STEP:PROT_SECURE_DARK Application content is dark/blank after excluding overlays/chrome; pausing fail-closed."
-                        .to_string()
-                }
+                        .to_string(),
+                ),
                 ContentLuminanceAssessment::VisibleContent => unreachable!(),
             };
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -730,6 +796,7 @@ impl SessionCore {
                 return Ok(StepOutcome::Stopped);
             }
             inner.state = AgentState::Paused;
+            inner.last_frame_status = frame_status;
             inner.last_frame_hash = None;
             inner.last_tree_hash = None;
             return Ok(StepOutcome::Paused { reason });
@@ -1047,12 +1114,15 @@ impl SessionCore {
                 if inner.step_count >= inner.config.max_steps {
                     let new_epoch = self.cancel.cancel_and_interrupt();
                     inner.epoch = new_epoch;
+                    inner.last_stop_code = "BUDGET_STEPS".to_string();
                     inner.state = AgentState::Stopped;
                     inner.purge_sensitive_state(self.session_id, new_epoch);
                     Ok(StepOutcome::Stopped)
                 } else {
                     inner.state = AgentState::Paused;
-                    Ok(StepOutcome::Paused { reason })
+                    Ok(StepOutcome::Paused {
+                        reason: ensure_step_code_prefix(reason),
+                    })
                 }
             }
             SafetyDecision::RequireConfirmation {
@@ -1121,6 +1191,7 @@ impl SessionCore {
                 if let AgentAction::Done { summary } = resolved_action {
                     let new_epoch = self.cancel.cancel_and_interrupt();
                     inner.epoch = new_epoch;
+                    inner.last_stop_code = "DONE".to_string();
                     inner.state = AgentState::Stopped;
                     inner.purge_sensitive_state(self.session_id, new_epoch);
                     return Ok(StepOutcome::Done { summary });
@@ -1433,6 +1504,14 @@ impl SessionCore {
     pub fn debug_history_len(&self) -> usize {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.history.len()
+    }
+}
+
+fn ensure_step_code_prefix(reason: String) -> String {
+    if reason.trim_start().starts_with("STEP:") {
+        reason
+    } else {
+        "STEP:SENSITIVE_TARGET Target requires manual input.".to_string()
     }
 }
 

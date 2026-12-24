@@ -22,6 +22,7 @@ import dev.agentdroid.uniffi.ConfirmationRequest
 import dev.agentdroid.uniffi.ResolveOutcome
 import dev.agentdroid.uniffi.Session
 import dev.agentdroid.uniffi.SessionConfig
+import dev.agentdroid.uniffi.StepFrameStatus
 import dev.agentdroid.uniffi.StepOutcome
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -129,12 +130,12 @@ class SessionService : Service() {
                 val maxSteps = intent.getIntExtra(EXTRA_MAX_STEPS, KeyStoreVault.loadMaxSteps(this))
 
                 if (resultCode != Activity.RESULT_OK || projectionData == null || command.isEmpty()) {
-                    emitStatus("Cannot start: missing MediaProjection permission or command.")
+                    recordStartFailure(DiagCode.START_FAILED, "Cannot start: missing MediaProjection permission or command.")
                     stopServiceCleanly()
                     return START_NOT_STICKY
                 }
                 if (maxSteps < KeyStoreVault.MIN_MAX_STEPS || maxSteps > KeyStoreVault.MAX_MAX_STEPS) {
-                    emitStatus("Cannot start: invalid max_steps ($maxSteps).")
+                    recordStartFailure(DiagCode.START_FAILED, "Cannot start: invalid max_steps ($maxSteps).")
                     stopServiceCleanly()
                     return START_NOT_STICKY
                 }
@@ -147,8 +148,8 @@ class SessionService : Service() {
                         notif,
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
                     )
-                } catch (e: Exception) {
-                    emitStatus("startForeground failed: ${e.message}")
+                } catch (_: Exception) {
+                    recordStartFailure(DiagCode.START_FAILED, "startForeground failed.")
                     stopServiceCleanly()
                     return START_NOT_STICKY
                 }
@@ -176,7 +177,7 @@ class SessionService : Service() {
         activeControllerRef.getAndSet(null)?.stopAndTeardown()
 
         if (!KeyStoreVault.isConsentGranted(this)) {
-            emitStatus("Explicit privacy consent is required before starting.")
+            recordStartFailure(DiagCode.CONSENT_REVOKED, "Explicit privacy consent is required before starting.")
             stopServiceCleanly()
             return
         }
@@ -186,7 +187,7 @@ class SessionService : Service() {
         } else {
             val loaded = KeyStoreVault.loadApiKey(this)
             if (loaded.isNullOrBlank()) {
-                emitStatus("No Gemini API key stored in Android Keystore.")
+                recordStartFailure(DiagCode.START_FAILED, "No Gemini API key stored in Android Keystore.")
                 stopServiceCleanly()
                 return
             }
@@ -194,7 +195,7 @@ class SessionService : Service() {
         }
 
         if (!AgentAccessibilityService.isConnected()) {
-            emitStatus("Accessibility Service is not enabled.")
+            recordStartFailure(DiagCode.A11Y_DISCONNECTED, "Accessibility Service is not enabled.")
             stopServiceCleanly()
             return
         }
@@ -202,14 +203,14 @@ class SessionService : Service() {
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = try {
             mpm.getMediaProjection(resultCode, projectionData)
-        } catch (e: Exception) {
-            emitStatus("MediaProjection initialization failed: ${e.message}")
+        } catch (_: Exception) {
+            recordStartFailure(DiagCode.PROJ_REVOKED, "MediaProjection initialization failed.")
             stopServiceCleanly()
             return
         }
 
         if (projection == null) {
-            emitStatus("MediaProjection returned null.")
+            recordStartFailure(DiagCode.PROJ_REVOKED, "MediaProjection returned null.")
             stopServiceCleanly()
             return
         }
@@ -228,19 +229,19 @@ class SessionService : Service() {
                 ),
                 apiKey = apiKey,
             )
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             try {
                 projection.stop()
             } catch (_: Exception) {
             }
-            emitStatus("Failed to initialize Rust session: ${e.message}")
+            recordStartFailure(DiagCode.START_FAILED, "Failed to initialize Rust session.")
             stopServiceCleanly()
             return
         }
 
         try {
             rustSession.start(command)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             try {
                 rustSession.stop()
                 rustSession.close()
@@ -250,7 +251,7 @@ class SessionService : Service() {
                 projection.stop()
             } catch (_: Exception) {
             }
-            emitStatus("Failed to start session: ${e.message}")
+            recordStartFailure(DiagCode.START_FAILED, "Failed to start session.")
             stopServiceCleanly()
             return
         }
@@ -296,7 +297,7 @@ class SessionService : Service() {
                 projection.stop()
             } catch (_: Exception) {
             }
-            emitStatus("Failed to display HUD overlay (check overlay permission).")
+            recordStartFailure(DiagCode.HUD_HANDOFF, "Failed to display HUD overlay (check overlay permission).")
             stopServiceCleanly()
             return
         }
@@ -318,7 +319,7 @@ class SessionService : Service() {
 
         try {
             capture.start()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             capture.close()
             overlay.dismiss()
             try {
@@ -326,7 +327,7 @@ class SessionService : Service() {
                 rustSession.close()
             } catch (_: Exception) {
             }
-            emitStatus("Failed to start ScreenCapture: ${e.message}")
+            recordStartFailure(DiagCode.START_FAILED, "Failed to start ScreenCapture.")
             stopServiceCleanly()
             return
         }
@@ -509,6 +510,35 @@ class SessionService : Service() {
         )
     }
 
+    private fun recordStartFailure(code: DiagCode, fallbackMessage: String) {
+        val diag = LocalDiagnostic(DiagPhase.STOP, code)
+        recordEndDiag(this, diag.formatSummaryLine())
+        emitStatus("${diag.formatCompact()} · $fallbackMessage")
+    }
+
+    private fun mapFrameStatus(status: StepFrameStatus): DiagFrameStatus = when (status) {
+        StepFrameStatus.NONE -> DiagFrameStatus.NONE
+        StepFrameStatus.OK -> DiagFrameStatus.OK
+        StepFrameStatus.EMPTY_ALPHA -> DiagFrameStatus.EMPTY_ALPHA
+        StepFrameStatus.WHOLE_DARK -> DiagFrameStatus.WHOLE_DARK
+        StepFrameStatus.INTERIOR_DARK -> DiagFrameStatus.INTERIOR_DARK
+        StepFrameStatus.CROPPED -> DiagFrameStatus.CROPPED
+        StepFrameStatus.INSUFF_AREA -> DiagFrameStatus.INSUFF_AREA
+        StepFrameStatus.DARK_CONTENT -> DiagFrameStatus.DARK_CONTENT
+        StepFrameStatus.DISPLAY_MISMATCH -> DiagFrameStatus.DISP_MISMATCH
+        StepFrameStatus.STALE_PROVENANCE -> DiagFrameStatus.STALE_PROV
+    }
+
+    private fun readCoreStepMetrics(controller: SessionController): Pair<Int?, DiagFrameStatus?> {
+        return try {
+            val count = controller.session.lastPrunedNodeCount().toInt()
+            val status = mapFrameStatus(controller.session.lastFrameStatus())
+            count to status
+        } catch (_: Exception) {
+            null to null
+        }
+    }
+
     private fun mapCoreState(state: AgentState): SessionLoopCoordinator.CoreState = when (state) {
         is AgentState.Listening, is AgentState.Thinking, is AgentState.Acting, is AgentState.Idle ->
             SessionLoopCoordinator.CoreState.LISTENING
@@ -588,11 +618,18 @@ class SessionService : Service() {
                 capturedTree.classification.code,
                 capturedTree.classification.capabilities,
                 capturedTree.classification.counts,
+                nodeCount = capturedTree.nodes.size,
             )
             return SessionLoopCoordinator.StepResult.LocalPaused(diag)
         }
         if (afterObs.code.isProtected) {
-            val diag = LocalDiagnostic(DiagPhase.POST, afterObs.code, afterObs.capabilities, afterObs.counts)
+            val diag = LocalDiagnostic(
+                DiagPhase.POST,
+                afterObs.code,
+                afterObs.capabilities,
+                afterObs.counts,
+                nodeCount = capturedTree.nodes.size,
+            )
             return SessionLoopCoordinator.StepResult.LocalPaused(diag)
         }
 
@@ -603,6 +640,7 @@ class SessionService : Service() {
                 capturedTree.classification.code,
                 capturedTree.classification.capabilities,
                 capturedTree.classification.counts,
+                nodeCount = capturedTree.nodes.size,
             )
             return if (diag.code.isTransientFocus) {
                 SessionLoopCoordinator.StepResult.TransientFocusRetry(diag)
@@ -611,7 +649,13 @@ class SessionService : Service() {
             }
         }
         if (afterObs.code != DiagCode.OK) {
-            val diag = LocalDiagnostic(DiagPhase.POST, afterObs.code, afterObs.capabilities, afterObs.counts)
+            val diag = LocalDiagnostic(
+                DiagPhase.POST,
+                afterObs.code,
+                afterObs.capabilities,
+                afterObs.counts,
+                nodeCount = capturedTree.nodes.size,
+            )
             return if (diag.code.isTransientFocus) {
                 SessionLoopCoordinator.StepResult.TransientFocusRetry(diag)
             } else {
@@ -624,6 +668,7 @@ class SessionService : Service() {
                 DiagCode.TREE_TRUNCATED,
                 afterObs.capabilities,
                 afterObs.counts,
+                nodeCount = capturedTree.nodes.size,
             )
             return SessionLoopCoordinator.StepResult.LocalPaused(diag)
         }
@@ -699,10 +744,13 @@ class SessionService : Service() {
             )
             is StepOutcome.SkipUnchanged -> SessionLoopCoordinator.StepResult.SkipUnchanged
             is StepOutcome.Paused -> {
+                val (nodeCount, frameStatus) = readCoreStepMetrics(controller)
                 val diag = LocalDiagnostic.fromCoreReason(
                     outcome.reason,
                     afterObs.capabilities,
                     afterObs.counts,
+                    nodeCount = nodeCount,
+                    frameStatus = frameStatus,
                 )
                 SessionLoopCoordinator.StepResult.PausedByCore(diag.formatNotification(), diag)
             }
@@ -915,11 +963,23 @@ class SessionService : Service() {
         return when (e) {
             is AgentException.Cancelled -> SessionLoopCoordinator.StepResult.Stopped
             is AgentException.Timeout -> {
-                val diag = LocalDiagnostic(DiagPhase.STEP, DiagCode.MODEL_TIMEOUT)
+                val (nodeCount, frameStatus) = readCoreStepMetrics(controller)
+                val diag = LocalDiagnostic(
+                    DiagPhase.STEP,
+                    DiagCode.MODEL_TIMEOUT,
+                    nodeCount = nodeCount,
+                    frameStatus = frameStatus,
+                )
                 SessionLoopCoordinator.StepResult.PausedByCore(diag.formatNotification(), diag)
             }
             is AgentException.LoopDetected -> {
-                val diag = LocalDiagnostic(DiagPhase.STEP, DiagCode.LOOP_DETECTED)
+                val (nodeCount, frameStatus) = readCoreStepMetrics(controller)
+                val diag = LocalDiagnostic(
+                    DiagPhase.STEP,
+                    DiagCode.LOOP_DETECTED,
+                    nodeCount = nodeCount,
+                    frameStatus = frameStatus,
+                )
                 SessionLoopCoordinator.StepResult.PausedByCore(diag.formatNotification(), diag)
             }
             is AgentException.SafetyBlocked ->

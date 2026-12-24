@@ -160,4 +160,65 @@ class WindowDiagnosticsTest {
         assertFalse(unknown.formatNotification().contains("com.secret.bank"))
         assertFalse(unknown.formatNotification().contains("user-text"))
     }
+
+    @Test
+    fun allRustStepPauseCodesMapOneToOneWithoutStepPausedUnknown() {
+        val rustCodes = listOf(
+            "PROT_CRED",
+            "PROT_SYS_SHADE",
+            "PROT_OTP",
+            "PROT_SECURE_DARK",
+            "PROT_EMPTY_FRAME",
+            "PROT_INSUFF_AREA",
+            "SENSITIVE_TARGET",
+            "SENSITIVE_OVERLAY",
+            "SENSITIVE_GESTURE",
+            "NON_APP_NODE",
+            "SENSITIVE_INPUT",
+            "SENSITIVE_TEXT",
+            "WIN_EMPTY",
+            "WIN_ZERO_APP",
+            "WIN_MULTI_APP",
+            "WIN_NEG_ID",
+            "DISP_MISMATCH",
+            "PKG_EMPTY",
+            "PKG_SELF",
+            "ROOT_NULL",
+            "PRE_POST_MISMATCH",
+            "PROV_UNVERIFIED",
+            "TREE_TRUNCATED",
+            "NO_ACTIVE_NODES",
+            "GEOM_UNVERIFIED",
+            "FRAME_STALE",
+        )
+        val caps = AccessibilityCapabilityBits(retrieveWindows = true, retrieveContent = true)
+        val counts = WindowCategoryCounts(activeApp = 1, overlay = 0, system = 2)
+
+        for (code in rustCodes) {
+            val raw = "STEP:$code com.secret.bank OTP=998877 id/secret_pin password=abc cmd='send 500' AIzaFAKEKEY"
+            val diag = LocalDiagnostic.fromCoreReason(
+                rawReason = raw,
+                capabilities = caps,
+                counts = counts,
+                nodeCount = 14,
+                frameStatus = DiagFrameStatus.OK,
+            )
+            assertEquals("1:1 mapping failed for $code", code, diag.code.name)
+            assertTrue("$code must not collapse to STEP_PAUSED_UNKNOWN", diag.code != DiagCode.STEP_PAUSED_UNKNOWN)
+            val notif = diag.formatNotification()
+            assertTrue(
+                "code and numeric/enum metrics must lead notification: $notif",
+                notif.startsWith("STEP:$code rw=1 rc=1 app=1 ovl=0 sys=2 n=14 frm=OK"),
+            )
+            for (canary in listOf("com.secret.bank", "998877", "secret_pin", "password", "send 500", "AIzaFAKEKEY")) {
+                assertFalse("leak of $canary in $notif", notif.contains(canary))
+            }
+        }
+
+        // Verify terminal stop code mapping including DONE and BUDGET_STEPS.
+        assertEquals(DiagCode.DONE, LocalDiagnostic.fromStopCode("DONE").code)
+        assertEquals(DiagCode.BUDGET_STEPS, LocalDiagnostic.fromStopCode("BUDGET_STEPS").code)
+        assertEquals(DiagCode.BUDGET_DURATION, LocalDiagnostic.fromStopCode("BUDGET_DURATION").code)
+        assertEquals(DiagCode.BUDGET_IDLE, LocalDiagnostic.fromStopCode("BUDGET_IDLE").code)
+    }
 }

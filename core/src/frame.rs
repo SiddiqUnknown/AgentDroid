@@ -135,6 +135,17 @@ impl FrameGeometry {
     }
 }
 
+/// Categorizes why a frame triggered the dark/blank fail-closed pixel guard.
+/// Note: pixel luminance is a fail-closed safeguard and cannot by itself definitively
+/// identify Android `FLAG_SECURE` across all OEM compositors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameDarkKind {
+    None,
+    EmptyAlpha,
+    WholeDark,
+    InteriorDark,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionFrame {
     pub frame_id: u64,
@@ -144,6 +155,7 @@ pub struct SessionFrame {
     pub rgb_pixels: Vec<u8>,
     pub frame_hash: u64,
     pub is_black_or_secure: bool,
+    pub dark_kind: FrameDarkKind,
     pub black_reason: Option<String>,
 }
 
@@ -386,19 +398,29 @@ pub fn ingest_rgba_slice(
             || (interior_non_black.saturating_mul(1000) / interior_total) < 3);
 
     let is_black_or_secure = is_empty_alpha || is_whole_black || is_interior_black;
+    let dark_kind = if is_empty_alpha {
+        FrameDarkKind::EmptyAlpha
+    } else if is_whole_black {
+        FrameDarkKind::WholeDark
+    } else if is_interior_black {
+        FrameDarkKind::InteriorDark
+    } else {
+        FrameDarkKind::None
+    };
     // Note: pixel luminance is a fail-closed dark/blank screen heuristic and does not by itself
     // definitively prove or disprove Android compositor FLAG_SECURE state.
-    let black_reason = if is_empty_alpha {
-        Some("Empty/transparent frame received (capture unavailable or protected)".to_string())
-    } else if is_whole_black {
-        Some("Dark or blank frame detected; pausing fail-closed".to_string())
-    } else if is_interior_black {
-        Some(
+    let black_reason = match dark_kind {
+        FrameDarkKind::EmptyAlpha => {
+            Some("Empty/transparent frame received (capture unavailable or protected)".to_string())
+        }
+        FrameDarkKind::WholeDark => {
+            Some("Dark or blank frame detected; pausing fail-closed".to_string())
+        }
+        FrameDarkKind::InteriorDark => Some(
             "Dark/blank application content region detected alongside visible system chrome; pausing fail-closed"
                 .to_string(),
-        )
-    } else {
-        None
+        ),
+        FrameDarkKind::None => None,
     };
 
     let geometry_reject_reason = validate_capture_geometry(width, height, &meta);
@@ -440,6 +462,7 @@ pub fn ingest_rgba_slice(
         rgb_pixels: rgb,
         frame_hash: hash,
         is_black_or_secure,
+        dark_kind,
         black_reason,
     })
 }

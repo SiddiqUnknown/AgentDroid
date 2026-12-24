@@ -266,14 +266,77 @@ fn sample_segment_points(start_x: i32, start_y: i32, end_x: i32, end_y: i32) -> 
     pts
 }
 
+fn should_expand_descendants(
+    snapshot: &UiSnapshot,
+    node: &RawUiNode,
+    hits: &[&RawUiNode],
+) -> bool {
+    if node.scrollable {
+        return false;
+    }
+    let is_interactive = node.clickable || node.editable;
+    // Do not expand descendants of layout containers wrapping deeper hit nodes (prevents pulling
+    // unrelated siblings like OTP toggles into context), while still checking children of a
+    // tight clickable wrapper or edge-tapped leaf container.
+    !hits.iter().any(|d| {
+        d.index != node.index
+            && snapshot.is_descendant_of(d.index, node.index)
+            && (!is_interactive || d.clickable || d.editable || d.scrollable)
+    })
+}
+
 fn collect_context_for_point<'a>(snapshot: &'a UiSnapshot, x: i32, y: i32) -> Vec<&'a RawUiNode> {
     let hits = snapshot.hit_test_raw(x, y);
     let mut ctx = Vec::new();
     let mut seen = HashSet::new();
-    for hit in hits.into_iter().take(4) {
-        for related in snapshot.related_context_nodes(hit.index, 4, 16) {
-            if seen.insert(related.index) {
-                ctx.push(related);
+    for hit in hits.iter().copied().take(4) {
+        for ancestor in snapshot.ancestor_nodes(hit.index, 4) {
+            if seen.insert(ancestor.index) {
+                ctx.push(ancestor);
+            }
+        }
+        if should_expand_descendants(snapshot, hit, &hits) {
+            for desc in snapshot.related_context_nodes(hit.index, 0, 16) {
+                if seen.insert(desc.index) {
+                    ctx.push(desc);
+                }
+            }
+        }
+    }
+    ctx
+}
+
+fn collect_target_node_context<'a>(
+    snapshot: &'a UiSnapshot,
+    target_index: u32,
+    point: Option<(i32, i32)>,
+    max_ancestors: usize,
+    max_descendants: usize,
+) -> Vec<&'a RawUiNode> {
+    let mut ctx = Vec::new();
+    let mut seen = HashSet::new();
+    let hits = point
+        .map(|(x, y)| snapshot.hit_test_raw(x, y))
+        .unwrap_or_default();
+
+    if let Some(target) = snapshot.raw_node(target_index) {
+        for ancestor in snapshot.ancestor_nodes(target_index, max_ancestors) {
+            if seen.insert(ancestor.index) {
+                ctx.push(ancestor);
+            }
+        }
+        if should_expand_descendants(snapshot, target, &hits) {
+            for desc in snapshot.related_context_nodes(target_index, 0, max_descendants) {
+                if seen.insert(desc.index) {
+                    ctx.push(desc);
+                }
+            }
+        }
+    }
+    if let Some((x, y)) = point {
+        for extra in collect_context_for_point(snapshot, x, y) {
+            if seen.insert(extra.index) {
+                ctx.push(extra);
             }
         }
     }
@@ -293,10 +356,12 @@ fn inspect_nodes_for_sensitivity_or_risk<'a>(
 ) -> (Option<String>, Option<RiskHit<'a>>) {
     for node in nodes {
         if snapshot.is_node_effectively_sensitive(node.index) || is_raw_node_sensitive(node) {
-            return (
-                Some("Target involves a password, OTP, PIN, IME/system overlay, or sensitive credential field. Please enter it manually.".to_string()),
-                None,
-            );
+            let reason = if node.window_kind != UiWindowKind::Application {
+                "STEP:SENSITIVE_OVERLAY Target overlaps a system, IME, or overlay window; pausing for manual input."
+            } else {
+                "STEP:SENSITIVE_TARGET Target involves a password, OTP, PIN, or sensitive credential field; pausing for manual input."
+            };
+            return (Some(reason.to_string()), None);
         }
     }
     for node in nodes {
@@ -650,7 +715,7 @@ fn evaluate_gesture_trajectory(
             }
             if snapshot.is_node_effectively_sensitive(node.index) {
                 return SafetyDecision::PauseForManualInput {
-                    reason: "Gesture trajectory crosses a sensitive credential control.".to_string(),
+                    reason: "STEP:SENSITIVE_GESTURE Gesture trajectory crosses a sensitive credential control.".to_string(),
                 };
             }
             let combined = node_combined_label(node);
@@ -762,16 +827,11 @@ pub fn evaluate_action_with_geometry(
             };
             if primary.window_kind != UiWindowKind::Application {
                 return SafetyDecision::PauseForManualInput {
-                    reason: "Refusing to tap non-application system/IME/overlay node.".to_string(),
+                    reason: "STEP:NON_APP_NODE Refusing to tap non-application system/IME/overlay node.".to_string(),
                 };
             }
 
-            let mut context = snapshot.related_context_nodes(pruned.raw_index, 4, 16);
-            for extra in collect_context_for_point(snapshot, *x, *y) {
-                if !context.iter().any(|n| n.index == extra.index) {
-                    context.push(extra);
-                }
-            }
+            let context = collect_target_node_context(snapshot, pruned.raw_index, Some((*x, *y)), 4, 16);
             let (sens, risk) = inspect_nodes_for_sensitivity_or_risk(snapshot, &context);
             if let Some(reason) = sens {
                 return SafetyDecision::PauseForManualInput { reason };
@@ -917,12 +977,12 @@ pub fn evaluate_action_with_geometry(
         } => {
             if *sensitive_target {
                 return SafetyDecision::PauseForManualInput {
-                    reason: "Blocked typing into a password, OTP, PIN, or sensitive field. Enter manually.".to_string(),
+                    reason: "STEP:SENSITIVE_INPUT Blocked typing into a password, OTP, PIN, or sensitive field.".to_string(),
                 };
             }
             if contains_sensitive_keyword(text) {
                 return SafetyDecision::PauseForManualInput {
-                    reason: "Blocked typing credential-like text automatically. Enter manually.".to_string(),
+                    reason: "STEP:SENSITIVE_TEXT Blocked typing credential-like text automatically.".to_string(),
                 };
             }
             if let (Some(x), Some(y)) = (target_x, target_y) {
@@ -974,7 +1034,7 @@ pub fn evaluate_action_with_geometry(
                             && snapshot.is_node_effectively_sensitive(n.index)
                     }) {
                         return SafetyDecision::PauseForManualInput {
-                            reason: "Sensitive or credential input field detected. Please type manually.".to_string(),
+                            reason: "STEP:SENSITIVE_INPUT Sensitive or credential input field detected.".to_string(),
                         };
                     }
                     return SafetyDecision::Block {
@@ -995,14 +1055,13 @@ pub fn evaluate_action_with_geometry(
                 };
             };
 
-            let mut context = snapshot.related_context_nodes(target.index, 3, 8);
-            if let (Some(x), Some(y)) = (target_x, target_y) {
-                for extra in collect_context_for_point(snapshot, *x, *y) {
-                    if !context.iter().any(|n| n.index == extra.index) {
-                        context.push(extra);
-                    }
-                }
-            }
+            let context = collect_target_node_context(
+                snapshot,
+                target.index,
+                target_x.zip(*target_y),
+                3,
+                8,
+            );
 
             let (sens, _risk) = inspect_nodes_for_sensitivity_or_risk(snapshot, &context);
             if let Some(reason) = sens {
@@ -1347,12 +1406,7 @@ pub fn verify_action_binding_against_live(
         } else if let Some(reason) = check_self_or_hud_coords(*x, *y, live_snapshot) {
             SafetyDecision::Block { reason }
         } else if let Some(bound_live) = find_live_node_by_binding(live_snapshot, binding, false) {
-            let mut ctx = live_snapshot.related_context_nodes(bound_live.index, 4, 16);
-            for extra in collect_context_for_point(live_snapshot, *x, *y) {
-                if !ctx.iter().any(|n| n.index == extra.index) {
-                    ctx.push(extra);
-                }
-            }
+            let ctx = collect_target_node_context(live_snapshot, bound_live.index, Some((*x, *y)), 4, 16);
             let (sens, risk) = inspect_nodes_for_sensitivity_or_risk(live_snapshot, &ctx);
             if let Some(reason) = sens {
                 SafetyDecision::PauseForManualInput { reason }

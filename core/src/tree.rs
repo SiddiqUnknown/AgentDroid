@@ -483,7 +483,9 @@ fn detect_protected_node_reason(node: &RawUiNode, self_package: &str) -> Option<
     let pkg_lower = node.package_name.to_ascii_lowercase();
     for protected_pkg in PROTECTED_PACKAGES_ALWAYS {
         if pkg_lower == *protected_pkg {
-            return Some(format!("Protected credential/biometric window detected ({})", node.package_name));
+            return Some(
+                "STEP:PROT_CRED Protected credential or biometric window detected.".to_string(),
+            );
         }
     }
 
@@ -543,6 +545,10 @@ fn sanitize_meta_protected_reason(raw: &str) -> String {
         (
             "STEP:PROT_SECURE_DARK",
             "STEP:PROT_SECURE_DARK Dark or blank application content detected.",
+        ),
+        (
+            "STEP:PROT_EMPTY_FRAME",
+            "STEP:PROT_EMPTY_FRAME Empty or transparent frame received.",
         ),
         (
             "STEP:PROT_INSUFF_AREA",
@@ -744,7 +750,7 @@ impl UiSnapshot {
                 )
             } else if !meta.provenance_verified {
                 Some(
-                    "STEP:PRE_POST_MISMATCH Frame/window provenance or HUD handoff unverified; pausing fail-closed."
+                    "STEP:PROV_UNVERIFIED Frame/window provenance or HUD handoff unverified; pausing fail-closed."
                         .to_string(),
                 )
             } else if meta.tree_truncated {
@@ -1052,6 +1058,34 @@ impl UiSnapshot {
                 .then_with(|| a.bounds.area().cmp(&b.bounds.area()))
         });
         hits
+    }
+
+    /// Collects the node itself and up to `max_ancestors` parent nodes (never siblings or descendants).
+    pub fn ancestor_nodes(&self, raw_index: u32, max_ancestors: usize) -> Vec<&RawUiNode> {
+        let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        if let Some(node) = self.raw_node(raw_index) {
+            visited.insert(node.index);
+            out.push(node);
+
+            let mut cur_parent = node.parent_index;
+            let mut depth = 0;
+            while let Some(pid) = cur_parent {
+                if depth >= max_ancestors {
+                    break;
+                }
+                if let Some(pnode) = self.raw_node(pid) {
+                    if visited.insert(pnode.index) {
+                        out.push(pnode);
+                    }
+                    cur_parent = pnode.parent_index;
+                } else {
+                    break;
+                }
+                depth += 1;
+            }
+        }
+        out
     }
 
     /// Collects the node itself, up to `max_ancestors` parents, and up to `max_descendants` children/subtree nodes.

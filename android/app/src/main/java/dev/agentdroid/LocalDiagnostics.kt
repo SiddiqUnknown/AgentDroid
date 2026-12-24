@@ -28,14 +28,22 @@ enum class DiagCode(
     PROT_CRED(true, false, "Protected credential/biometric overlay"),
     PROT_SYS_SHADE(true, false, "System notification shade or lockscreen"),
     PROT_SECURE_DARK(true, false, "Dark or blank app content"),
+    PROT_EMPTY_FRAME(true, false, "Empty or transparent frame"),
     PROT_INSUFF_AREA(true, false, "Insufficient unmasked app area"),
     PROT_OTP(true, false, "Protected verification code detected"),
+    SENSITIVE_TARGET(true, false, "Sensitive credential control on target"),
+    SENSITIVE_OVERLAY(true, false, "Sensitive system/IME/overlay control"),
+    SENSITIVE_GESTURE(true, false, "Gesture crosses sensitive control"),
+    NON_APP_NODE(true, false, "Target is non-application node"),
+    SENSITIVE_INPUT(true, false, "Sensitive credential input field"),
+    SENSITIVE_TEXT(true, false, "Blocked credential-like text input"),
 
     // Transient focus-settling (short bounded retry for fresh observation only)
     WIN_ZERO_APP(false, true, "No active app window yet"),
     PKG_SELF(false, true, "AgentDroid window still active"),
     ROOT_NULL(false, true, "Active window root null"),
     PRE_POST_MISMATCH(false, true, "Active window changed during capture"),
+    PROV_UNVERIFIED(false, false, "Frame/window provenance unverified"),
 
     // Healthy / non-retryable failure / lifecycle / stop codes
     OK(false, false, "OK"),
@@ -71,6 +79,7 @@ enum class DiagCode(
     CONSENT_REVOKED(false, false, "Privacy consent revoked"),
     PROJ_REVOKED(false, false, "Screen capture stopped"),
     RESUME_UNAVAIL(false, false, "Session cannot resume"),
+    START_FAILED(false, false, "Session failed to start"),
     SERVICE_DESTROYED(false, false, "Service ended unexpectedly"),
     DONE(false, false, "Session completed"),
     STEP_PAUSED_UNKNOWN(false, false, "Session paused fail-closed"),
@@ -87,11 +96,26 @@ data class WindowCategoryCounts(
     val system: Int,
 )
 
+enum class DiagFrameStatus(val tag: String) {
+    NONE("NONE"),
+    OK("OK"),
+    EMPTY_ALPHA("EMPTY"),
+    WHOLE_DARK("DARK"),
+    INTERIOR_DARK("IDARK"),
+    CROPPED("CROP"),
+    INSUFF_AREA("AREA"),
+    DARK_CONTENT("DCONT"),
+    DISP_MISMATCH("DISP"),
+    STALE_PROV("STALE"),
+}
+
 data class LocalDiagnostic(
     val phase: DiagPhase,
     val code: DiagCode,
     val capabilities: AccessibilityCapabilityBits? = null,
     val counts: WindowCategoryCounts? = null,
+    val nodeCount: Int? = null,
+    val frameStatus: DiagFrameStatus? = null,
 ) {
     /** Compact code token placed at the very start of notifications so shade truncation keeps it. */
     fun formatCompact(): String = buildString {
@@ -111,6 +135,14 @@ data class LocalDiagnostic(
             append(counts.overlay)
             append(" sys=")
             append(counts.system)
+        }
+        if (nodeCount != null) {
+            append(" n=")
+            append(nodeCount)
+        }
+        if (frameStatus != null) {
+            append(" frm=")
+            append(frameStatus.tag)
         }
     }
 
@@ -132,6 +164,8 @@ data class LocalDiagnostic(
             rawReason: String,
             capabilities: AccessibilityCapabilityBits? = null,
             counts: WindowCategoryCounts? = null,
+            nodeCount: Int? = null,
+            frameStatus: DiagFrameStatus? = null,
         ): LocalDiagnostic {
             val trimmed = rawReason.trim()
             val extractedCode: DiagCode = if (trimmed.startsWith("STEP:")) {
@@ -146,6 +180,8 @@ data class LocalDiagnostic(
                 code = extractedCode,
                 capabilities = capabilities,
                 counts = counts,
+                nodeCount = nodeCount,
+                frameStatus = frameStatus,
             )
         }
 
@@ -157,6 +193,7 @@ data class LocalDiagnostic(
                 "BUDGET_STEPS" -> DiagCode.BUDGET_STEPS
                 "BUDGET_DURATION" -> DiagCode.BUDGET_DURATION
                 "BUDGET_IDLE" -> DiagCode.BUDGET_IDLE
+                "DONE" -> DiagCode.DONE
                 "USER_STOP" -> fallback
                 else -> fallback
             }
