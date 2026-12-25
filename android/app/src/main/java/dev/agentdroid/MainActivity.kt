@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
@@ -28,6 +29,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.Executors
 
 open class MainActivity : Activity() {
 
@@ -35,6 +37,13 @@ open class MainActivity : Activity() {
     private lateinit var mainContentRoot: LinearLayout
     private lateinit var modeBadge: TextView
     private lateinit var btnOpenSettings: ImageButton
+
+    private lateinit var updateBannerCard: LinearLayout
+    private lateinit var updateBannerTitle: TextView
+    private lateinit var updateBannerStatus: TextView
+    private lateinit var btnUpdateNow: Button
+    private lateinit var btnUpdateFallbackBrowser: Button
+    private lateinit var btnDismissUpdate: ImageButton
 
     private lateinit var commandCard: LinearLayout
     private lateinit var btnStartLive: Button
@@ -119,6 +128,15 @@ open class MainActivity : Activity() {
     private var currentReadinessState: SetupReadinessState? = null
     private var currentSnapshot: SessionUiSnapshot = SessionUiSnapshot()
 
+    private val updateExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "AgentDroid-Updater").apply { isDaemon = true }
+    }
+    private var detectedUpdate: AvailableUpdate? = null
+    private var updateDismissed: Boolean = false
+    private var updateInProgress: Boolean = false
+    private var pendingInstallAfterUnknownSources: Boolean = false
+    private var updateCheckStarted: Boolean = false
+
     // Internal test hooks (null/false in production) for deterministic Robolectric state rendering.
     internal var readinessSourceOverride: (() -> SetupReadinessInput)? = null
     internal var diagnosticsOverride: Pair<String, String>? = null
@@ -126,6 +144,8 @@ open class MainActivity : Activity() {
     internal var pendingStartOverrideForTest: Boolean = false
     internal var serviceStarterOverride: ((Intent) -> Unit)? = null
     internal var screenCaptureLauncherOverride: ((Intent, Int) -> Unit)? = null
+    internal var availableUpdateOverrideForTest: AvailableUpdate? = null
+    internal var updateCheckDisabledForTest: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -139,6 +159,13 @@ open class MainActivity : Activity() {
         configureModeContent()
         wireControls()
         refreshAllUi()
+        maybeCheckForUpdates()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleInstallResultIntent(intent)
     }
 
     override fun onResume() {
@@ -151,6 +178,10 @@ open class MainActivity : Activity() {
         syncConsentCheckboxQuietly()
         reconcileLocalPendingAttempt()
         applySessionSnapshot(currentUiSnapshot())
+        if (pendingInstallAfterUnknownSources && !updateInProgress && packageManager.canRequestPackageInstalls()) {
+            pendingInstallAfterUnknownSources = false
+            detectedUpdate?.let { startInAppUpdate(it) }
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -169,6 +200,7 @@ open class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        updateExecutor.shutdownNow()
         voiceController?.destroy()
         voiceController = null
         super.onDestroy()
@@ -202,6 +234,13 @@ open class MainActivity : Activity() {
         mainContentRoot = findViewById(R.id.mainContentRoot)
         modeBadge = findViewById(R.id.modeBadge)
         btnOpenSettings = findViewById(R.id.btnOpenSettings)
+
+        updateBannerCard = findViewById(R.id.updateBannerCard)
+        updateBannerTitle = findViewById(R.id.updateBannerTitle)
+        updateBannerStatus = findViewById(R.id.updateBannerStatus)
+        btnUpdateNow = findViewById(R.id.btnUpdateNow)
+        btnUpdateFallbackBrowser = findViewById(R.id.btnUpdateFallbackBrowser)
+        btnDismissUpdate = findViewById(R.id.btnDismissUpdate)
 
         commandCard = findViewById(R.id.commandCard)
         btnStartLive = findViewById(R.id.btnStartLive)
@@ -329,6 +368,20 @@ open class MainActivity : Activity() {
         btnOpenSettingsFromSetup.setOnClickListener { openSettings() }
         btnStartLive.setOnClickListener { startLiveVoiceFromHero() }
         btnVoiceCommand.setOnClickListener { toggleVoiceInput() }
+        btnDismissUpdate.setOnClickListener {
+            updateDismissed = true
+            updateBannerCard.visibility = View.GONE
+        }
+        btnUpdateNow.setOnClickListener {
+            detectedUpdate?.let { startInAppUpdate(it) }
+        }
+        btnUpdateFallbackBrowser.setOnClickListener {
+            val url = detectedUpdate?.releasePageUrl ?: AppUpdater.DEFAULT_RELEASE_PAGE_URL
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            } catch (_: Exception) {
+            }
+        }
 
         val fillExample = View.OnClickListener { v ->
             val text = (v as Button).text?.toString().orEmpty()
@@ -896,6 +949,160 @@ open class MainActivity : Activity() {
 
     private fun openSettings() {
         startActivity(Intent(this, SettingsActivity::class.java))
+    }
+
+    internal fun maybeCheckForUpdates() {
+        val override = availableUpdateOverrideForTest
+        if (override != null) {
+            showUpdateBanner(override)
+            return
+        }
+        if (SessionFactory.IS_OFFLINE_TEST_VARIANT ||
+            readinessSourceOverride != null ||
+            updateCheckDisabledForTest ||
+            updateCheckStarted
+        ) {
+            return
+        }
+        updateCheckStarted = true
+        val installedVersion = AppUpdater.readInstalledVersionName(this)
+        updateExecutor.execute {
+            val found = AppUpdater.checkLatestReleaseSync(installedVersion) ?: return@execute
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && !updateDismissed) {
+                    showUpdateBanner(found)
+                }
+            }
+        }
+    }
+
+    private fun showUpdateBanner(update: AvailableUpdate) {
+        detectedUpdate = update
+        updateDismissed = false
+        updateBannerTitle.text = getString(R.string.update_banner_title, update.tagName)
+        updateBannerStatus.text = getString(R.string.update_banner_subtitle)
+        updateBannerStatus.setTextColor(getColor(R.color.text_secondary))
+        btnUpdateNow.isEnabled = true
+        btnUpdateFallbackBrowser.visibility = View.GONE
+        updateBannerCard.visibility = View.VISIBLE
+    }
+
+    private fun startInAppUpdate(update: AvailableUpdate) {
+        if (updateInProgress) return
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallAfterUnknownSources = true
+            updateBannerStatus.text = getString(R.string.update_need_install_perm)
+            updateBannerStatus.setTextColor(getColor(R.color.status_warn_text))
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName"),
+                    ),
+                )
+            } catch (_: Exception) {
+                btnUpdateFallbackBrowser.visibility = View.VISIBLE
+            }
+            return
+        }
+
+        updateInProgress = true
+        btnUpdateNow.isEnabled = false
+        btnUpdateFallbackBrowser.visibility = View.GONE
+        updateBannerStatus.text = getString(R.string.update_downloading, update.tagName, 0)
+        updateBannerStatus.setTextColor(getColor(R.color.text_secondary))
+
+        updateExecutor.execute {
+            AppUpdater.downloadAndCommitInstall(applicationContext, update) { state ->
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    when (state) {
+                        is UpdateInstallState.Downloading -> {
+                            updateBannerStatus.text = getString(R.string.update_downloading, update.tagName, state.percent)
+                            updateBannerStatus.setTextColor(getColor(R.color.text_secondary))
+                        }
+                        is UpdateInstallState.Verifying -> {
+                            updateBannerStatus.text = getString(R.string.update_verifying, update.tagName)
+                            updateBannerStatus.setTextColor(getColor(R.color.text_secondary))
+                        }
+                        is UpdateInstallState.Installing -> {
+                            updateBannerStatus.text = getString(R.string.update_installing)
+                            updateBannerStatus.setTextColor(getColor(R.color.status_ready_text))
+                        }
+                        is UpdateInstallState.NeedsUnknownSourcesPermission -> {
+                            updateInProgress = false
+                            pendingInstallAfterUnknownSources = true
+                            btnUpdateNow.isEnabled = true
+                            updateBannerStatus.text = getString(R.string.update_need_install_perm)
+                            updateBannerStatus.setTextColor(getColor(R.color.status_warn_text))
+                        }
+                        is UpdateInstallState.Failed -> {
+                            updateInProgress = false
+                            btnUpdateNow.isEnabled = true
+                            updateBannerStatus.text = state.message
+                            updateBannerStatus.setTextColor(getColor(R.color.status_danger_text))
+                            btnUpdateFallbackBrowser.visibility = View.VISIBLE
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleInstallResultIntent(intent: Intent?) {
+        if (intent?.action != AppUpdater.ACTION_INSTALL_UPDATE_RESULT) return
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirmIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                }
+                if (confirmIntent != null) {
+                    try {
+                        startActivity(confirmIntent)
+                    } catch (_: Exception) {
+                        updateInProgress = false
+                        btnUpdateNow.isEnabled = true
+                        updateBannerStatus.text = getString(R.string.update_failed_generic)
+                        updateBannerStatus.setTextColor(getColor(R.color.status_danger_text))
+                        btnUpdateFallbackBrowser.visibility = View.VISIBLE
+                    }
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> {
+                updateInProgress = false
+                updateBannerCard.visibility = View.GONE
+                Toast.makeText(this, getString(R.string.update_success_toast), Toast.LENGTH_LONG).show()
+            }
+            PackageInstaller.STATUS_FAILURE_ABORTED -> {
+                updateInProgress = false
+                btnUpdateNow.isEnabled = true
+                updateBannerStatus.text = getString(R.string.update_aborted)
+                updateBannerStatus.setTextColor(getColor(R.color.status_warn_text))
+                updateBannerCard.visibility = View.VISIBLE
+            }
+            PackageInstaller.STATUS_FAILURE_CONFLICT,
+            PackageInstaller.STATUS_FAILURE_INCOMPATIBLE,
+            -> {
+                updateInProgress = false
+                btnUpdateNow.isEnabled = true
+                updateBannerStatus.text = getString(R.string.update_install_conflict)
+                updateBannerStatus.setTextColor(getColor(R.color.status_danger_text))
+                btnUpdateFallbackBrowser.visibility = View.VISIBLE
+                updateBannerCard.visibility = View.VISIBLE
+            }
+            else -> {
+                updateInProgress = false
+                btnUpdateNow.isEnabled = true
+                updateBannerStatus.text = getString(R.string.update_failed_generic)
+                updateBannerStatus.setTextColor(getColor(R.color.status_danger_text))
+                btnUpdateFallbackBrowser.visibility = View.VISIBLE
+                updateBannerCard.visibility = View.VISIBLE
+            }
+        }
     }
 
     private fun openAccessibilitySettings() {

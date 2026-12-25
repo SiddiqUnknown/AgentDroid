@@ -475,9 +475,17 @@ open class SessionService : Service() {
                     stopController(it, LocalDiagnostic(DiagPhase.STOP, DiagCode.PROJ_REVOKED))
                 }
             },
-            onGeometryChanged = { reason, _ ->
+            onGeometryChanged = { reason, ready ->
                 controllerHolder.get()?.let { c ->
-                    if (isCurrent(c)) c.coordinator.onGeometryOrVisibilityChanged(reason)
+                    if (isCurrent(c)) {
+                        val live = c.liveController
+                        if (live != null) {
+                            live.onDisplayGeometryChanged(reason, ready)
+                        } else {
+                            c.hud.onDisplayGeometryChanged()
+                            c.coordinator.onGeometryOrVisibilityChanged(reason)
+                        }
+                    }
                 }
             },
         )

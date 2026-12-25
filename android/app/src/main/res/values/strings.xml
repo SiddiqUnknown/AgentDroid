@@ -83,7 +83,7 @@
 
     <string name="item_key_title">Kunci API &amp; Model Gemini</string>
     <string name="status_key_saved">Tersimpan terenkripsi · •••••••• (%1$s · maks %2$d langkah)</string>
-    <string name="status_key_missing">Belum tersimpan (wajib untuk mode Gemini HTTP)</string>
+    <string name="status_key_missing">Belum tersimpan (wajib untuk mode Gemini)</string>
     <string name="status_key_offline">Mode offline (tanpa kunci API &amp; tanpa izin internet · maks %1$d langkah)</string>
 
     <string name="mediaprojection_note">Tangkapan layar (MediaProjection): Android 14 meminta izin baru setiap kali sesi dimulai. Pilih Seluruh layar (Entire screen) agar koordinat akurat.</string>
@@ -215,9 +215,9 @@
     <string name="live_model_default">gemini-live-1 (Rekomendasi · Default)</string>
     <string name="live_model_alt">gemini-4-live (Alternatif Live)</string>
     <string name="label_live_thinking">Tingkat berpikir Gemini Live</string>
-    <string name="live_thinking_minimal">Cepat (MINIMAL) — respons paling instan</string>
-    <string name="live_thinking_low">Seimbang (LOW) — rekomendasi default</string>
-    <string name="live_thinking_medium">Pintar (MEDIUM) — rencana multi-langkah</string>
+    <string name="live_thinking_minimal">Cepat (MINIMAL) — rekomendasi default, respons instan</string>
+    <string name="live_thinking_low">Seimbang (LOW) — mikir sebentar sebelum aksi</string>
+    <string name="live_thinking_medium">Pintar (MEDIUM) — rencana multi-langkah (lebih lambat)</string>
     <string name="label_live_learning_toggle">Izinkan AI belajar kebiasaan &amp; playbook secara lokal (terenkripsi Keystore, tanpa password/OTP)</string>
     <string name="label_live_game_mode_toggle">Mode Game / Grid Koordinat — gambar grid (x, y) &amp; refresh lebih cepat tanpa kedip HUD</string>
     <string name="label_memory_summary_heading">Memori tersimpan (terenkripsi di perangkat)</string>
@@ -257,4 +257,24 @@
     <string name="hud_confirm_local_note">Hanya ketukan lokal Anda pada tombol Konfirmasi yang mengizinkan tindakan ini. Kedaluwarsa otomatis jika layar berubah.</string>
     <string name="hud_btn_cancel">Batal</string>
     <string name="hud_btn_confirm">Konfirmasi</string>
+
+    <!-- In-app GitHub updater -->
+    <string name="update_banner_title">Versi baru tersedia (%1$s)</string>
+    <string name="update_banner_subtitle">Pasang langsung di aplikasi tanpa hapus data atau izin.</string>
+    <string name="btn_update_now">Perbarui</string>
+    <string name="btn_update_open_github">Buka GitHub</string>
+    <string name="cd_dismiss_update">Tutup info pembaruan</string>
+    <string name="update_downloading">Mengunduh %1$s... %2$d%%</string>
+    <string name="update_verifying">Memverifikasi paket %1$s...</string>
+    <string name="update_installing">Membuka pemasang sistem...</string>
+    <string name="update_need_install_perm">Izinkan pasang aplikasi dari AgentDroid sekali saja, lalu kembali.</string>
+    <string name="update_success_toast">AgentDroid berhasil diperbarui.</string>
+    <string name="update_aborted">Pembaruan dibatalkan. Ketuk Perbarui untuk coba lagi.</string>
+    <string name="update_install_conflict">Tanda tangan paket berbeda dari versi lama. Unduh dari GitHub jika perlu.</string>
+    <string name="update_failed_generic">Gagal mengunduh atau memasang pembaruan.</string>
+    <string name="settings_update_card_title">Pembaruan aplikasi</string>
+    <string name="settings_version_label">Versi terpasang: v%1$s</string>
+    <string name="btn_check_update">Periksa pembaruan</string>
+    <string name="update_checking">Memeriksa pembaruan di GitHub...</string>
+    <string name="update_up_to_date">Sudah versi terbaru (v%1$s).</string>
 </resources>

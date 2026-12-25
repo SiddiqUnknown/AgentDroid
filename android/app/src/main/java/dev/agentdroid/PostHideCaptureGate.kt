@@ -219,4 +219,104 @@ class PostHideCaptureGate<T : PostHideCaptureGate.FrameBuffer>(
             driver.restoreHudAfterCapture()
         }
     }
+
+    /**
+     * Fast path for continuous no-hide game/landscape capture: reuses the existing ImageReader
+     * without recreating it or blinking the HUD. Drains queued buffers to ingest ONLY the newest
+     * frame whose timestamp exceeds `lastDeliveredTimestampNs`.
+     */
+    fun captureLatestWithoutHide(fastWaitMs: Long = 180L): CaptureOutcome {
+        if (driver.isStopped()) {
+            return CaptureOutcome.HandoffFailed("Capture stopped")
+        }
+
+        val expectedToken: Long
+        val initialSignal: Long
+        synchronized(captureLock) {
+            if (driver.isStopped()) {
+                return CaptureOutcome.HandoffFailed("Capture stopped")
+            }
+            val reader = driver.currentReaderLocked()
+                ?: return CaptureOutcome.HandoffFailed("No active capture reader")
+            expectedToken = reader.token
+            initialSignal = synchronized(signalLock) { activeReaderSignalCount }
+            val immediate = drainAndIngestNewestLocked(reader)
+            if (immediate != null) return immediate
+        }
+
+        val deadlineMs = clockMs() + fastWaitMs.coerceAtLeast(0L)
+        synchronized(signalLock) {
+            while (!driver.isStopped() &&
+                activeReaderToken == expectedToken &&
+                activeReaderSignalCount <= initialSignal
+            ) {
+                val remainingMs = deadlineMs - clockMs()
+                if (remainingMs <= 0L) break
+                try {
+                    signalLock.wait(remainingMs.coerceAtMost(waitSliceMs))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return CaptureOutcome.HandoffFailed("Interrupted awaiting fast frame")
+                }
+            }
+        }
+
+        if (driver.isStopped()) {
+            return CaptureOutcome.HandoffFailed("Capture stopped before fast frame acquire")
+        }
+        synchronized(captureLock) {
+            if (driver.isStopped()) {
+                return CaptureOutcome.HandoffFailed("Capture closed before fast frame acquire")
+            }
+            val reader = driver.currentReaderLocked()
+            if (reader == null || reader.token != expectedToken || activeReaderToken != expectedToken) {
+                return CaptureOutcome.HandoffFailed("Capture reader replaced during fast wait")
+            }
+            return drainAndIngestNewestLocked(reader) ?: CaptureOutcome.NoFrameYet
+        }
+    }
+
+    private fun drainAndIngestNewestLocked(reader: ReaderHandle<T>): CaptureOutcome? {
+        var newest: T? = null
+        var newestTs = lastDeliveredTimestampNs
+        while (true) {
+            val frame = reader.acquireNext() ?: break
+            val ts = frame.timestampNs
+            if (ts > 0L && ts > newestTs) {
+                try {
+                    newest?.close()
+                } catch (_: Exception) {
+                }
+                newest = frame
+                newestTs = ts
+            } else {
+                try {
+                    frame.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        val selected = newest ?: return null
+        return try {
+            val nextGen = deliveredGeneration + 1L
+            val frameId = driver.ingestLocked(selected, nextGen, newestTs)
+            if (frameId > 0L) {
+                lastDeliveredTimestampNs = newestTs
+                deliveredGeneration = nextGen
+                CaptureOutcome.Captured(
+                    frameId = frameId,
+                    frameTimestampNs = newestTs,
+                    frameGeneration = nextGen,
+                    hudHideVerified = false,
+                )
+            } else {
+                CaptureOutcome.HandoffFailed("Native frame ingest rejected fast frame (gen=$nextGen)")
+            }
+        } finally {
+            try {
+                selected.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
 }

@@ -2,9 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Diagnostic offline variant MUST NOT request or hold INTERNET permission. -->
+    <!-- Diagnostic offline variant MUST NOT request or hold INTERNET or install permissions. -->
     <uses-permission
         android:name="android.permission.INTERNET"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.REQUEST_INSTALL_PACKAGES"
         tools:node="remove" />
 
     <application

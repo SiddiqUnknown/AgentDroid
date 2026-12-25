@@ -3,14 +3,18 @@ package dev.agentdroid
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.view.Choreographer
+import android.view.Display
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
@@ -43,6 +47,7 @@ class Hud(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
 
     private var rootView: View? = null
     private var pillView: LinearLayout? = null
@@ -60,8 +65,12 @@ class Hud(
     private var confirmBtn: Button? = null
     private var cancelBtn: Button? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-    private var pillUserX: Int = 0
-    private var pillUserY: Int = 0
+    private var pillPortraitX: Int = 0
+    private var pillPortraitY: Int = 0
+    private var pillLandscapeX: Int = 0
+    private var pillLandscapeY: Int = 0
+    private var hasLandscapeDragPos: Boolean = false
+    private var isLandscapeLayout: Boolean = false
 
     @Volatile
     private var dismissed = false
@@ -146,7 +155,11 @@ class Hud(
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val dx = (event.rawX - downRawX).toInt()
-                        val dy = (downRawY - event.rawY).toInt()
+                        val dy = if (isLandscapeLayout) {
+                            (event.rawY - downRawY).toInt()
+                        } else {
+                            (downRawY - event.rawY).toInt()
+                        }
                         if (!dragging && (abs(dx) > dragSlopPx || abs(dy) > dragSlopPx)) {
                             dragging = true
                         }
@@ -154,11 +167,22 @@ class Hud(
                             val (safeW, safeH, topInset, bottomInset) = readSafeViewportInsets()
                             val edgePad = (8f * density).toInt()
                             val halfMaxX = ((safeW - rView.width) / 2 - edgePad).coerceAtLeast(0)
-                            val maxY = (safeH - rView.height - topInset - edgePad).coerceAtLeast(bottomInset + edgePad)
+                            val minY = if (isLandscapeLayout) topInset + edgePad else bottomInset + edgePad
+                            val maxY = if (isLandscapeLayout) {
+                                (safeH - rView.height - bottomInset - edgePad).coerceAtLeast(minY)
+                            } else {
+                                (safeH - rView.height - topInset - edgePad).coerceAtLeast(minY)
+                            }
                             lp.x = (downParamX + dx).coerceIn(-halfMaxX, halfMaxX)
-                            lp.y = (downParamY + dy).coerceIn(bottomInset + edgePad, maxY)
-                            pillUserX = lp.x
-                            pillUserY = lp.y
+                            lp.y = (downParamY + dy).coerceIn(minY, maxY)
+                            if (isLandscapeLayout) {
+                                pillLandscapeX = lp.x
+                                pillLandscapeY = lp.y
+                                hasLandscapeDragPos = true
+                            } else {
+                                pillPortraitX = lp.x
+                                pillPortraitY = lp.y
+                            }
                             try {
                                 windowManager.updateViewLayout(rView, lp)
                             } catch (_: Exception) {
@@ -203,10 +227,30 @@ class Hud(
                 onConfirmationDecision(cid, false)
             }
 
-            val (_, _, _, bottomInset) = readSafeViewportInsets()
-            val defaultBottomOffset = bottomInset + (72f * density).toInt()
-            pillUserX = 0
-            pillUserY = defaultBottomOffset
+            val insets = readSafeViewportInsets()
+            val defaultBottomOffset = insets.bottomInset + (72f * density).toInt()
+            val defaultPillW = context.resources.getDimensionPixelSize(R.dimen.hud_pill_width)
+            val placement = computePillPlacement(
+                safeWidth = insets.safeWidth,
+                safeHeight = insets.safeHeight,
+                topInset = insets.topInset,
+                bottomInset = insets.bottomInset,
+                defaultPillWidthPx = defaultPillW,
+                pillHeightPx = (52f * density).toInt(),
+                edgePadPx = (8f * density).toInt(),
+                defaultPortraitBottomOffsetPx = defaultBottomOffset,
+                savedPortraitX = 0,
+                savedPortraitY = defaultBottomOffset,
+                hasSavedLandscape = false,
+                savedLandscapeX = 0,
+                savedLandscapeY = 0,
+            )
+            isLandscapeLayout = placement.isLandscape
+            if (!placement.isLandscape) {
+                pillPortraitX = placement.x
+                pillPortraitY = placement.y
+            }
+            pView.layoutParams = pView.layoutParams.apply { width = placement.pillWidthPx }
 
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -216,9 +260,13 @@ class Hud(
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT,
             ).apply {
-                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                x = pillUserX
-                y = pillUserY
+                gravity = placement.gravity
+                x = placement.x
+                y = placement.y
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
 
             view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -501,23 +549,52 @@ class Hud(
     )
 
     private fun readSafeViewportInsets(): SafeViewportInsets {
+        val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY)
+        val rotDeg = when (display?.rotation ?: Surface.ROTATION_0) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val realDm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        display?.getRealMetrics(realDm)
+        val mode = display?.mode
+        val (liveW, liveH) = ScreenCapture.resolveRotatedDimensions(
+            rawWidth = realDm.widthPixels,
+            rawHeight = realDm.heightPixels,
+            physicalWidth = mode?.physicalWidth ?: 0,
+            physicalHeight = mode?.physicalHeight ?: 0,
+            rotationDegrees = rotDeg,
+        )
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val metrics = windowManager.currentWindowMetrics
             val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
                 WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
             )
             val ime = metrics.windowInsets.getInsets(WindowInsets.Type.ime())
-            val bottom = maxOf(insets.bottom, ime.bottom)
-            val safeW = (metrics.bounds.width() - insets.left - insets.right).coerceAtLeast(1)
-            val safeH = (metrics.bounds.height() - insets.top - bottom).coerceAtLeast(1)
-            SafeViewportInsets(safeW, safeH, insets.top, bottom)
+            val boundsW = metrics.bounds.width()
+            val boundsH = metrics.bounds.height()
+            val staleBounds = liveW > 0 && liveH > 0 &&
+                boundsW != boundsH && liveW != liveH && (boundsW > boundsH) != (liveW > liveH)
+            val dispW = if (staleBounds) liveW else boundsW
+            val dispH = if (staleBounds) liveH else boundsH
+            val topIn = if (staleBounds) insets.left.coerceAtLeast(insets.top).coerceAtMost((dispH / 10).coerceAtLeast(1)) else insets.top
+            val botIn = if (staleBounds) 0 else maxOf(insets.bottom, ime.bottom)
+            val sideL = if (staleBounds) 0 else insets.left
+            val sideR = if (staleBounds) 0 else insets.right
+            val safeW = (dispW - sideL - sideR).coerceAtLeast(1)
+            val safeH = (dispH - topIn - botIn).coerceAtLeast(1)
+            SafeViewportInsets(safeW, safeH, topIn, botIn)
         } else {
             val dm = context.resources.displayMetrics
+            val w = if (liveW > 0) liveW else dm.widthPixels
+            val h = if (liveH > 0) liveH else dm.heightPixels
             val fallbackTop = (24f * dm.density).toInt()
-            val fallbackBottom = (48f * dm.density).toInt()
+            val fallbackBottom = if (w > h) 0 else (48f * dm.density).toInt()
             SafeViewportInsets(
-                dm.widthPixels.coerceAtLeast(1),
-                (dm.heightPixels - fallbackTop).coerceAtLeast(1),
+                w.coerceAtLeast(1),
+                (h - fallbackTop).coerceAtLeast(1),
                 fallbackTop,
                 fallbackBottom,
             )
@@ -529,24 +606,60 @@ class Hud(
         return Triple(v.safeWidth, v.safeHeight, v.topInset)
     }
 
+    private fun applyPillLayoutForCurrentOrientationLocked() {
+        val root = rootView ?: return
+        val pill = pillView ?: return
+        val lp = layoutParams ?: return
+        if (!root.isAttachedToWindow) return
+
+        val density = context.resources.displayMetrics.density
+        val insets = readSafeViewportInsets()
+        val defaultPillW = context.resources.getDimensionPixelSize(R.dimen.hud_pill_width)
+        val defaultBottomOffset = insets.bottomInset + (72f * density).toInt()
+        val pillH = if (pill.height > 0) pill.height else (52f * density).toInt()
+        val placement = computePillPlacement(
+            safeWidth = insets.safeWidth,
+            safeHeight = insets.safeHeight,
+            topInset = insets.topInset,
+            bottomInset = insets.bottomInset,
+            defaultPillWidthPx = defaultPillW,
+            pillHeightPx = pillH,
+            edgePadPx = (8f * density).toInt(),
+            defaultPortraitBottomOffsetPx = defaultBottomOffset,
+            savedPortraitX = pillPortraitX,
+            savedPortraitY = pillPortraitY,
+            hasSavedLandscape = hasLandscapeDragPos,
+            savedLandscapeX = pillLandscapeX,
+            savedLandscapeY = pillLandscapeY,
+        )
+        isLandscapeLayout = placement.isLandscape
+        pill.layoutParams = pill.layoutParams.apply { width = placement.pillWidthPx }
+        lp.gravity = placement.gravity
+        lp.x = placement.x
+        lp.y = placement.y
+        try {
+            windowManager.updateViewLayout(root, lp)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun onDisplayGeometryChanged() {
+        runOnMain {
+            if (dismissed) return@runOnMain
+            if (activeConfirmId != null) {
+                activeConfirmId = null
+                confirmCard?.visibility = View.GONE
+            }
+            applyPillLayoutForCurrentOrientationLocked()
+            rootView?.post { updateBoundsLocked() }
+        }
+    }
+
     fun hideConfirmation() {
         runOnMain {
             activeConfirmId = null
             confirmCard?.visibility = View.GONE
-            val root = rootView
-            val pill = pillView
-            val lp = layoutParams
-            if (root != null && lp != null && root.isAttachedToWindow) {
-                val pillW = context.resources.getDimensionPixelSize(R.dimen.hud_pill_width)
-                pill?.layoutParams = pill?.layoutParams?.apply { width = pillW }
-                lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                lp.x = pillUserX
-                lp.y = pillUserY
-                try {
-                    windowManager.updateViewLayout(root, lp)
-                } catch (_: Exception) {
-                }
-            }
+            applyPillLayoutForCurrentOrientationLocked()
             rootView?.post { updateBoundsLocked() }
         }
     }
@@ -721,6 +834,62 @@ class Hud(
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             false
+        }
+    }
+
+    internal data class PillPlacement(
+        val gravity: Int,
+        val x: Int,
+        val y: Int,
+        val pillWidthPx: Int,
+        val isLandscape: Boolean,
+    )
+
+    companion object {
+        internal fun computePillPlacement(
+            safeWidth: Int,
+            safeHeight: Int,
+            topInset: Int,
+            bottomInset: Int,
+            defaultPillWidthPx: Int,
+            pillHeightPx: Int,
+            edgePadPx: Int,
+            defaultPortraitBottomOffsetPx: Int,
+            savedPortraitX: Int,
+            savedPortraitY: Int,
+            hasSavedLandscape: Boolean,
+            savedLandscapeX: Int,
+            savedLandscapeY: Int,
+        ): PillPlacement {
+            val w = safeWidth.coerceAtLeast(1)
+            val h = safeHeight.coerceAtLeast(1)
+            val isLandscape = w > h
+            val pillW = minOf(defaultPillWidthPx.coerceAtLeast(1), (w - edgePadPx * 2).coerceAtLeast(1))
+            val halfMaxX = ((w - pillW) / 2 - edgePadPx).coerceAtLeast(0)
+            return if (isLandscape) {
+                val minY = (topInset + edgePadPx).coerceAtLeast(0)
+                val maxY = (h - pillHeightPx - bottomInset - edgePadPx).coerceAtLeast(minY)
+                val targetX = if (hasSavedLandscape) savedLandscapeX else 0
+                val targetY = if (hasSavedLandscape) savedLandscapeY else minY
+                PillPlacement(
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+                    x = targetX.coerceIn(-halfMaxX, halfMaxX),
+                    y = targetY.coerceIn(minY, maxY),
+                    pillWidthPx = pillW,
+                    isLandscape = true,
+                )
+            } else {
+                val minY = (bottomInset + edgePadPx).coerceAtLeast(0)
+                val maxY = (h - pillHeightPx - topInset - edgePadPx).coerceAtLeast(minY)
+                val targetY = savedPortraitY.takeIf { it > 0 } ?: defaultPortraitBottomOffsetPx
+                PillPlacement(
+                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+                    x = savedPortraitX.coerceIn(-halfMaxX, halfMaxX),
+                    y = targetY.coerceIn(minY, maxY),
+                    pillWidthPx = pillW,
+                    isLandscape = false,
+                )
+            }
         }
     }
 }

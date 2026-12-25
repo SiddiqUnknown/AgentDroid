@@ -316,6 +316,44 @@ class CaptureFreshnessTest {
         assertEquals(3L, h.restoreCalls.get())
     }
 
+    @Test
+    fun fastLatestWithoutHideGrabsNewestFrameClosesStaleAndSkipsDuplicate() {
+        val h = Harness(timeoutMs = 80L)
+        val initialReader = h.installInitialReader(FakeFrame(100L), FakeFrame(300L), FakeFrame(200L))
+
+        val out1 = h.gate.captureLatestWithoutHide(fastWaitMs = 50L)
+        assertTrue("Expected Captured, got $out1", out1 is CaptureOutcome.Captured)
+        val cap1 = out1 as CaptureOutcome.Captured
+        assertEquals(300L, cap1.frameTimestampNs)
+        assertEquals(1L, cap1.frameGeneration)
+        assertEquals(false, cap1.hudHideVerified)
+        assertEquals(0L, h.hideCalls.get())
+        assertEquals(1, h.ingestedFrames.size)
+
+        // Duplicate/older timestamps return NoFrameYet without ingesting.
+        initialReader.enqueue(FakeFrame(250L))
+        initialReader.enqueue(FakeFrame(300L))
+        h.gate.onImageAvailable(initialReader.token)
+        val out2 = h.gate.captureLatestWithoutHide(fastWaitMs = 40L)
+        assertTrue("Expected NoFrameYet for stale/duplicate fast frames, got $out2", out2 is CaptureOutcome.NoFrameYet)
+        assertEquals(1, h.ingestedFrames.size)
+    }
+
+    @Test
+    fun resolveRotatedDimensionsFixesStalePortraitBoundsAndRespectsTablets() {
+        // Portrait-natural phone rotated 90 deg but WindowMetrics still reported portrait 1080x2460.
+        assertEquals(2460 to 1080, ScreenCapture.resolveRotatedDimensions(1080, 2460, 1080, 2460, 90))
+        assertEquals(2460 to 1080, ScreenCapture.resolveRotatedDimensions(1080, 2460, 1080, 2460, 270))
+        // Already-rotated landscape metrics stay untouched.
+        assertEquals(2460 to 1080, ScreenCapture.resolveRotatedDimensions(2460, 1080, 1080, 2460, 90))
+        // Portrait 0/180 stays portrait; stale landscape flips back to portrait.
+        assertEquals(1080 to 2460, ScreenCapture.resolveRotatedDimensions(1080, 2460, 1080, 2460, 0))
+        assertEquals(1080 to 2460, ScreenCapture.resolveRotatedDimensions(2460, 1080, 1080, 2460, 180))
+        // Landscape-natural tablet (2560x1600): rot=0 is landscape, rot=90 is portrait.
+        assertEquals(2560 to 1600, ScreenCapture.resolveRotatedDimensions(2560, 1600, 2560, 1600, 0))
+        assertEquals(1600 to 2560, ScreenCapture.resolveRotatedDimensions(2560, 1600, 2560, 1600, 90))
+    }
+
     companion object {
         @Volatile
         private var lockRef: Any? = null

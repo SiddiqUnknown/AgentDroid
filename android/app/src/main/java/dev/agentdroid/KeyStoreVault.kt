@@ -38,7 +38,7 @@ object KeyStoreVault {
     const val THINKING_MINIMAL = "MINIMAL"
     const val THINKING_LOW = "LOW"
     const val THINKING_MEDIUM = "MEDIUM"
-    const val DEFAULT_LIVE_THINKING_LEVEL = THINKING_LOW
+    const val DEFAULT_LIVE_THINKING_LEVEL = THINKING_MINIMAL
 
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }

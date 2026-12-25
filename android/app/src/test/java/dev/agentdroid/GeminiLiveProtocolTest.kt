@@ -29,7 +29,7 @@ class GeminiLiveProtocolTest {
     }
 
     @Test
-    fun setupPayloadUsesGeminiLive1AudioFolaLowThinkingAndAll12NonBlockingTools() {
+    fun setupPayloadDefaultsToMinimalInstantResponseAndIncludesGameTrainingRules() {
         val raw = GeminiLiveProtocol.buildSetupMessage()
         val root = JSONObject(raw)
         val setup = root.getJSONObject("setup")
@@ -44,14 +44,14 @@ class GeminiLiveProtocolTest {
                 .getJSONObject("prebuiltVoiceConfig")
                 .getString("voiceName"),
         )
-        assertEquals("LOW", genCfg.getJSONObject("thinkingConfig").getString("thinkingLevel"))
+        assertFalse(genCfg.has("thinkingConfig"))
 
         val decls = setup.getJSONArray("tools")
             .getJSONObject(0)
             .getJSONArray("functionDeclarations")
         val names = (0 until decls.length()).map {
             val d = decls.getJSONObject(it)
-            assertEquals("NON_BLOCKING", d.getString("behavior"))
+            assertFalse(d.has("behavior"))
             d.getString("name")
         }.toSet()
         assertEquals(
@@ -71,6 +71,41 @@ class GeminiLiveProtocolTest {
         assertTrue(sysText.contains("JANGAN PERNAH menolak"))
         assertTrue(sysText.contains("save_memory"))
         assertTrue(sysText.contains("VISUAL_GRID_ACTIVE"))
+        assertTrue(sysText.contains("Clash of Clans"))
+        assertTrue(sysText.contains("Training game interaktif"))
+    }
+
+    @Test
+    fun setupPayloadLowThinkingUsesUppercaseAndAll12NonBlockingTools() {
+        val raw = GeminiLiveProtocol.buildSetupMessage(thinkingLevel = KeyStoreVault.THINKING_LOW)
+        val setup = JSONObject(raw).getJSONObject("setup")
+        val genCfg = setup.getJSONObject("generationConfig")
+        assertEquals("LOW", genCfg.getJSONObject("thinkingConfig").getString("thinkingLevel"))
+        val decls = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        assertEquals(12, decls.length())
+        for (i in 0 until decls.length()) {
+            assertEquals("NON_BLOCKING", decls.getJSONObject(i).getString("behavior"))
+        }
+    }
+
+    @Test
+    fun buildToolResponseMessageCapsUiTreeAt4000Chars() {
+        val hugeTree = "x".repeat(9_000)
+        val msg = GeminiLiveProtocol.buildToolResponseMessage(
+            callId = "c99",
+            name = "tap",
+            status = "ok",
+            message = "Tapped",
+            activePackage = "com.supercell.clashofclans",
+            display = "2460x1080",
+            uiTree = hugeTree,
+        )
+        val resp = JSONObject(msg)
+            .getJSONObject("toolResponse")
+            .getJSONArray("functionResponses")
+            .getJSONObject(0)
+            .getJSONObject("response")
+        assertEquals(4_000, resp.getString("ui_tree").length)
     }
 
     @Test

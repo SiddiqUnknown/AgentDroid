@@ -123,8 +123,8 @@ class LiveAudioEngine(
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
-        // 1-second 24 kHz 16-bit mono buffer (48,000 bytes) for smooth burst playback.
-        val outBufSize = max(minOutBuf, OUTPUT_SAMPLE_RATE_HZ * 2)
+        // 400 ms 24 kHz 16-bit mono buffer (19,200 bytes) for snappier voice turnaround.
+        val outBufSize = max(minOutBuf, (OUTPUT_SAMPLE_RATE_HZ * 2 * 2) / 5)
         val track = try {
             AudioTrack.Builder()
                 .setAudioAttributes(
@@ -338,7 +338,7 @@ class LiveAudioEngine(
         const val INPUT_SAMPLE_RATE_HZ = 16_000
         const val OUTPUT_SAMPLE_RATE_HZ = 24_000
         const val INPUT_CHUNK_BYTES = 3_200 // 100 ms of 16 kHz 16-bit LE mono PCM
-        private const val ECHO_TAIL_SUPPRESSION_MS = 350L
+        private const val ECHO_TAIL_SUPPRESSION_MS = 180L
         private const val PLAYBACK_QUEUE_CAPACITY = 256
 
         internal fun isLeadingSilenceChunk(bytes: ByteArray): Boolean =

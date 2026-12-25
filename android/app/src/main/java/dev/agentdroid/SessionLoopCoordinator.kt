@@ -517,17 +517,19 @@ class SessionLoopCoordinator(
                 port.onSessionPhaseChanged(SessionUiPhase.ACTIVE, msg)
                 scheduleNextStepOnWorker(250L)
             }
-        } else if (!liveGeom.contentVisible) {
-            val msg = "Waiting for display visibility: $reason"
+        } else {
+            val msg = if (!liveGeom.contentVisible) {
+                "Waiting for display visibility: $reason"
+            } else {
+                "Waiting for display geometry settle: $reason"
+            }
             waitingForVisibility = true
             cancelStepDelayTimerAndClearSlot()
             port.updateHud("Waiting display...", showActionButton = false)
-            port.updateNotification("Waiting for display visibility...")
+            port.updateNotification("Waiting for display geometry...")
             port.emitStatus(msg)
             port.onSessionPhaseChanged(SessionUiPhase.PAUSED, msg)
             scheduleVisibilityTimeoutOnWorker(reason)
-        } else {
-            terminateOnWorker("Stopped fail-closed: capture geometry unverified ($reason)")
         }
     }
 

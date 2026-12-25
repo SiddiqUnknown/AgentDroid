@@ -2,6 +2,7 @@ package dev.agentdroid
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 
 /**
  * Pure JVM-testable smart Android package resolver for OEM phones (Infinix/HiOS, Samsung, Xiaomi)
@@ -38,6 +39,13 @@ object AppPackageResolver {
         setOf("youtube", "yt"),
         setOf("maps", "map", "peta"),
         setOf("music", "musik", "player"),
+        setOf("coc", "clash", "clashofclans", "supercell"),
+        setOf("ml", "mlbb", "mobilelegends"),
+        setOf("pubg", "pubgm"),
+        setOf("ff", "freefire"),
+        setOf("roblox"),
+        setOf("genshin", "genshinimpact"),
+        setOf("minecraft", "mcpe"),
     )
 
     fun resolveBestPackage(
@@ -125,13 +133,16 @@ object AppPackageResolver {
                     } catch (_: Exception) {
                         ""
                     }.ifEmpty { pkg.substringAfterLast('.') }
-                    InstalledApp(pkg, label)
+                    val isSystem = ((ri.activityInfo?.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_SYSTEM) != 0
+                    Triple(isSystem, pkg, label)
                 }
-                .distinctBy { it.packageName.lowercase() }
+                .distinctBy { it.second.lowercase() }
                 .sortedWith(
-                    compareBy<InstalledApp> { it.label.lowercase() }
-                        .thenBy { it.packageName.lowercase() },
+                    compareBy<Triple<Boolean, String, String>> { it.first }
+                        .thenBy { it.third.lowercase() }
+                        .thenBy { it.second.lowercase() },
                 )
+                .map { InstalledApp(it.second, it.third) }
         } catch (_: Exception) {
             emptyList()
         }

@@ -1,8 +1,11 @@
 package dev.agentdroid
 
 import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -69,6 +72,15 @@ class SettingsActivity : Activity() {
     private lateinit var memorySummaryText: TextView
     private lateinit var btnClearMemory: Button
 
+    private lateinit var settingsUpdateCard: LinearLayout
+    private lateinit var settingsVersionText: TextView
+    private lateinit var btnCheckUpdate: Button
+    private lateinit var settingsUpdateStatus: TextView
+    private lateinit var btnSettingsUpdateNow: Button
+    private var foundUpdate: AvailableUpdate? = null
+    private var pendingInstallAfterPerm: Boolean = false
+    private var updateDownloading: Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Protect masked API key viewing/entry from screenshots and screen capture.
@@ -90,6 +102,10 @@ class SettingsActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshMemorySummary()
+        if (pendingInstallAfterPerm && !updateDownloading && packageManager.canRequestPackageInstalls()) {
+            pendingInstallAfterPerm = false
+            foundUpdate?.let { startSettingsInAppUpdate(it) }
+        }
     }
 
     override fun onDestroy() {
@@ -133,6 +149,11 @@ class SettingsActivity : Activity() {
         checkboxLiveGameMode = findViewById(R.id.checkboxLiveGameMode)
         memorySummaryText = findViewById(R.id.memorySummaryText)
         btnClearMemory = findViewById(R.id.btnClearMemory)
+        settingsUpdateCard = findViewById(R.id.settingsUpdateCard)
+        settingsVersionText = findViewById(R.id.settingsVersionText)
+        btnCheckUpdate = findViewById(R.id.btnCheckUpdate)
+        settingsUpdateStatus = findViewById(R.id.settingsUpdateStatus)
+        btnSettingsUpdateNow = findViewById(R.id.btnSettingsUpdateNow)
     }
 
     private fun loadInitialValues() {
@@ -166,6 +187,10 @@ class SettingsActivity : Activity() {
             btnSaveKey.isEnabled = false
             btnTestKey.isEnabled = false
             btnClearKey.isEnabled = false
+            settingsUpdateCard.visibility = View.GONE
+        } else {
+            val installedVer = AppUpdater.readInstalledVersionName(this)
+            settingsVersionText.text = getString(R.string.settings_version_label, installedVer)
         }
     }
 
@@ -268,6 +293,103 @@ class SettingsActivity : Activity() {
 
         btnSaveSettings.setOnClickListener {
             saveModelAndMaxSteps()
+        }
+
+        btnCheckUpdate.setOnClickListener {
+            checkForUpdateManually()
+        }
+
+        btnSettingsUpdateNow.setOnClickListener {
+            foundUpdate?.let { startSettingsInAppUpdate(it) }
+        }
+    }
+
+    private fun checkForUpdateManually() {
+        if (SessionFactory.IS_OFFLINE_TEST_VARIANT || updateDownloading) return
+        val installedVer = AppUpdater.readInstalledVersionName(this)
+        btnCheckUpdate.isEnabled = false
+        btnSettingsUpdateNow.visibility = View.GONE
+        settingsUpdateStatus.text = getString(R.string.update_checking)
+        settingsUpdateStatus.setTextColor(getColor(R.color.text_secondary))
+        ioExecutor.execute {
+            val found = AppUpdater.checkLatestReleaseSync(installedVer)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                btnCheckUpdate.isEnabled = true
+                if (found != null) {
+                    foundUpdate = found
+                    settingsUpdateStatus.text = getString(R.string.update_banner_title, found.tagName)
+                    settingsUpdateStatus.setTextColor(getColor(R.color.status_ready_text))
+                    btnSettingsUpdateNow.visibility = View.VISIBLE
+                } else {
+                    foundUpdate = null
+                    settingsUpdateStatus.text = getString(R.string.update_up_to_date, installedVer)
+                    settingsUpdateStatus.setTextColor(getColor(R.color.text_secondary))
+                }
+            }
+        }
+    }
+
+    private fun startSettingsInAppUpdate(update: AvailableUpdate) {
+        if (updateDownloading) return
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallAfterPerm = true
+            settingsUpdateStatus.text = getString(R.string.update_need_install_perm)
+            settingsUpdateStatus.setTextColor(getColor(R.color.status_warn_text))
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName"),
+                    ),
+                )
+            } catch (_: Exception) {
+            }
+            return
+        }
+        updateDownloading = true
+        btnCheckUpdate.isEnabled = false
+        btnSettingsUpdateNow.isEnabled = false
+        settingsUpdateStatus.text = getString(R.string.update_downloading, update.tagName, 0)
+        settingsUpdateStatus.setTextColor(getColor(R.color.text_secondary))
+        ioExecutor.execute {
+            AppUpdater.downloadAndCommitInstall(applicationContext, update) { state ->
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    when (state) {
+                        is UpdateInstallState.Downloading -> {
+                            settingsUpdateStatus.text = getString(R.string.update_downloading, update.tagName, state.percent)
+                            settingsUpdateStatus.setTextColor(getColor(R.color.text_secondary))
+                        }
+                        is UpdateInstallState.Verifying -> {
+                            settingsUpdateStatus.text = getString(R.string.update_verifying, update.tagName)
+                            settingsUpdateStatus.setTextColor(getColor(R.color.text_secondary))
+                        }
+                        is UpdateInstallState.Installing -> {
+                            updateDownloading = false
+                            btnCheckUpdate.isEnabled = true
+                            btnSettingsUpdateNow.isEnabled = true
+                            settingsUpdateStatus.text = getString(R.string.update_installing)
+                            settingsUpdateStatus.setTextColor(getColor(R.color.status_ready_text))
+                        }
+                        is UpdateInstallState.NeedsUnknownSourcesPermission -> {
+                            updateDownloading = false
+                            pendingInstallAfterPerm = true
+                            btnCheckUpdate.isEnabled = true
+                            btnSettingsUpdateNow.isEnabled = true
+                            settingsUpdateStatus.text = getString(R.string.update_need_install_perm)
+                            settingsUpdateStatus.setTextColor(getColor(R.color.status_warn_text))
+                        }
+                        is UpdateInstallState.Failed -> {
+                            updateDownloading = false
+                            btnCheckUpdate.isEnabled = true
+                            btnSettingsUpdateNow.isEnabled = true
+                            settingsUpdateStatus.text = state.message
+                            settingsUpdateStatus.setTextColor(getColor(R.color.status_danger_text))
+                        }
+                    }
+                }
+            }
         }
     }
 

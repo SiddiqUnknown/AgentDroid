@@ -93,6 +93,8 @@ class ScreenCapture(
     @Volatile
     private var geometryVerified: Boolean = false
 
+    private var pendingRotationRecheck: Runnable? = null
+
     private class AndroidImageBuffer(val image: Image) : PostHideCaptureGate.FrameBuffer {
         override val timestampNs: Long
             get() = image.timestamp
@@ -252,7 +254,16 @@ class ScreenCapture(
         override fun onCapturedContentResize(width: Int, height: Int) {
             if (stopping.get() || closed.get()) return
             try {
+                val metrics = readDisplayMetrics()
+                if (metrics.width != displayWidth ||
+                    metrics.height != displayHeight ||
+                    metrics.rotationDegrees != rotationDegrees
+                ) {
+                    resizeSingleVirtualDisplay(metrics, observedContentW = width, observedContentH = height)
+                    return
+                }
                 val ready: Boolean
+                val shouldRecheckRotation: Boolean
                 synchronized(lock) {
                     capturedContentWidth = width
                     capturedContentHeight = height
@@ -264,6 +275,10 @@ class ScreenCapture(
                         capturedContentVisible,
                     )
                     ready = geometryVerified
+                    shouldRecheckRotation = !geometryVerified && width == displayHeight && height == displayWidth
+                }
+                if (shouldRecheckRotation) {
+                    scheduleRotationSettleRecheck(attempt = 1)
                 }
                 onGeometryChanged("Captured content resized to ${width}x${height}", ready)
             } catch (e: Exception) {
@@ -390,15 +405,49 @@ class ScreenCapture(
         }
     }
 
+    private fun scheduleRotationSettleRecheck(attempt: Int) {
+        if (stopping.get() || closed.get() || attempt > MAX_ROTATION_RECHECK_ATTEMPTS) return
+        val runnable = Runnable {
+            if (stopping.get() || closed.get()) return@Runnable
+            synchronized(lock) {
+                pendingRotationRecheck = null
+            }
+            val metrics = readDisplayMetrics()
+            if (metrics.width != displayWidth ||
+                metrics.height != displayHeight ||
+                metrics.rotationDegrees != rotationDegrees
+            ) {
+                resizeSingleVirtualDisplay(metrics)
+            } else if (!geometryVerified && attempt < MAX_ROTATION_RECHECK_ATTEMPTS) {
+                scheduleRotationSettleRecheck(attempt + 1)
+            }
+        }
+        synchronized(lock) {
+            pendingRotationRecheck?.let { captureHandler.removeCallbacks(it) }
+            pendingRotationRecheck = runnable
+        }
+        captureHandler.postDelayed(runnable, ROTATION_RECHECK_DELAY_MS)
+    }
+
+    private fun cancelPendingRotationRecheckLocked() {
+        pendingRotationRecheck?.let { captureHandler.removeCallbacks(it) }
+        pendingRotationRecheck = null
+    }
+
     /**
      * Reconfigures the SINGLE existing VirtualDisplay using `resize()` + `setSurface()` with a
      * serialized ImageReader swap and new reader token. NEVER calls `createVirtualDisplay()` twice.
      */
-    private fun resizeSingleVirtualDisplay(metrics: MetricsSnapshot) {
+    private fun resizeSingleVirtualDisplay(
+        metrics: MetricsSnapshot,
+        observedContentW: Int? = null,
+        observedContentH: Int? = null,
+    ) {
         var changed = false
         var ready = false
         synchronized(lock) {
             if (stopping.get() || closed.get()) return
+            cancelPendingRotationRecheckLocked()
             val vd = virtualDisplay ?: return
             val oldHandle = currentReader
 
@@ -432,8 +481,11 @@ class ScreenCapture(
             displayHeight = metrics.height
             displayDpi = metrics.dpi
             rotationDegrees = metrics.rotationDegrees
-            capturedContentWidth = metrics.width
-            capturedContentHeight = metrics.height
+            val useObserved = observedContentW != null && observedContentH != null &&
+                kotlin.math.abs(observedContentW - metrics.width) * 100 <= metrics.width * 2 &&
+                kotlin.math.abs(observedContentH - metrics.height) * 100 <= metrics.height * 2
+            capturedContentWidth = if (useObserved) observedContentW!! else metrics.width
+            capturedContentHeight = if (useObserved) observedContentH!! else metrics.height
             geometryVerified = computeGeometryVerifiedLocked(
                 displayWidth,
                 displayHeight,
@@ -469,6 +521,9 @@ class ScreenCapture(
      */
     fun markStopping() {
         stopping.set(true)
+        synchronized(lock) {
+            cancelPendingRotationRecheckLocked()
+        }
         captureGate.wakeOnStop()
     }
 
@@ -478,6 +533,22 @@ class ScreenCapture(
         activeHudForCapture = hud
         return try {
             captureGate.captureOnce()
+        } finally {
+            activeHudForCapture = null
+        }
+    }
+
+    fun captureFastLatestNoHide(sessionId: Long, sessionEpoch: Long): CaptureOutcome {
+        activeSessionIdForCapture = sessionId
+        activeSessionEpochForCapture = sessionEpoch
+        activeHudForCapture = null
+        return try {
+            val fast = captureGate.captureLatestWithoutHide(fastWaitMs = 180L)
+            if (fast is CaptureOutcome.NoFrameYet && !stopping.get() && !closed.get()) {
+                captureGate.captureOnce()
+            } else {
+                fast
+            }
         } finally {
             activeHudForCapture = null
         }
@@ -493,6 +564,7 @@ class ScreenCapture(
     }
 
     private fun cleanupLocked() {
+        cancelPendingRotationRecheckLocked()
         if (displayListenerRegistered) {
             try {
                 displayManager.unregisterDisplayListener(displayListener)
@@ -544,14 +616,55 @@ class ScreenCapture(
             else -> 0
         }
         val dpi = context.resources.displayMetrics.densityDpi
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        // Prefer Display.getRealMetrics() because it reads live logical dimensions from
+        // DisplayManagerGlobal rather than a background Service's stale maximumWindowMetrics.
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        display?.getRealMetrics(dm)
+        var rawW = dm.widthPixels
+        var rawH = dm.heightPixels
+        if ((rawW <= 0 || rawH <= 0) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = windowManager.maximumWindowMetrics.bounds
-            MetricsSnapshot(bounds.width().coerceAtLeast(1), bounds.height().coerceAtLeast(1), dpi, rotDeg)
-        } else {
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            display?.getRealMetrics(dm)
-            MetricsSnapshot(dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1), dpi, rotDeg)
+            rawW = bounds.width()
+            rawH = bounds.height()
+        }
+        val mode = display?.mode
+        val (resolvedW, resolvedH) = resolveRotatedDimensions(
+            rawWidth = rawW,
+            rawHeight = rawH,
+            physicalWidth = mode?.physicalWidth ?: 0,
+            physicalHeight = mode?.physicalHeight ?: 0,
+            rotationDegrees = rotDeg,
+        )
+        return MetricsSnapshot(resolvedW.coerceAtLeast(1), resolvedH.coerceAtLeast(1), dpi, rotDeg)
+    }
+
+    companion object {
+        private const val ROTATION_RECHECK_DELAY_MS = 100L
+        private const val MAX_ROTATION_RECHECK_ATTEMPTS = 8
+
+        internal fun resolveRotatedDimensions(
+            rawWidth: Int,
+            rawHeight: Int,
+            physicalWidth: Int,
+            physicalHeight: Int,
+            rotationDegrees: Int,
+        ): Pair<Int, Int> {
+            if (rawWidth <= 0 || rawHeight <= 0) {
+                return rawWidth.coerceAtLeast(1) to rawHeight.coerceAtLeast(1)
+            }
+            if (physicalWidth > 0 && physicalHeight > 0 && physicalWidth != physicalHeight && rawWidth != rawHeight) {
+                val naturalLandscape = physicalWidth > physicalHeight
+                val expectedLandscape = if (rotationDegrees == 90 || rotationDegrees == 270) {
+                    !naturalLandscape
+                } else {
+                    naturalLandscape
+                }
+                if ((rawWidth > rawHeight) != expectedLandscape) {
+                    return rawHeight to rawWidth
+                }
+            }
+            return rawWidth to rawHeight
         }
     }
 }

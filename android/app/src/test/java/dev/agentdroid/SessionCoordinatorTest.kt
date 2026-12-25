@@ -666,4 +666,103 @@ class SessionCoordinatorTest {
         assertEquals(SessionUiPhase.IDLE, port.phaseChanges.last().first)
         assertEquals(listOf(Triple("cfm-fail", false, false)), port.confirmResolved)
     }
+
+    @Test
+    fun scenario17_transientUnverifiedGeometryWaitsThenResumesOrTimesOutFailClosed() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port, visibilityRecoveryTimeoutMs = 10_000L)
+
+        // Mid-rotation: contentVisible=true while geometryVerified=false -> wait, do NOT instant-kill.
+        port.liveGeometry = SessionLoopCoordinator.LiveGeometry(contentVisible = true, geometryVerified = false)
+        coord.onGeometryOrVisibilityChanged("mid-rotation-resize")
+        port.drainWorker()
+
+        assertFalse("Must wait for geometry settle instead of killing immediately", coord.isStopped())
+        assertTrue(coord.waitingForVisibility)
+        assertEquals(1, port.activeTimers().size)
+        assertEquals(10_000L, port.activeTimers()[0].delayMs)
+
+        // Geometry recovers -> cancels timeout and schedules a single next step.
+        port.liveGeometry = SessionLoopCoordinator.LiveGeometry(contentVisible = true, geometryVerified = true)
+        coord.onGeometryOrVisibilityChanged("rotation-settled")
+        port.drainWorker()
+
+        assertFalse(coord.isStopped())
+        assertFalse(coord.waitingForVisibility)
+        assertEquals(1, port.activeTimers().size)
+        assertEquals(250L, port.activeTimers()[0].delayMs)
+
+        // If geometry stays unverified past timeout -> still fails closed.
+        port.liveGeometry = SessionLoopCoordinator.LiveGeometry(contentVisible = true, geometryVerified = false)
+        coord.onGeometryOrVisibilityChanged("stuck-unverified")
+        port.drainWorker()
+        assertEquals(1, port.activeTimers().size)
+        port.activeTimers()[0].fireIfActive()
+        port.drainWorker()
+        assertTrue(coord.isStopped())
+        assertEquals(1, port.terminalStops.size)
+    }
+
+    @Test
+    fun scenario18_hudPillPlacementAdaptsBetweenPortraitBottomAndLandscapeTopAndClamps() {
+        val portrait = Hud.computePillPlacement(
+            safeWidth = 1080,
+            safeHeight = 2300,
+            topInset = 90,
+            bottomInset = 70,
+            defaultPillWidthPx = 840,
+            pillHeightPx = 156,
+            edgePadPx = 24,
+            defaultPortraitBottomOffsetPx = 286,
+            savedPortraitX = 9999,
+            savedPortraitY = 286,
+            hasSavedLandscape = false,
+            savedLandscapeX = 0,
+            savedLandscapeY = 0,
+        )
+        assertFalse(portrait.isLandscape)
+        assertEquals(android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL, portrait.gravity)
+        assertEquals(96, portrait.x)
+        assertEquals(286, portrait.y)
+
+        // Landscape: switches to TOP, ignores large portrait Y (286/1800), clamps within height.
+        val landscapeDefault = Hud.computePillPlacement(
+            safeWidth = 2300,
+            safeHeight = 1020,
+            topInset = 32,
+            bottomInset = 0,
+            defaultPillWidthPx = 840,
+            pillHeightPx = 156,
+            edgePadPx = 24,
+            defaultPortraitBottomOffsetPx = 286,
+            savedPortraitX = 96,
+            savedPortraitY = 1800,
+            hasSavedLandscape = false,
+            savedLandscapeX = 0,
+            savedLandscapeY = 0,
+        )
+        assertTrue(landscapeDefault.isLandscape)
+        assertEquals(android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL, landscapeDefault.gravity)
+        assertEquals(0, landscapeDefault.x)
+        assertEquals(56, landscapeDefault.y)
+
+        val landscapeClamped = Hud.computePillPlacement(
+            safeWidth = 2300,
+            safeHeight = 1020,
+            topInset = 32,
+            bottomInset = 0,
+            defaultPillWidthPx = 840,
+            pillHeightPx = 156,
+            edgePadPx = 24,
+            defaultPortraitBottomOffsetPx = 286,
+            savedPortraitX = 0,
+            savedPortraitY = 1800,
+            hasSavedLandscape = true,
+            savedLandscapeX = -5000,
+            savedLandscapeY = 5000,
+        )
+        assertTrue(landscapeClamped.isLandscape)
+        assertEquals(-706, landscapeClamped.x)
+        assertEquals(840, landscapeClamped.y)
+    }
 }

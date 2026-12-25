@@ -243,4 +243,67 @@ class AgentMemoryAndVisualTest {
         assertTrue(main.findViewById<Button>(R.id.btnStartLive).isEnabled)
         assertFalse(main.findViewById<Button>(R.id.btnStart).isEnabled)
     }
+
+    @Test
+    fun prepareLiveFrameJpegDownscalesLandscapeAndReducesPayloadSize() {
+        val bmp = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(1280 * 720)
+        var rng = 123456789
+        for (i in pixels.indices) {
+            rng = rng * 1664525 + 1013904223
+            val r = (rng ushr 16) and 0xFF
+            val g = (rng ushr 8) and 0xFF
+            val b = rng and 0xFF
+            pixels[i] = Color.rgb(r, g, b)
+        }
+        bmp.setPixels(pixels, 0, 1280, 0, 0, 1280, 720)
+        val rawJpeg = ByteArrayOutputStream().use { out ->
+            assertTrue(bmp.compress(Bitmap.CompressFormat.JPEG, 85, out))
+            out.toByteArray()
+        }
+        bmp.recycle()
+
+        val plain = VisualGridOverlay.prepareLiveFrameJpeg(rawJpeg, 2460, 1080, drawGrid = false)
+        val plainBmp = BitmapFactory.decodeByteArray(plain, 0, plain.size)
+        assertNotNull(plainBmp)
+        assertEquals(768, plainBmp.width)
+        assertEquals(432, plainBmp.height)
+        assertTrue("Downscaled JPEG (${plain.size}) should be smaller than source (${rawJpeg.size})", plain.size < rawJpeg.size)
+        plainBmp.recycle()
+
+        val gridded = VisualGridOverlay.prepareLiveFrameJpeg(rawJpeg, 2460, 1080, drawGrid = true)
+        val gridBmp = BitmapFactory.decodeByteArray(gridded, 0, gridded.size)
+        assertNotNull(gridBmp)
+        assertEquals(768, gridBmp.width)
+        assertEquals(432, gridBmp.height)
+        assertFalse(gridded.contentEquals(plain))
+        gridBmp.recycle()
+
+        // Flat UI image that already compresses tiny must never inflate on the plain path.
+        val flat = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888)
+        flat.eraseColor(Color.WHITE)
+        val flatJpeg = ByteArrayOutputStream().use { out ->
+            assertTrue(flat.compress(Bitmap.CompressFormat.JPEG, 78, out))
+            out.toByteArray()
+        }
+        flat.recycle()
+        val flatOut = VisualGridOverlay.prepareLiveFrameJpeg(flatJpeg, 2460, 1080, drawGrid = false)
+        assertTrue("Plain Live frame must not exceed original size", flatOut.size <= flatJpeg.size)
+    }
+
+    @Test
+    fun appPackageResolverHandlesClashOfClansAliases() {
+        val apps = listOf(
+            AppPackageResolver.InstalledApp("com.supercell.clashofclans", "Clash of Clans"),
+            AppPackageResolver.InstalledApp("com.android.settings", "Setelan"),
+        )
+        assertEquals(
+            AppPackageResolver.Resolution.Resolved("com.supercell.clashofclans"),
+            AppPackageResolver.resolveBestPackage("coc", apps, "dev.agentdroid"),
+        )
+        assertEquals(
+            AppPackageResolver.Resolution.Resolved("com.supercell.clashofclans"),
+            AppPackageResolver.resolveBestPackage("Clash of Clans", apps, "dev.agentdroid"),
+        )
+    }
 }

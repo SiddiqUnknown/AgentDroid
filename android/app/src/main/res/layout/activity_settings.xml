@@ -354,7 +354,6 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="@dimen/space_16"
-            android:layout_marginBottom="@dimen/space_20"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
             android:padding="@dimen/space_16">
@@ -556,6 +555,63 @@
                     android:textSize="13sp"
                     android:visibility="gone" />
             </LinearLayout>
+        </LinearLayout>
+
+        <!-- Section 4: App Updates -->
+        <LinearLayout
+            android:id="@+id/settingsUpdateCard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/space_16"
+            android:layout_marginBottom="@dimen/space_20"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="@dimen/space_16">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/settings_update_card_title"
+                android:textColor="@color/text_primary"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/settingsVersionText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_4"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp" />
+
+            <Button
+                android:id="@+id/btnCheckUpdate"
+                style="@style/AgentDroid.ButtonSecondary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_12"
+                android:minHeight="@dimen/touch_min"
+                android:text="@string/btn_check_update" />
+
+            <TextView
+                android:id="@+id/settingsUpdateStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_8"
+                android:accessibilityLiveRegion="polite"
+                android:text=""
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btnSettingsUpdateNow"
+                style="@style/AgentDroid.ButtonPrimary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_8"
+                android:minHeight="@dimen/touch_min"
+                android:text="@string/btn_update_now"
+                android:visibility="gone" />
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

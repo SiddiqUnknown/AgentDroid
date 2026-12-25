@@ -17,6 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -74,7 +75,8 @@ object GeminiLiveProtocol {
             - Rencanakan multi-langkah dan verifikasi mandiri: setelah setiap hasil tool dan layar terbaru masuk, cek apakah layar benar-benar berubah sesuai tujuan. Jika belum berhasil atau target tidak ditemukan, ubah strategi (scroll, ketuk koordinat, atau panggil `list_installed_apps`).
             - Jika `open_app` gagal, coba nama paket yang disarankan di respons tool atau panggil `list_installed_apps`.
             - Memori kebiasaan: ikuti `[MEMORI & KEBIASAAN PENGGUNA]` bila tersedia. Jika pengguna secara eksplisit mengajarkan preferensi, alias aplikasi, atau koreksi (misalnya "ingat ya, kalau aku bilang putar musik buka YouTube Music"), panggil `save_memory`. Jika pengguna meminta melupakan sesuatu, panggil `delete_memory`. JANGAN PERNAH menyimpan password, PIN, kode OTP, email, atau data keuangan.
-            - Mode visual/game: saat `[VISUAL_GRID_ACTIVE]` muncul (atau pada layar kanvas/game tanpa node UI), baca garis grid koordinat `(x, y)` langsung di gambar untuk memanggil `tap(x, y)` atau `swipe(...)` secara akurat pada tombol/petak game.
+            - Mode visual/game & landscape: saat `[VISUAL_GRID_ACTIVE]` muncul (atau pada layar kanvas/game fullscreen landscape seperti Clash of Clans), tunggu frame landscape terbaru (`Display=WxH` dengan `W > H`), lalu baca garis grid koordinat `(x, y)` langsung di gambar untuk memanggil `tap(x, y)` atau `swipe(...)` secara akurat pada tombol/petak game.
+            - Training game interaktif: saat pengguna mengajari strategi game, lokasi tombol, penempatan pasukan, atau mengoreksi posisi ketukan, segera panggil `save_memory` dengan catatan singkat (nama game + area/koordinat/langkah) dan terapkan aturan yang dipelajari otomatis. JANGAN PERNAH menekan pembelian uang sungguhan atau gem tanpa konfirmasi pengguna.
             - Jangan pernah meminta atau menebak password, PIN, atau kode OTP; jika layar terlindungi atau tool mengembalikan `blocked_by_safety`/`denied_by_user`, beri tahu pengguna dengan sopan.
             - Jika pengguna hanya mengobrol atau bertanya tanpa aksi layar, jawab langsung dengan suara.
             """.trimIndent(),
@@ -173,7 +175,7 @@ object GeminiLiveProtocol {
             .put("message", message.take(512))
         if (activePackage.isNotEmpty()) respObj.put("active_package", activePackage)
         if (display.isNotEmpty()) respObj.put("display", display)
-        if (uiTree.isNotEmpty()) respObj.put("ui_tree", uiTree.take(8_000))
+        if (uiTree.isNotEmpty()) respObj.put("ui_tree", uiTree.take(4_000))
 
         val fnResp = JSONObject()
             .put("id", callId)
@@ -454,12 +456,17 @@ class GeminiLiveController(
         Thread(r, "AgentDroid-Live-Tool").apply { isDaemon = true }
     }
     private val audioEngine = LiveAudioEngine(context) { pcmBytes ->
-        val ws = webSocket
-        if (!stopped.get() && setupReady && ws != null && ws.isOpen()) {
+        if (!stopped.get() && setupReady && webSocket?.isOpen() == true) {
             val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
-            ws.sendText(GeminiLiveProtocol.buildAudioChunkMessage(b64))
+            enqueueAudio(GeminiLiveProtocol.buildAudioChunkMessage(b64))
         }
     }
+
+    private val controlSendQueue = LinkedBlockingQueue<String>(32)
+    private val audioSendQueue = LinkedBlockingQueue<String>(24)
+    private val pendingVideoFrame = AtomicReference<String?>(null)
+    private val sendSignal = Object()
+    private val observerWakeLock = Object()
 
     private val configuredThinkingLevel = KeyStoreVault.loadLiveThinkingLevel(context)
     private val learningEnabled = KeyStoreVault.isLiveLearningEnabled(context)
@@ -495,10 +502,19 @@ class GeminiLiveController(
     private var lastCapturedSignature: WindowSignature? = null
 
     @Volatile
-    private var lastAttemptedSignature: WindowSignature? = null
+    private var lastSentContextKey: String = ""
 
     @Volatile
     private var lastProtectedAttemptMs: Long = 0L
+
+    @Volatile
+    private var lastProtectedWasDark: Boolean = false
+
+    @Volatile
+    private var hudShowingProtected: Boolean = false
+
+    @Volatile
+    private var sendThread: Thread? = null
 
     @Volatile
     private var observerThread: Thread? = null
@@ -516,11 +532,111 @@ class GeminiLiveController(
         val next = !audioEngine.isMuted()
         audioEngine.setMuted(next)
         hud.updateStatus(
-            status = if (next) "Live · Mic bisu" else "Live · Mendengarkan...",
+            status = activeListeningHudLabel(),
             showResume = false,
             showMic = true,
             micListening = !next,
         )
+    }
+
+    private fun activeListeningHudLabel(): String {
+        if (audioEngine.isMuted()) return "Live · Mic bisu"
+        val gameActive = gameModeEnabled || lastScreenWasSparseCanvas
+        return if (gameActive) "Live · Game · Mendengarkan..." else "Live · Mendengarkan..."
+    }
+
+    fun onDisplayGeometryChanged(reason: String, ready: Boolean) {
+        if (stopped.get() || !isStillCurrent()) return
+        hud.onDisplayGeometryChanged()
+        pendingConfirm.getAndSet(null)?.let {
+            it.approved = false
+            it.latch.countDown()
+        }
+        hud.hideConfirmation()
+        lastCapturedSignature = null
+        lastSentContextKey = ""
+        lastProtectedAttemptMs = 0L
+        lastProtectedWasDark = false
+        hudShowingProtected = false
+
+        Thread(
+            {
+                if (stopped.get() || !isStillCurrent()) return@Thread
+                try {
+                    session.setHudBounds(hud.refreshBoundsSync())
+                    session.notifyGeometryChanged(reason)
+                } catch (_: Exception) {
+                }
+            },
+            "AgentDroid-Live-Geom",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+
+        if (!ready) {
+            updateHudPassive("Live · Menyesuaikan layar...")
+        } else {
+            updateHudPassive(activeListeningHudLabel())
+            wakeObserver()
+        }
+    }
+
+    private fun wakeObserver() {
+        synchronized(observerWakeLock) {
+            observerWakeLock.notifyAll()
+        }
+    }
+
+    private fun enqueueControl(json: String): Boolean {
+        if (stopped.get() || webSocket?.isOpen() != true) return false
+        if (!controlSendQueue.offer(json)) {
+            controlSendQueue.poll()
+            controlSendQueue.offer(json)
+        }
+        synchronized(sendSignal) { sendSignal.notifyAll() }
+        return true
+    }
+
+    private fun enqueueAudio(json: String) {
+        if (stopped.get() || webSocket?.isOpen() != true) return
+        if (!audioSendQueue.offer(json)) {
+            audioSendQueue.poll()
+            audioSendQueue.offer(json)
+        }
+        synchronized(sendSignal) { sendSignal.notifyAll() }
+    }
+
+    private fun enqueueBackgroundVideo(json: String): Boolean {
+        if (stopped.get() || webSocket?.isOpen() != true) return false
+        pendingVideoFrame.set(json)
+        synchronized(sendSignal) { sendSignal.notifyAll() }
+        return true
+    }
+
+    private fun wsSendLoop() {
+        while (!stopped.get() && isStillCurrent()) {
+            val payload = controlSendQueue.poll()
+                ?: audioSendQueue.poll()
+                ?: pendingVideoFrame.getAndSet(null)
+            if (payload != null) {
+                val ws = webSocket
+                if (ws != null && ws.isOpen()) {
+                    ws.sendText(payload)
+                }
+                continue
+            }
+            synchronized(sendSignal) {
+                if (stopped.get()) return
+                if (controlSendQueue.isEmpty() && audioSendQueue.isEmpty() && pendingVideoFrame.get() == null) {
+                    try {
+                        sendSignal.wait(100L)
+                    } catch (_: InterruptedException) {
+                        return
+                    }
+                }
+            }
+        }
     }
 
     fun onConfirmationDecision(confirmId: String, approved: Boolean) {
@@ -548,6 +664,12 @@ class GeminiLiveController(
         } catch (_: Exception) {
         }
         webSocket = null
+        controlSendQueue.clear()
+        audioSendQueue.clear()
+        pendingVideoFrame.set(null)
+        synchronized(sendSignal) { sendSignal.notifyAll() }
+        wakeObserver()
+        sendThread?.interrupt()
         observerThread?.interrupt()
         toolExecutor.shutdownNow()
     }
@@ -633,7 +755,7 @@ class GeminiLiveController(
         val installedAppsHint = try {
             AppPackageResolver.formatInstalledAppsHint(
                 AppPackageResolver.listLaunchableApps(context),
-                limit = 30,
+                limit = 55,
             )
         } catch (_: Exception) {
             ""
@@ -678,8 +800,13 @@ class GeminiLiveController(
         }
 
         val modeSuffix = if (gameModeEnabled) " · Game" else ""
-        hud.updateStatus("Live$modeSuffix · Mendengarkan...", showResume = false, showMic = true, micListening = true)
+        hud.updateStatus(activeListeningHudLabel(), showResume = false, showMic = true, micListening = true)
         onUpdateNotification("Live ($resolvedModel · $effectiveThinkingLevel$modeSuffix) · Mendengarkan")
+
+        sendThread = Thread({ wsSendLoop() }, "AgentDroid-Live-Send").apply {
+            isDaemon = true
+            start()
+        }
 
         observerThread = Thread({ screenObserverLoop() }, "AgentDroid-Live-Screen").apply {
             isDaemon = true
@@ -757,30 +884,39 @@ class GeminiLiveController(
         }
 
         // Only capture (hiding HUD briefly) when the active app/window actually changes — zero blinking!
-        // In Game Mode or sparse canvas screens, use zero-blink capture (hud = null, bounds masked in Rust).
+        // In Game Mode, sparse canvas screens, or landscape games, use zero-blink capture (hud = null).
         while (!stopped.get() && isStillCurrent()) {
             val fastVisualActive = gameModeEnabled || lastScreenWasSparseCanvas
             val pollMs = if (fastVisualActive) GAME_POLL_INTERVAL_MS else SCREEN_POLL_INTERVAL_MS
-            try {
-                Thread.sleep(pollMs)
-            } catch (_: InterruptedException) {
-                break
+            var interrupted = false
+            synchronized(observerWakeLock) {
+                try {
+                    observerWakeLock.wait(pollMs)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
             }
-            if (stopped.get() || !isStillCurrent()) break
+            if (interrupted || stopped.get() || !isStillCurrent()) break
             if (toolRunning.get() || pendingConfirm.get() != null) continue
             val a11y = AgentAccessibilityService.current() ?: continue
             val geom = screenCapture.currentGeometry()
             if (!geom.contentVisible || !geom.geometryVerified) continue
             val liveSig = a11y.peekActiveWindowSignature(geom.displayId)
-            if (!hasSentFirstScreen) {
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastProtectedAttemptMs >= PROTECTED_RETRY_BACKOFF_MS) {
-                    captureAndSendScreen(forceSend = false, hideHud = true)
+            val isLandscape = geom.width > geom.height
+            val hideHud = !fastVisualActive && !isLandscape
+            val backoffMs = if (lastProtectedWasDark) DARK_LOADING_RETRY_MS else PROTECTED_RETRY_BACKOFF_MS
+            val now = SystemClock.elapsedRealtime()
+            val backoffElapsed = (now - lastProtectedAttemptMs) >= backoffMs
+            if (!hasSentFirstScreen || lastCapturedSignature == null) {
+                if (backoffElapsed) {
+                    captureAndSendScreen(forceSend = false, hideHud = hideHud)
                 }
             } else if (fastVisualActive) {
-                captureAndSendScreen(forceSend = false, hideHud = false)
-            } else if (liveSig != null && liveSig != lastCapturedSignature && liveSig != lastAttemptedSignature) {
-                captureAndSendScreen(forceSend = false, hideHud = true)
+                if (backoffElapsed) {
+                    captureAndSendScreen(forceSend = false, hideHud = false)
+                }
+            } else if (liveSig != null && liveSig != lastCapturedSignature && backoffElapsed) {
+                captureAndSendScreen(forceSend = false, hideHud = hideHud)
             }
         }
     }
@@ -791,9 +927,15 @@ class GeminiLiveController(
         val displayLabel: String,
         val treeText: String,
         val sentFrame: Boolean,
+        val useVisualGrid: Boolean = false,
     )
 
-    private fun captureAndSendScreen(forceSend: Boolean, hideHud: Boolean = true): CapturedLiveState? {
+    private fun captureAndSendScreen(
+        forceSend: Boolean,
+        hideHud: Boolean = true,
+        sendContextText: Boolean = true,
+        enqueueOnControlChannel: Boolean = false,
+    ): CapturedLiveState? {
         if (stopped.get() || !isStillCurrent()) return null
         val a11y = AgentAccessibilityService.current() ?: return null
         val geom = screenCapture.currentGeometry()
@@ -805,14 +947,13 @@ class GeminiLiveController(
         )
         if (readiness.code.isProtected) {
             lastProtectedAttemptMs = SystemClock.elapsedRealtime()
+            lastProtectedWasDark = false
+            hudShowingProtected = true
             updateHudPassive("Live · Layar terlindungi")
             return CapturedLiveState("Layar terlindungi (${readiness.code.name})", "", "", "", false)
         }
         if (readiness.code != DiagCode.OK) {
             return null
-        }
-        if (readiness.signature != null) {
-            lastAttemptedSignature = readiness.signature
         }
 
         val hudBounds = hud.refreshBoundsSync()
@@ -831,8 +972,13 @@ class GeminiLiveController(
         } catch (_: Exception) {
             return null
         }
-        val captured = when (val out = screenCapture.captureAndIngest(sid, epoch, if (hideHud) hud else null)) {
-            is CaptureOutcome.Captured -> out
+        val captureOut = if (hideHud) {
+            screenCapture.captureAndIngest(sid, epoch, hud)
+        } else {
+            screenCapture.captureFastLatestNoHide(sid, epoch)
+        }
+        val captured = when (captureOut) {
+            is CaptureOutcome.Captured -> captureOut
             else -> return null
         }
         if (stopped.get() || !isStillCurrent()) return null
@@ -843,6 +989,8 @@ class GeminiLiveController(
         )
         if (tree.classification.code.isProtected) {
             lastProtectedAttemptMs = SystemClock.elapsedRealtime()
+            lastProtectedWasDark = false
+            hudShowingProtected = true
             updateHudPassive("Live · Layar terlindungi")
             return CapturedLiveState("Layar terlindungi (${tree.classification.code.name})", "", "", "", false)
         }
@@ -860,49 +1008,76 @@ class GeminiLiveController(
         } catch (_: Exception) {
             return null
         }
-        if (liveSnap.protectedReason != null) {
+        val protectedReason = liveSnap.protectedReason
+        if (protectedReason != null) {
             lastProtectedAttemptMs = SystemClock.elapsedRealtime()
-            updateHudPassive("Live · Layar terlindungi")
-            return CapturedLiveState(liveSnap.protectedReason, "", "", "", false)
+            val isDark = protectedReason.contains("PROT_SECURE_DARK") ||
+                protectedReason.contains("PROT_EMPTY_FRAME")
+            lastProtectedWasDark = isDark
+            hudShowingProtected = true
+            updateHudPassive(if (isDark) "Live · Memuat layar..." else "Live · Layar terlindungi")
+            return CapturedLiveState(protectedReason, "", "", "", false)
         }
 
+        val prevSparse = lastScreenWasSparseCanvas
         val sparseCanvas = VisualGridOverlay.isSparseCanvasTree(liveSnap.prunedTreeText)
         lastScreenWasSparseCanvas = sparseCanvas
         val useVisualGrid = gameModeEnabled || sparseCanvas
+        if (hudShowingProtected || sparseCanvas != prevSparse) {
+            hudShowingProtected = false
+            updateHudPassive(activeListeningHudLabel())
+        }
 
         val ws = webSocket ?: return null
         val displayLabel = "${liveSnap.displayWidth}x${liveSnap.displayHeight}"
         var sentFrame = false
         if ((!liveSnap.unchanged || forceSend) && liveSnap.jpegBytes.isNotEmpty() && ws.isOpen()) {
-            val outgoingJpeg = if (useVisualGrid) {
-                VisualGridOverlay.drawCoordinateGrid(
-                    jpegBytes = liveSnap.jpegBytes,
-                    displayWidth = liveSnap.displayWidth.toInt(),
-                    displayHeight = liveSnap.displayHeight.toInt(),
-                )
-            } else {
-                liveSnap.jpegBytes
-            }
+            val outgoingJpeg = VisualGridOverlay.prepareLiveFrameJpeg(
+                jpegBytes = liveSnap.jpegBytes,
+                displayWidth = liveSnap.displayWidth.toInt(),
+                displayHeight = liveSnap.displayHeight.toInt(),
+                drawGrid = useVisualGrid,
+            )
             val b64Jpeg = Base64.encodeToString(outgoingJpeg, Base64.NO_WRAP)
-            sentFrame = ws.sendText(GeminiLiveProtocol.buildVideoFrameMessage(b64Jpeg))
+            val videoMsg = GeminiLiveProtocol.buildVideoFrameMessage(b64Jpeg)
+            sentFrame = if (enqueueOnControlChannel) {
+                enqueueControl(videoMsg)
+            } else {
+                enqueueBackgroundVideo(videoMsg)
+            }
             if (sentFrame) {
                 hasSentFirstScreen = true
                 lastCapturedSignature = readiness.signature
-                val gridNote = if (useVisualGrid) {
-                    "\n[VISUAL_GRID_ACTIVE Display=$displayLabel] Gunakan garis grid koordinat (x, y) di gambar untuk tap(x, y) atau swipe secara akurat."
-                } else {
-                    ""
+                lastProtectedWasDark = false
+                if (sendContextText) {
+                    val contextKey = "${liveSnap.activePackage}|$displayLabel|$useVisualGrid|${liveSnap.prunedTreeText.hashCode()}"
+                    if (contextKey != lastSentContextKey) {
+                        lastSentContextKey = contextKey
+                        val gridNote = if (useVisualGrid) {
+                            "\n[VISUAL_GRID_ACTIVE Display=$displayLabel] Gunakan garis grid koordinat (x, y) di gambar untuk tap(x, y) atau swipe secara akurat."
+                        } else {
+                            ""
+                        }
+                        enqueueControl(
+                            GeminiLiveProtocol.buildContextTurnMessage(
+                                "[SCREEN] App=${liveSnap.activePackage} Display=$displayLabel\n${liveSnap.prunedTreeText}$gridNote",
+                            ),
+                        )
+                    }
                 }
-                ws.sendText(
-                    GeminiLiveProtocol.buildContextTurnMessage(
-                        "[SCREEN] App=${liveSnap.activePackage} Display=$displayLabel\n${liveSnap.prunedTreeText}$gridNote",
-                    ),
-                )
             }
         } else if (liveSnap.protectedReason == null && readiness.signature != null) {
             lastCapturedSignature = readiness.signature
+            lastProtectedWasDark = false
         }
-        return CapturedLiveState(null, liveSnap.activePackage, displayLabel, liveSnap.prunedTreeText, sentFrame)
+        return CapturedLiveState(
+            protectedReason = null,
+            activePackage = liveSnap.activePackage,
+            displayLabel = displayLabel,
+            treeText = liveSnap.prunedTreeText,
+            sentFrame = sentFrame,
+            useVisualGrid = useVisualGrid,
+        )
     }
 
     private fun executeToolCall(call: LiveFunctionCall) {
@@ -923,21 +1098,35 @@ class GeminiLiveController(
             } else {
                 null
             }
-            if (!hasSentFirstScreen) {
+            if (!hasSentFirstScreen || lastCapturedSignature == null) {
                 var attempts = 0
-                while (!hasSentFirstScreen && attempts < 3 && !stopped.get() && isStillCurrent()) {
-                    captureAndSendScreen(forceSend = true)
-                    if (!hasSentFirstScreen) {
+                while ((!hasSentFirstScreen || lastCapturedSignature == null) &&
+                    attempts < 3 && !stopped.get() && isStillCurrent()
+                ) {
+                    val hideHud = !gameModeEnabled && !lastScreenWasSparseCanvas && geomLive.width <= geomLive.height
+                    captureAndSendScreen(
+                        forceSend = true,
+                        hideHud = hideHud,
+                        sendContextText = false,
+                        enqueueOnControlChannel = true,
+                    )
+                    if (!hasSentFirstScreen || lastCapturedSignature == null) {
                         attempts += 1
                         try {
-                            Thread.sleep(200L)
+                            Thread.sleep(150L)
                         } catch (_: InterruptedException) {
                             break
                         }
                     }
                 }
             } else if (liveSigNow != null && liveSigNow != lastCapturedSignature) {
-                captureAndSendScreen(forceSend = false)
+                val hideHud = !gameModeEnabled && !lastScreenWasSparseCanvas && geomLive.width <= geomLive.height
+                captureAndSendScreen(
+                    forceSend = false,
+                    hideHud = hideHud,
+                    sendContextText = false,
+                    enqueueOnControlChannel = true,
+                )
             }
             val outcome = try {
                 session.evaluateLiveToolCall(call.id, call.name, call.argsJson)
@@ -1002,7 +1191,7 @@ class GeminiLiveController(
         } finally {
             toolRunning.set(false)
             if (!stopped.get() && isStillCurrent()) {
-                updateHudPassive(if (audioEngine.isMuted()) "Live · Mic bisu" else "Live · Mendengarkan...")
+                updateHudPassive(activeListeningHudLabel())
             }
         }
     }
@@ -1152,10 +1341,10 @@ class GeminiLiveController(
                 val lbl = target.label.trim().take(32)
                 if (lbl.isNotEmpty()) "ketuk \"$lbl\"" else "ketuk node"
             }
-            is AgentAction.Tap -> "ketuk koordinat"
+            is AgentAction.Tap -> "ketuk (${action.x},${action.y})"
             is AgentAction.LongPress -> "tekan lama"
             is AgentAction.Scroll -> "scroll ${action.direction.name.lowercase()}"
-            is AgentAction.Swipe -> "geser layar"
+            is AgentAction.Swipe -> "geser (${action.startX},${action.startY})->(${action.endX},${action.endY})"
             is AgentAction.TypeText -> {
                 if (action.sensitiveTarget) return
                 "ketik teks"
@@ -1221,22 +1410,34 @@ class GeminiLiveController(
     private fun settleThenReply(call: LiveFunctionCall, status: String, message: String) {
         val fastVisualActive = gameModeEnabled || lastScreenWasSparseCanvas
         val settleMs = when {
-            call.name == "open_app" -> 1_000L
-            fastVisualActive -> 220L
-            else -> 550L
+            call.name == "open_app" -> 700L
+            fastVisualActive -> 180L
+            else -> 350L
         }
         try {
             Thread.sleep(settleMs)
         } catch (_: InterruptedException) {
         }
-        val after = captureAndSendScreen(forceSend = true, hideHud = !fastVisualActive)
+        val geomNow = screenCapture.currentGeometry()
+        val hideHud = !fastVisualActive && geomNow.width <= geomNow.height
+        val after = captureAndSendScreen(
+            forceSend = true,
+            hideHud = hideHud,
+            sendContextText = false,
+            enqueueOnControlChannel = true,
+        )
+        val uiTree = if (after != null && after.useVisualGrid) {
+            "[VISUAL_GRID_ACTIVE Display=${after.displayLabel}]\n${after.treeText}"
+        } else {
+            after?.treeText.orEmpty()
+        }
         sendToolResult(
             call = call,
             status = status,
             message = message,
             activePackage = after?.activePackage.orEmpty(),
             display = after?.displayLabel.orEmpty(),
-            uiTree = after?.treeText.orEmpty(),
+            uiTree = uiTree,
         )
     }
 
@@ -1248,9 +1449,8 @@ class GeminiLiveController(
         display: String = "",
         uiTree: String = "",
     ) {
-        val ws = webSocket ?: return
-        if (!stopped.get() && ws.isOpen()) {
-            ws.sendText(
+        if (!stopped.get() && webSocket?.isOpen() == true) {
+            enqueueControl(
                 GeminiLiveProtocol.buildToolResponseMessage(
                     callId = call.id,
                     name = call.name,
@@ -1279,7 +1479,8 @@ class GeminiLiveController(
 
     companion object {
         private const val SCREEN_POLL_INTERVAL_MS = 1_500L
-        private const val GAME_POLL_INTERVAL_MS = 1_200L
+        private const val GAME_POLL_INTERVAL_MS = 1_000L
+        private const val DARK_LOADING_RETRY_MS = 1_200L
         private const val PROTECTED_RETRY_BACKOFF_MS = 6_000L
         private const val CONFIRM_TIMEOUT_MS = 30_000L
     }

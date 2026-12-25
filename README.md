@@ -4,7 +4,7 @@
 
 **A lightweight, non-root Android AI voice &amp; screen agent built with a Rust core and pure-platform Kotlin XML — Pure Monochrome Voice-First UI featuring real-time 2-way Gemini Live voice control, smart multi-step thinking, encrypted on-device habit memory &amp; playbooks, visual coordinate grid for casual games, and a draggable pill HUD.**
 
-[![Android APK](https://img.shields.io/badge/Android%20APK-v0.3.0-0ea5e9?style=for-the-badge&logo=android&logoColor=white)](https://github.com/SiddiqUnknown/AgentDroid/releases/latest)
+[![Android APK](https://img.shields.io/badge/Android%20APK-v0.3.1-0ea5e9?style=for-the-badge&logo=android&logoColor=white)](https://github.com/SiddiqUnknown/AgentDroid/releases/latest)
 [![Gemini Live](https://img.shields.io/badge/Gemini%20Live-gemini--live--1-14b8a6?style=for-the-badge&logo=googlegemini&logoColor=white)](https://ai.google.dev/)
 [![Core](https://img.shields.io/badge/Core-Rust%20%2B%20Kotlin%20XML-f97316?style=for-the-badge&logo=rust&logoColor=white)](#tech-stack)
 [![Support on Saweria](https://img.shields.io/badge/Support-Saweria-f59e0b?style=for-the-badge&logo=buymeacoffee&logoColor=white)](https://saweria.co/SiddiqNakKaya)
@@ -20,7 +20,9 @@
 ## Why AgentDroid?
 
 - **Real-Time 2-Way Voice (`Gemini Live`)** — Full-duplex WebSocket streaming (`gemini-live-1` / `gemini-4-live`, 16 kHz PCM in / 24 kHz PCM out) with hardware AEC/NS and speakerphone echo suppression, plus text-command REST fallback (`gemini-3.8-flash`).
-- **Smart Multi-Step Reasoning** — Configurable Live thinking depth (`MINIMAL` / `LOW` / `MEDIUM`) with `NON_BLOCKING` tools, self-verification after each action, and installed-app awareness (`list_installed_apps`) for OEM phones (Infinix/HiOS, Xiaomi, Samsung).
+- **In-App Auto-Updater (1-Tap In-Place Update)** — Silently checks GitHub Releases on launch, verifies APK ZIP magic + SHA-256 over pinned HTTPS, and installs updates in-place via Android `PackageInstaller` so your API key, memories, and Accessibility permissions stay intact (also available in **Settings → Periksa pembaruan**).
+- **Low-Latency Live & Landscape Game Adaptation** — Defaults to `MINIMAL` instant Live thinking, prioritized async WebSocket queues (`control > audio > video`), compact `768px` Live JPEG frames, and automatic landscape HUD placement (top-center, notch-safe) for fullscreen games like **Clash of Clans**.
+- **Smart Multi-Step Reasoning** — Configurable Live thinking depth (`MINIMAL` / `LOW` / `MEDIUM`) with `NON_BLOCKING` tools, self-verification after each action, and installed-app awareness (`list_installed_apps`) for OEM phones (Infinix/HiOS, Xiaomi, Samsung) including game aliases (`coc`, `mlbb`, `ff`, `pubg`, `roblox`, `genshin`, `minecraft`).
 - **Encrypted On-Device Habit Memory & Playbooks** — Teach preferences by voice (*"ingat ya, kalau putar musik buka YouTube Music"*) and auto-learn recurring app workflows, encrypted locally via Android Keystore AES-256-GCM with strict secret/OTP/banking sanitization and 1-tap reset in Settings.
 - **Visual Coordinate Grid & Casual Game Mode** — Auto-activates on canvas/game apps (or via Settings toggle), drawing a display-pixel `(x, y)` grid strictly on the privacy-masked frame sent to Gemini (never shown on your screen) with fast zero-blink refresh.
 - **Pure Monochrome Voice-First UI** — High-contrast obsidian &amp; crisp white design matching the custom geometric brand mark, with a 1-tap **"Mulai Gemini Live"** hero button and a dedicated **Live Model** selector (`gemini-live-1` / `gemini-4-live`) separate from collapsed **Advanced (REST Text)** settings.
@@ -37,7 +39,7 @@
 4. Grant **Display over other apps**, **Microphone** (for Gemini Live), and **Battery optimization exemption**.
 5. Open **Settings (⚙)** in AgentDroid, save your Gemini API key (encrypted in Android Keystore), grant Privacy Consent, and tap the **Mic** button to start talking.
 
-> **Upgrading from `v0.2.0` / `v0.1.0-r3.1`?** Install `AgentDroid-debug.apk` directly over the existing app (`versionCode 3` / `versionName 0.3.0`, same `dev.agentdroid` package and signing key) so your encrypted Gemini API key and habit memories stay intact.
+> **Upgrading from `v0.3.0` / `v0.2.0` / `v0.1.0-r3.1`?** Install `AgentDroid-debug.apk` directly over the existing app (`versionCode 4` / `versionName 0.3.1`, same `dev.agentdroid` package and signing key) so your encrypted Gemini API key and habit memories stay intact. From `v0.3.1` onward, future updates appear automatically inside the app!
 
 ---
 
