@@ -128,7 +128,7 @@ class MainUiStateAndGuidanceTest {
             assertTrue("blank pause title for ${code.name}", pause.title.isNotBlank())
             assertTrue("blank pause explanation for ${code.name}", pause.explanation.isNotBlank())
             assertTrue("blank pause recovery for ${code.name}", pause.recovery.isNotBlank())
-            assertEquals(rawPause, pause.compactLine)
+            assertEquals("STEP:${code.name} rw=1 rc=1 app=1 ovl=0 sys=2 n=9 frm=OK", pause.compactLine)
 
             val rawEnd = "STOP:${code.name} — msg"
             val end = DiagnosticGuidance.describeEnd(rawEnd)
@@ -150,6 +150,10 @@ class MainUiStateAndGuidanceTest {
 
         assertNotNull(DiagnosticGuidance.describePause("None").title)
         assertNotNull(DiagnosticGuidance.describeEnd("Running").title)
+        assertFalse(
+            DiagnosticGuidance.describeEnd("STOP:API_HTTP_403 sid=7 st=2 tx=2 rx=2 http=403 — AIzaFAKEKEY com.secret.bank")
+                .compactLine.contains("AIzaFAKEKEY"),
+        )
         assertEquals(3, CommandExamples.exampleResIds(false).size)
         assertEquals(3, CommandExamples.exampleResIds(true).size)
     }

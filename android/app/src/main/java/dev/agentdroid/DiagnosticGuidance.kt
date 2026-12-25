@@ -16,8 +16,141 @@ object DiagnosticGuidance {
 
     private val CODE_BY_NAME: Map<String, DiagCode> =
         DiagCode.values().associateBy { it.name }
+    private val STAGE_BY_TOKEN: Map<String, ApiKeyTimeoutStage> =
+        ApiKeyTimeoutStage.values().associateBy { it.wireToken }
 
     private val TOKEN_REGEX = Regex("""^(?:PRE|CAP|POST|STEP|CONF|DISP|STOP):([A-Z0-9_]+)""")
+    private val PLAIN_SID_REGEX = Regex("""^(?:None|Running) \(sid=([0-9]{1,12})\)$""")
+    private val SID_TOKEN_REGEX = Regex("""(?:^|\s)sid=([0-9]{1,12})(?:\s|$)""")
+    private val ST_TOKEN_REGEX = Regex("""(?:^|\s)st=([0-9]{1,3})(?:\s|$)""")
+    private val TX_TOKEN_REGEX = Regex("""(?:^|\s)tx=([0-9]{1,3})(?:\s|$)""")
+    private val RX_TOKEN_REGEX = Regex("""(?:^|\s)rx=([0-9]{1,3})(?:\s|$)""")
+    private val HTTP_TOKEN_REGEX = Regex("""(?:^|\s)http=([0-9]{3})(?:\s|$)""")
+    private val STG_TOKEN_REGEX = Regex("""(?:^|\s)stg=([A-Z_]+)(?:\s|$)""")
+    private val MS_TOKEN_REGEX = Regex("""(?:^|\s)ms=([0-9]{1,6})(?:\s|$)""")
+
+    fun isNoPausePlaceholder(rawSummary: String): Boolean {
+        val clean = rawSummary.trim()
+        return clean.isEmpty() ||
+            clean == "None" ||
+            clean == "None (current session)" ||
+            (clean.startsWith("None ") && PLAIN_SID_REGEX.matches(clean))
+    }
+
+    fun isRunningPlaceholder(rawSummary: String): Boolean {
+        val clean = rawSummary.trim()
+        return clean == "Running" || (clean.startsWith("Running ") && PLAIN_SID_REGEX.matches(clean))
+    }
+
+    fun extractSessionId(rawSummary: String): Long? {
+        val clean = rawSummary.trim()
+        PLAIN_SID_REGEX.find(clean)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0L }?.let { return it }
+        val head = clean.substringBefore(" — ")
+        return SID_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it > 0L }
+    }
+
+    /**
+     * Prevents a stale pause recorded by an older session from appearing under a newer session.
+     * Legacy entries without `sid` stay correlated only when `endRaw` also lacks `sid`.
+     */
+    fun isPauseCorrelatedWithEnd(pauseRaw: String, endRaw: String): Boolean {
+        val pauseSid = extractSessionId(pauseRaw)
+        val endSid = extractSessionId(endRaw)
+        return when {
+            pauseSid != null && endSid != null -> pauseSid == endSid
+            endSid != null && pauseSid == null -> false
+            else -> true
+        }
+    }
+
+    fun parseTelemetry(rawSummary: String): SessionDiagTelemetry? {
+        val clean = rawSummary.trim()
+        val head = clean.substringBefore(" — ")
+        val sid = extractSessionId(clean)
+        val st = ST_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 0..999 }
+        val tx = TX_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 0..999 }
+        val rx = RX_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 0..999 }
+        val http = HTTP_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 100..599 }
+        val stage = STG_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.let { STAGE_BY_TOKEN[it] }
+        val ms = MS_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it in 0L..600_000L }
+        if (sid == null && st == null && tx == null && rx == null && http == null && stage == null && ms == null) {
+            return null
+        }
+        return SessionDiagTelemetry(
+            sessionId = sid,
+            stepAttempts = st,
+            postsSent = tx,
+            httpReplies = rx,
+            httpStatus = http,
+            timeoutStage = stage,
+            elapsedMs = ms,
+        )
+    }
+
+    private val RW_TOKEN_REGEX = Regex("""(?:^|\s)rw=([01])(?:\s|$)""")
+    private val RC_TOKEN_REGEX = Regex("""(?:^|\s)rc=([01])(?:\s|$)""")
+    private val APP_TOKEN_REGEX = Regex("""(?:^|\s)app=([0-9]{1,3})(?:\s|$)""")
+    private val OVL_TOKEN_REGEX = Regex("""(?:^|\s)ovl=([0-9]{1,3})(?:\s|$)""")
+    private val SYS_TOKEN_REGEX = Regex("""(?:^|\s)sys=([0-9]{1,3})(?:\s|$)""")
+    private val N_TOKEN_REGEX = Regex("""(?:^|\s)n=([0-9]{1,5})(?:\s|$)""")
+    private val FRM_TOKEN_REGEX = Regex("""(?:^|\s)frm=([A-Z]{2,6})(?:\s|$)""")
+    private val FRAME_TAGS: Set<String> = DiagFrameStatus.values().map { it.tag }.toSet()
+
+    private fun buildCompactSanitizedLine(
+        prefix: String,
+        code: DiagCode,
+        cleanRaw: String,
+        telemetry: SessionDiagTelemetry?,
+    ): String {
+        val head = cleanRaw.substringBefore(" — ")
+        return buildString {
+            append(prefix)
+            append(':')
+            append(code.name)
+            RW_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.let { append(" rw=").append(it) }
+            RC_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.let { append(" rc=").append(it) }
+            APP_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.let { append(" app=").append(it) }
+            OVL_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.let { append(" ovl=").append(it) }
+            SYS_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.let { append(" sys=").append(it) }
+            N_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.let { append(" n=").append(it) }
+            FRM_TOKEN_REGEX.find(head)?.groupValues?.get(1)?.takeIf { it in FRAME_TAGS }?.let {
+                append(" frm=").append(it)
+            }
+            telemetry?.sessionId?.let { append(" sid=").append(it) }
+            telemetry?.stepAttempts?.let { append(" st=").append(it) }
+            telemetry?.postsSent?.let { append(" tx=").append(it) }
+            telemetry?.httpReplies?.let { append(" rx=").append(it) }
+            telemetry?.httpStatus?.let { append(" http=").append(it) }
+            telemetry?.timeoutStage?.let { append(" stg=").append(it.wireToken) }
+            telemetry?.elapsedMs?.let { append(" ms=").append(it) }
+        }
+    }
+
+    private fun timeoutStageLabel(stage: ApiKeyTimeoutStage): String = when (stage) {
+        ApiKeyTimeoutStage.DNS -> "resolusi DNS"
+        ApiKeyTimeoutStage.TCP_CONNECT -> "koneksi TCP"
+        ApiKeyTimeoutStage.TLS_HANDSHAKE -> "jabat tangan HTTPS/TLS"
+        ApiKeyTimeoutStage.REQUEST_WRITE -> "pengiriman permintaan"
+        ApiKeyTimeoutStage.FIRST_BYTE -> "menunggu byte pertama dari server"
+        ApiKeyTimeoutStage.RESPONSE_HEADERS -> "membaca header HTTP"
+        ApiKeyTimeoutStage.RESPONSE_BODY -> "membaca isi respons HTTP"
+        ApiKeyTimeoutStage.CHUNK_TERMINATOR -> "menunggu akhir chunk HTTP"
+    }
+
+    private fun formatTelemetrySuffix(code: DiagCode, telemetry: SessionDiagTelemetry?): String? {
+        if (telemetry == null) return null
+        val parts = mutableListOf<String>()
+        telemetry.sessionId?.let { parts.add("Sesi #$it") }
+        telemetry.stepAttempts?.let { parts.add("$it langkah") }
+        telemetry.postsSent?.let { parts.add("$it POST terkirim") }
+        telemetry.httpReplies?.let { parts.add("$it balasan HTTP") }
+        telemetry.httpStatus?.let { parts.add("HTTP $it") }
+        if (code == DiagCode.MODEL_TIMEOUT && telemetry.timeoutStage != null) {
+            parts.add("tahap: ${timeoutStageLabel(telemetry.timeoutStage)}")
+        }
+        telemetry.elapsedMs?.let { parts.add("$it ms") }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+    }
 
     fun extractCode(rawSummary: String): DiagCode? {
         val match = TOKEN_REGEX.find(rawSummary.trim()) ?: return null
@@ -26,13 +159,14 @@ object DiagnosticGuidance {
 
     fun describePause(rawSummary: String): GuidanceEntry {
         val clean = rawSummary.trim().ifEmpty { "None" }
-        if (clean == "None" || clean == "None (current session)") {
+        if (isNoPausePlaceholder(clean)) {
+            val sid = extractSessionId(clean)
             return GuidanceEntry(
                 title = "Belum ada jeda",
                 explanation = "Sesi saat ini belum pernah dijeda oleh pemeriksaan keamanan atau layanan.",
                 recovery = "Tidak ada tindakan yang diperlukan.",
                 code = null,
-                compactLine = clean,
+                compactLine = if (sid != null) "None (sid=$sid)" else if (clean == "None (current session)") clean else "None",
             )
         }
         val code = extractCode(clean) ?: return GuidanceEntry(
@@ -40,15 +174,19 @@ object DiagnosticGuidance {
             explanation = "Ringkasan jeda tidak menggunakan kode diagnostik yang dikenal sehingga rincian mentah tidak ditampilkan.",
             recovery = "Periksa layar aktif, lalu tekan Lanjutkan atau mulai sesi baru jika sudah aman.",
             code = DiagCode.STEP_PAUSED_UNKNOWN,
-            compactLine = clean,
+            compactLine = "STEP:STEP_PAUSED_UNKNOWN",
         )
-        val (title, explanation, recovery) = pauseCopyFor(code)
+        val telemetry = parseTelemetry(clean)
+        val phasePrefix = clean.substringBefore(':').takeIf { it in setOf("PRE", "CAP", "POST", "STEP", "CONF", "DISP", "STOP") } ?: "STEP"
+        val (title, baseExplanation, recovery) = pauseCopyFor(code)
+        val telLine = formatTelemetrySuffix(code, telemetry)
+        val explanation = if (telLine != null) "$baseExplanation\n$telLine" else baseExplanation
         return GuidanceEntry(
             title = title,
             explanation = explanation,
             recovery = recovery,
             code = code,
-            compactLine = clean,
+            compactLine = buildCompactSanitizedLine(phasePrefix, code, clean, telemetry),
         )
     }
 
@@ -60,32 +198,41 @@ object DiagnosticGuidance {
                 explanation = "Hasil akhir sesi akan muncul di sini setelah sesi berhenti atau selesai.",
                 recovery = "Siapkan prasyarat wajib lalu tekan Mulai sesi.",
                 code = null,
-                compactLine = clean,
+                compactLine = "None",
             )
         }
-        if (clean == "Running") {
+        if (isRunningPlaceholder(clean)) {
+            val sid = extractSessionId(clean)
             return GuidanceEntry(
                 title = "Sesi sedang berjalan",
-                explanation = "Agen aktif atau menunggu tindakan berikutnya.",
+                explanation = if (sid != null) {
+                    "Agen aktif atau menunggu tindakan berikutnya.\nSesi #$sid"
+                } else {
+                    "Agen aktif atau menunggu tindakan berikutnya."
+                },
                 recovery = "Gunakan HUD, notifikasi, tombol Hentikan sesi, atau Volume Naik/Turun untuk berhenti darurat.",
                 code = null,
-                compactLine = clean,
+                compactLine = if (sid != null) "Running (sid=$sid)" else "Running",
             )
         }
         val code = extractCode(clean) ?: return GuidanceEntry(
             title = "Sesi berakhir",
-            explanation = "Ringkasan akhir sesi tersimpan secara lokal.",
+            explanation = "Ringkasan akhir sesi tidak menggunakan kode diagnostik yang dikenal sehingga rincian mentah tidak ditampilkan.",
             recovery = "Tekan Mulai sesi bila ingin menjalankan tugas baru.",
             code = null,
-            compactLine = clean,
+            compactLine = "STOP:UNKNOWN_ERR",
         )
-        val (title, explanation, recovery) = endCopyFor(code)
+        val telemetry = parseTelemetry(clean)
+        val phasePrefix = clean.substringBefore(':').takeIf { it in setOf("PRE", "CAP", "POST", "STEP", "CONF", "DISP", "STOP") } ?: "STOP"
+        val (title, baseExplanation, recovery) = endCopyFor(code)
+        val telLine = formatTelemetrySuffix(code, telemetry)
+        val explanation = if (telLine != null) "$baseExplanation\n$telLine" else baseExplanation
         return GuidanceEntry(
             title = title,
             explanation = explanation,
             recovery = recovery,
             code = code,
-            compactLine = clean,
+            compactLine = buildCompactSanitizedLine(phasePrefix, code, clean, telemetry),
         )
     }
 
@@ -300,6 +447,25 @@ object DiagnosticGuidance {
             "Penyedia model mengembalikan galat HTTP atau respons tindakan tidak valid.",
             "Gunakan tombol Uji kunci di Pengaturan untuk memeriksa status kunci dan model.",
         )
+        DiagCode.API_HTTP_400_KEY,
+        DiagCode.API_HTTP_400,
+        DiagCode.API_HTTP_401,
+        DiagCode.API_HTTP_403,
+        DiagCode.API_HTTP_404,
+        DiagCode.API_HTTP_429,
+        DiagCode.API_HTTP_503,
+        DiagCode.API_HTTP_5XX,
+        DiagCode.API_HTTP_ERR,
+        DiagCode.NET_DNS,
+        DiagCode.NET_TCP,
+        DiagCode.NET_TLS,
+        DiagCode.NET_ERR,
+        DiagCode.TOOL_RESP_ERR,
+        DiagCode.FRAME_INVALID,
+        DiagCode.CONFIG_ERR,
+        DiagCode.BRIDGE_ERR,
+        DiagCode.UNKNOWN_ERR,
+        -> endCopyFor(code)
         DiagCode.OK -> Triple(
             "Siap",
             "Tidak ada kendala pada pemeriksaan terakhir.",
@@ -413,6 +579,96 @@ object DiagnosticGuidance {
             "Galat penyedia model",
             "Terjadi kesalahan koneksi/API/respons model yang menghentikan sesi.",
             "Buka Pengaturan dan jalankan Uji kunci untuk memastikan kunci dan model valid.",
+        )
+        DiagCode.API_HTTP_400_KEY -> Triple(
+            "Kunci API ditolak (HTTP 400)",
+            "Server Gemini menolak kunci API sebagai tidak valid atau kedaluwarsa.",
+            "Salin ulang kunci API Gemini yang aktif dari Google AI Studio lalu simpan kembali di Pengaturan.",
+        )
+        DiagCode.API_HTTP_400 -> Triple(
+            "Permintaan ditolak server (HTTP 400)",
+            "Server Gemini menolak format permintaan pada langkah ini.",
+            "Periksa nama model di Pengaturan (gunakan default gemini-3.8-flash), lalu jalankan Uji kunci.",
+        )
+        DiagCode.API_HTTP_401 -> Triple(
+            "Autentikasi ditolak (HTTP 401)",
+            "Server Gemini menolak autentikasi permintaan sesi.",
+            "Pastikan kunci API di Pengaturan benar, lengkap tanpa spasi, dan masih aktif.",
+        )
+        DiagCode.API_HTTP_403 -> Triple(
+            "Akses ditolak server (HTTP 403)",
+            "Kunci atau proyek Gemini tidak memiliki izin untuk permintaan ini.",
+            "Periksa izin Gemini API, pembatasan kunci, dan status proyek di Google AI Studio/Cloud.",
+        )
+        DiagCode.API_HTTP_404 -> Triple(
+            "Model atau endpoint tidak ditemukan (HTTP 404)",
+            "Nama model atau alamat endpoint tidak ditemukan di server Gemini.",
+            "Periksa penulisan nama model di Pengaturan atau kembali ke gemini-3.8-flash.",
+        )
+        DiagCode.API_HTTP_429 -> Triple(
+            "Kuota atau batas kecepatan terlampaui (HTTP 429)",
+            "Permintaan melewati batas kecepatan atau kuota proyek Gemini.",
+            "Tunggu beberapa saat lalu mulai ulang sesi, atau periksa kuota dan penagihan proyek Anda.",
+        )
+        DiagCode.API_HTTP_503 -> Triple(
+            "Layanan Gemini sementara tidak tersedia (HTTP 503)",
+            "Server Gemini sedang mengalami beban tinggi atau gangguan sementara.",
+            "Tunggu beberapa saat lalu jalankan sesi kembali.",
+        )
+        DiagCode.API_HTTP_5XX -> Triple(
+            "Gangguan internal server Gemini (HTTP 5xx)",
+            "Server Gemini mengembalikan galat internal.",
+            "Tunggu beberapa saat lalu coba mulai sesi kembali.",
+        )
+        DiagCode.API_HTTP_ERR -> Triple(
+            "Status HTTP gagal tidak terduga",
+            "Server mengembalikan status HTTP gagal yang tidak dikenali.",
+            "Jalankan Uji kunci di Pengaturan atau coba kembali beberapa saat lagi.",
+        )
+        DiagCode.NET_DNS -> Triple(
+            "Alamat server gagal diselesaikan (DNS)",
+            "Perangkat gagal mencari alamat server Gemini.",
+            "Periksa koneksi internet, DNS pribadi, atau VPN lalu coba mulai sesi lagi.",
+        )
+        DiagCode.NET_TCP -> Triple(
+            "Koneksi TCP ke server gagal",
+            "Permintaan berhenti sebelum berhasil membuka koneksi ke server Gemini.",
+            "Periksa jaringan Wi-Fi/seluler atau firewall, lalu coba mulai sesi kembali.",
+        )
+        DiagCode.NET_TLS -> Triple(
+            "Jabat tangan aman HTTPS/TLS gagal",
+            "Koneksi terenkripsi ke server Gemini gagal sebelum permintaan dikirim.",
+            "Periksa tanggal dan jam perangkat, VPN, atau proxy jaringan lalu coba lagi.",
+        )
+        DiagCode.NET_ERR -> Triple(
+            "Gangguan jaringan",
+            "Koneksi ke server Gemini terputus saat langkah sesi berjalan.",
+            "Pastikan koneksi internet stabil lalu coba mulai sesi kembali.",
+        )
+        DiagCode.TOOL_RESP_ERR -> Triple(
+            "Respons tindakan model tidak valid",
+            "Server merespons, tetapi isi JSON atau panggilan alat tidak memenuhi format aman.",
+            "Coba ulangi tugas atau pastikan menggunakan model default gemini-3.8-flash.",
+        )
+        DiagCode.FRAME_INVALID -> Triple(
+            "Bingkai tangkapan layar tidak valid",
+            "Tangkapan layar untuk langkah ini hilang atau gagal dikodekan.",
+            "Mulai ulang sesi dan pilih opsi Seluruh layar (Entire screen) pada izin tangkapan.",
+        )
+        DiagCode.CONFIG_ERR -> Triple(
+            "Konfigurasi sesi tidak valid",
+            "Pengaturan model, kunci API, atau parameter sesi ditolak validasi lokal.",
+            "Buka Pengaturan, periksa model/batas langkah/kunci API, lalu simpan ulang.",
+        )
+        DiagCode.BRIDGE_ERR -> Triple(
+            "Galat jembatan internal aplikasi",
+            "Terjadi kesalahan komunikasi atau status internal antara Android dan inti Rust.",
+            "Tutup lalu buka ulang aplikasi AgentDroid sebelum memulai sesi baru.",
+        )
+        DiagCode.UNKNOWN_ERR -> Triple(
+            "Galat sesi tidak terklasifikasi",
+            "Sesi berhenti karena alasan yang belum masuk kategori diagnostik aman.",
+            "Buka Detail untuk melihat kode aman dan jalankan Uji kunci di Pengaturan.",
         )
         else -> {
             val (title, explanation, recovery) = pauseCopyFor(code)

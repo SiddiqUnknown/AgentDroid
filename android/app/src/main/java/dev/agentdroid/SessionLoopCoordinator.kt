@@ -71,10 +71,16 @@ class SessionLoopCoordinator(
             val reason: String,
             val diagnostic: LocalDiagnostic? = null,
         ) : StepResult()
-        data class Done(val summary: String) : StepResult()
+        data class Done(
+            val summary: String,
+            val diagnostic: LocalDiagnostic? = null,
+        ) : StepResult()
         object Stopped : StepResult()
         data class RetryableStepError(val message: String, val delayMs: Long) : StepResult()
-        data class FatalError(val message: String) : StepResult()
+        data class FatalError(
+            val message: String,
+            val diagnostic: LocalDiagnostic? = null,
+        ) : StepResult()
     }
 
     sealed class ResolveResult {
@@ -87,7 +93,10 @@ class SessionLoopCoordinator(
     sealed class ExecutionResult {
         object CompletedContinue : ExecutionResult()
         object AbortedStale : ExecutionResult()
-        data class FatalError(val message: String) : ExecutionResult()
+        data class FatalError(
+            val message: String,
+            val diagnostic: LocalDiagnostic? = null,
+        ) : ExecutionResult()
     }
 
     interface Port {
@@ -244,7 +253,7 @@ class SessionLoopCoordinator(
                             scheduleNextStepOnWorker(400L)
                         }
                         is ExecutionResult.AbortedStale -> Unit
-                        is ExecutionResult.FatalError -> terminateOnWorker(exec.message)
+                        is ExecutionResult.FatalError -> terminateOnWorker(exec.message, exec.diagnostic)
                     }
                 }
                 is ResolveResult.Denied -> {
@@ -523,7 +532,7 @@ class SessionLoopCoordinator(
                         scheduleNextStepOnWorker(400L)
                     }
                     is ExecutionResult.AbortedStale -> Unit
-                    is ExecutionResult.FatalError -> terminateOnWorker(exec.message)
+                    is ExecutionResult.FatalError -> terminateOnWorker(exec.message, exec.diagnostic)
                 }
             }
             is StepResult.SkipUnchanged -> {
@@ -637,7 +646,7 @@ class SessionLoopCoordinator(
                 resetFocusRetryBudget()
                 // Store Done summary strictly via volatile callback (never logged or persisted).
                 port.onSessionDoneSummary(result.summary)
-                val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.DONE)
+                val diag = result.diagnostic ?: LocalDiagnostic(DiagPhase.STOP, DiagCode.DONE)
                 port.emitStatus(diag.formatSummaryLine())
                 terminateOnWorker(diag.formatNotification(), diag)
             }
@@ -654,7 +663,7 @@ class SessionLoopCoordinator(
             is StepResult.FatalError -> {
                 resetFocusRetryBudget()
                 port.emitStatus(result.message)
-                terminateOnWorker(result.message)
+                terminateOnWorker(result.message, result.diagnostic)
             }
         }
     }

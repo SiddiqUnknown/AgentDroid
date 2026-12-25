@@ -381,6 +381,8 @@ class UiVisualRenderTest {
         assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.diagDetailContainer).visibility)
         assertTrue(activity.findViewById<TextView>(R.id.diagLastPauseText).text.contains("STEP:SENSITIVE_TARGET"))
         assertTrue(activity.findViewById<TextView>(R.id.diagLastEndText).text.contains("STOP:DONE"))
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.endRecoveryText).visibility)
+        assertTrue(activity.findViewById<TextView>(R.id.endRecoveryText).text.toString().startsWith("Cara pulih:"))
 
         // P2-7: Transient Done summary MUST NOT enter savedInstanceState Bundle or diagnostics.
         val bundle = Bundle()
@@ -743,5 +745,46 @@ class UiVisualRenderTest {
         )
         assertNotNull(act2)
         assertFalse(bundle.toString().contains("enc_api_key"))
+    }
+
+    @Test
+    fun endRecoveryAndSessionCorrelationHideStalePauseFromOlderSession() {
+        applyFontScale(1.0f)
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+        val activity = controller.get()
+        activity.readinessSourceOverride = { readyInput() }
+        // Stale pause from session 4 vs current terminal result from session 5.
+        activity.diagnosticsOverride =
+            "STEP:PROT_SECURE_DARK sid=4 st=1 tx=0 rx=0" to
+                "STOP:API_HTTP_429 sid=5 st=2 tx=2 rx=2 http=429"
+        controller.start().resume().visible()
+        activity.applySessionSnapshot(SessionUiSnapshot(SessionUiPhase.IDLE, "STOP:API_HTTP_429"))
+        ShadowLooper.idleMainLooper()
+
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.pauseGuideBox).visibility)
+        assertTrue(activity.findViewById<TextView>(R.id.endTitleText).text.toString().contains("429"))
+        assertTrue(activity.findViewById<TextView>(R.id.endExplanationText).text.toString().contains("Sesi #5"))
+        assertTrue(activity.findViewById<TextView>(R.id.endExplanationText).text.toString().contains("2 POST terkirim"))
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.endRecoveryText).visibility)
+        assertTrue(activity.findViewById<TextView>(R.id.endRecoveryText).text.toString().startsWith("Cara pulih:"))
+
+        // When pause and end share sid=5, pause card MUST be visible.
+        activity.diagnosticsOverride =
+            "STEP:PROT_SECURE_DARK sid=5 st=1 tx=1 rx=1" to
+                "STOP:API_HTTP_429 sid=5 st=2 tx=2 rx=2 http=429"
+        activity.refreshAllUi()
+        ShadowLooper.idleMainLooper()
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.pauseGuideBox).visibility)
+
+        // Check narrow 320dp + 2.0x font scale renders endRecoveryText cleanly with zero overflow/overlap.
+        applyFontScale(2.0f)
+        val d = activity.resources.displayMetrics.density
+        val w320 = (320f * d).toInt()
+        val (laidOut, _) = measureAndRenderToPng(
+            activity.findViewById(R.id.mainScrollView),
+            w320,
+            "08_end_recovery_320dp_2_0x.png",
+        )
+        assertLayoutQuality(laidOut, d, w320, "08_end_recovery_320dp_2_0x")
     }
 }

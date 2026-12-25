@@ -379,6 +379,14 @@
                     android:layout_marginTop="@dimen/space_4"
                     android:textColor="@color/text_secondary"
                     android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/endRecoveryText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:textColor="@color/status_info_text"
+                    android:textSize="13sp" />
             </LinearLayout>
 
             <!-- Collapsible technical diagnostic details (hidden by default) -->

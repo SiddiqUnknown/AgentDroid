@@ -6,7 +6,9 @@ use serde_json::json;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::brain::gemini_http::{validate_model_name, GeminiHttpBrain, DEFAULT_GEMINI_MODEL};
+use crate::brain::gemini_http::{
+    session_diag_code, validate_model_name, GeminiHttpBrain, DEFAULT_GEMINI_MODEL,
+};
 use crate::brain::{
     AgentAction, BrainError, BrainProvider, BrainRequest, CancelSignal, HistoryTurn, RawToolCall,
     ScrollDirection,
@@ -124,6 +126,18 @@ pub enum ResolveOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SessionDiagnosticsSnapshot {
+    pub session_id: u64,
+    pub step_attempts: u32,
+    pub posts_sent: u32,
+    pub http_replies_received: u32,
+    pub last_http_status: u16,
+    pub last_timeout_stage: String,
+    pub last_elapsed_ms: u64,
+    pub last_error_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ActionExecutionResult {
     pub success: bool,
     pub message: String,
@@ -200,6 +214,12 @@ struct SessionInner {
     last_stop_code: String,
     last_frame_status: StepFrameStatus,
     last_pruned_node_count: u32,
+    posts_sent: u32,
+    http_replies_received: u32,
+    last_http_status: u16,
+    last_timeout_stage: &'static str,
+    last_elapsed_ms: u64,
+    last_error_code: &'static str,
 }
 
 impl SessionInner {
@@ -331,6 +351,12 @@ impl SessionCore {
                 last_stop_code: String::new(),
                 last_frame_status: StepFrameStatus::None,
                 last_pruned_node_count: 0,
+                posts_sent: 0,
+                http_replies_received: 0,
+                last_http_status: 0,
+                last_timeout_stage: "",
+                last_elapsed_ms: 0,
+                last_error_code: "",
             }),
         })
     }
@@ -371,6 +397,20 @@ impl SessionCore {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .last_pruned_node_count
+    }
+
+    pub fn diagnostics_snapshot(&self) -> SessionDiagnosticsSnapshot {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        SessionDiagnosticsSnapshot {
+            session_id: self.session_id,
+            step_attempts: inner.step_count,
+            posts_sent: inner.posts_sent,
+            http_replies_received: inner.http_replies_received,
+            last_http_status: inner.last_http_status,
+            last_timeout_stage: inner.last_timeout_stage.to_string(),
+            last_elapsed_ms: inner.last_elapsed_ms,
+            last_error_code: inner.last_error_code.to_string(),
+        }
     }
 
     pub fn set_hud_bounds(&self, bounds: Option<UiRect>) {
@@ -415,6 +455,12 @@ impl SessionCore {
         inner.last_stop_code.clear();
         inner.last_frame_status = StepFrameStatus::None;
         inner.last_pruned_node_count = 0;
+        inner.posts_sent = 0;
+        inner.http_replies_received = 0;
+        inner.last_http_status = 0;
+        inner.last_timeout_stage = "";
+        inner.last_elapsed_ms = 0;
+        inner.last_error_code = "";
         inner.state = AgentState::Listening;
         frame::register_session_epoch(self.session_id, new_epoch);
         Ok(inner.state.clone())
@@ -607,8 +653,13 @@ impl SessionCore {
 
             inner.last_frame_status = StepFrameStatus::None;
             inner.last_pruned_node_count = 0;
+            inner.last_http_status = 0;
+            inner.last_timeout_stage = "";
+            inner.last_elapsed_ms = 0;
+            inner.last_error_code = "";
 
             let Some(frame) = frame::get_session_frame(self.session_id, frame_id) else {
+                inner.last_error_code = session_diag_code::FRAME_INVALID;
                 return Err(AgentError::FrameNotFound { frame_id });
             };
 
@@ -815,6 +866,7 @@ impl SessionCore {
             Ok(bytes) => bytes,
             Err(e) => {
                 let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                inner.last_error_code = session_diag_code::FRAME_INVALID;
                 if inner.epoch == prepared.epoch && inner.state == AgentState::Thinking {
                     inner.state = AgentState::Listening;
                 }
@@ -866,17 +918,31 @@ impl SessionCore {
         };
 
         // Phase 2b: Execute provider HTTP request with NO mutex held.
-        let decision_res = self.brain.decide(&req, &self.cancel, prepared.epoch);
+        let (decision_res, attempt_metrics) =
+            self.brain
+                .decide_with_metrics(&req, &self.cancel, prepared.epoch);
         drop(req);
 
-        // Phase 3: re-acquire mutex and check epoch/cancel before applying any result.
+        // Phase 3: re-acquire mutex, record numeric attempt telemetry, and check epoch/cancel.
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.state == AgentState::Thinking || inner.state == AgentState::Stopped {
+            inner.posts_sent = inner
+                .posts_sent
+                .saturating_add(u32::from(attempt_metrics.post_sent));
+            inner.http_replies_received = inner
+                .http_replies_received
+                .saturating_add(u32::from(attempt_metrics.http_reply_received));
+        }
         if inner.epoch != prepared.epoch
             || self.cancel.is_cancelled_for(prepared.epoch)
             || inner.state != AgentState::Thinking
         {
             return Ok(StepOutcome::Stopped);
         }
+        inner.last_http_status = attempt_metrics.http_status;
+        inner.last_timeout_stage = attempt_metrics.timeout_stage.unwrap_or("");
+        inner.last_elapsed_ms = attempt_metrics.elapsed_ms;
+        inner.last_error_code = attempt_metrics.safe_error_code.unwrap_or("");
 
         let cap_exhausted = inner.step_count >= inner.config.max_steps;
         let finish_error_state = |inner: &mut SessionInner, cancel: &CancelSignal, sid: u64, pause_if_remaining: bool| {
@@ -934,6 +1000,9 @@ impl SessionCore {
         ) {
             Ok(act) => act,
             Err(err) => {
+                if matches!(err, AgentError::InvalidToolResponse { .. }) {
+                    inner.last_error_code = session_diag_code::TOOL_PARSE_ERR;
+                }
                 let err_msg = err.to_string();
                 let dummy_binding = build_action_target_binding(
                     self.session_id,

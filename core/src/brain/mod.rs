@@ -272,12 +272,30 @@ impl CancelSignal {
             .unwrap_or_else(|p| p.into_inner());
         *guard = None;
     }
+
+    pub fn has_active_socket(&self) -> bool {
+        self.active_socket
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
 }
 
 impl Default for CancelSignal {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Bounded, privacy-safe attempt metrics captured per provider call (no free text, URLs, or bodies).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrainAttemptMetrics {
+    pub post_sent: bool,
+    pub http_reply_received: bool,
+    pub http_status: u16,
+    pub timeout_stage: Option<&'static str>,
+    pub elapsed_ms: u64,
+    pub safe_error_code: Option<&'static str>,
 }
 
 pub trait BrainProvider: Send + Sync {
@@ -287,6 +305,40 @@ pub trait BrainProvider: Send + Sync {
         cancel: &CancelSignal,
         expected_epoch: u64,
     ) -> Result<BrainDecision, BrainError>;
+
+    /// Executes `decide` while returning bounded allowlisted transport/HTTP telemetry.
+    fn decide_with_metrics(
+        &self,
+        req: &BrainRequest,
+        cancel: &CancelSignal,
+        expected_epoch: u64,
+    ) -> (Result<BrainDecision, BrainError>, BrainAttemptMetrics) {
+        let res = self.decide(req, cancel, expected_epoch);
+        let mut metrics = BrainAttemptMetrics::default();
+        if let Err(ref err) = res {
+            metrics.safe_error_code = Some(match err {
+                BrainError::InvalidConfig(_) => "INVALID_CONFIG",
+                BrainError::Network(_) => "NETWORK_ERROR",
+                BrainError::Api { status, .. } => {
+                    metrics.http_status = *status;
+                    match *status {
+                        400 => "HTTP_400_INVALID_ARGUMENT",
+                        401 => "HTTP_401_UNAUTHENTICATED",
+                        403 => "HTTP_403_PERMISSION_DENIED",
+                        404 => "HTTP_404_NOT_FOUND",
+                        429 => "HTTP_429_RESOURCE_EXHAUSTED",
+                        503 => "HTTP_503_UNAVAILABLE",
+                        500..=599 => "HTTP_5XX_SERVER_ERROR",
+                        _ => "HTTP_ERROR",
+                    }
+                }
+                BrainError::InvalidToolResponse(_) => "TOOL_PARSE_ERR",
+                BrainError::Timeout => "TIMEOUT",
+                BrainError::Cancelled => "CANCELLED",
+            });
+        }
+        (res, metrics)
+    }
 
     /// Optional hard target-package restriction enforced across planning, confirmation, and
     /// live pre-execution verification (used by the isolated offline test provider).

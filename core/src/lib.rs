@@ -13,7 +13,7 @@ pub use brain::{AgentAction, ApiTestResult, GlobalNavAction, ScrollDirection};
 pub use safety::{ActionTargetBinding, ConfirmationRequest};
 pub use session::{
     ActionExecutionResult, AgentError, AgentState, ResolveOutcome, SessionConfig, SessionCore,
-    StepFrameStatus, StepOutcome,
+    SessionDiagnosticsSnapshot, StepFrameStatus, StepOutcome,
 };
 pub use tree::{RawUiNode, UiRect, UiTreeMeta, UiWindowKind};
 
@@ -55,6 +55,10 @@ impl Session {
 
     pub fn last_pruned_node_count(&self) -> u32 {
         self.core.last_pruned_node_count()
+    }
+
+    pub fn diagnostics_snapshot(&self) -> SessionDiagnosticsSnapshot {
+        self.core.diagnostics_snapshot()
     }
 
     pub fn set_hud_bounds(&self, bounds: Option<UiRect>) {

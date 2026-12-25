@@ -360,20 +360,23 @@ fn r1_probe_5_function_response_preserves_call_id_and_thought_signature() {
 
     let requests = provider.captured_requests.lock().unwrap();
     let payload = build_generate_content_payload(&requests[1]);
+    assert_eq!(payload.pointer("/contents/0/role").unwrap(), "user");
+    assert_eq!(payload.pointer("/contents/1/role").unwrap(), "model");
     assert_eq!(
-        payload.pointer("/contents/0/parts/0/functionCall/id").unwrap(),
+        payload.pointer("/contents/1/parts/0/functionCall/id").unwrap(),
         "fixture-call"
     );
     assert_eq!(
-        payload.pointer("/contents/0/parts/0/thoughtSignature").unwrap(),
+        payload.pointer("/contents/1/parts/0/thoughtSignature").unwrap(),
         "fixture-signature"
     );
+    assert_eq!(payload.pointer("/contents/2/role").unwrap(), "user");
     assert_eq!(
-        payload.pointer("/contents/1/parts/0/functionResponse/id").unwrap(),
+        payload.pointer("/contents/2/parts/0/functionResponse/id").unwrap(),
         "fixture-call"
     );
     assert_eq!(
-        payload.pointer("/contents/1/parts/0/functionResponse/name").unwrap(),
+        payload.pointer("/contents/2/parts/0/functionResponse/name").unwrap(),
         "wait"
     );
 }
@@ -898,13 +901,16 @@ fn r1_p1_5_two_turn_wire_http_denied_pairing_and_test_api_key() {
     let reqs = captured.lock().unwrap();
     assert_eq!(reqs.len(), 4);
 
-    // Turn 2 wire check: denied functionCall/functionResponse pair + wire id + thoughtSignature!
-    assert_eq!(reqs[1].pointer("/contents/0/parts/0/functionCall/id").unwrap(), "fc-delete-1");
-    assert_eq!(reqs[1].pointer("/contents/0/parts/0/thoughtSignature").unwrap(), "SIG_DENIED_1");
-    assert_eq!(reqs[1].pointer("/contents/1/parts/0/functionResponse/id").unwrap(), "fc-delete-1");
-    assert_eq!(reqs[1].pointer("/contents/1/parts/0/functionResponse/name").unwrap(), "tap_node");
+    // Turn 2 wire check: user -> model(functionCall) -> user(functionResponse + next observation).
+    assert_eq!(reqs[1].pointer("/contents/0/role").unwrap(), "user");
+    assert_eq!(reqs[1].pointer("/contents/1/role").unwrap(), "model");
+    assert_eq!(reqs[1].pointer("/contents/1/parts/0/functionCall/id").unwrap(), "fc-delete-1");
+    assert_eq!(reqs[1].pointer("/contents/1/parts/0/thoughtSignature").unwrap(), "SIG_DENIED_1");
+    assert_eq!(reqs[1].pointer("/contents/2/role").unwrap(), "user");
+    assert_eq!(reqs[1].pointer("/contents/2/parts/0/functionResponse/id").unwrap(), "fc-delete-1");
+    assert_eq!(reqs[1].pointer("/contents/2/parts/0/functionResponse/name").unwrap(), "tap_node");
     assert_eq!(
-        reqs[1].pointer("/contents/1/parts/0/functionResponse/response/status").unwrap(),
+        reqs[1].pointer("/contents/2/parts/0/functionResponse/response/status").unwrap(),
         "denied_by_user"
     );
 

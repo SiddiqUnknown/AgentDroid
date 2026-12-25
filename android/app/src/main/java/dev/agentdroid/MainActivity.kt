@@ -90,6 +90,7 @@ open class MainActivity : Activity() {
     private lateinit var pauseRecoveryText: TextView
     private lateinit var endTitleText: TextView
     private lateinit var endExplanationText: TextView
+    private lateinit var endRecoveryText: TextView
     private lateinit var btnToggleDiagDetail: Button
     private lateinit var diagDetailContainer: LinearLayout
     private lateinit var diagLastPauseText: TextView
@@ -242,6 +243,7 @@ open class MainActivity : Activity() {
         pauseRecoveryText = findViewById(R.id.pauseRecoveryText)
         endTitleText = findViewById(R.id.endTitleText)
         endExplanationText = findViewById(R.id.endExplanationText)
+        endRecoveryText = findViewById(R.id.endRecoveryText)
         btnToggleDiagDetail = findViewById(R.id.btnToggleDiagDetail)
         diagDetailContainer = findViewById(R.id.diagDetailContainer)
         diagLastPauseText = findViewById(R.id.diagLastPauseText)
@@ -709,10 +711,9 @@ open class MainActivity : Activity() {
         val (pauseRaw, endRaw) = diagnosticsOverride
             ?: (SessionService.latestPauseDiag(this) to SessionService.latestEndDiag(this))
         val pauseEntry = DiagnosticGuidance.describePause(pauseRaw)
-        val hasRealPause = pauseRaw.trim().let {
-            it.isNotEmpty() && it != "None" && it != "None (current session)"
-        }
-        pauseGuideBox.visibility = if (hasRealPause || currentSnapshot.phase == SessionUiPhase.PAUSED) {
+        val hasRealPause = !DiagnosticGuidance.isNoPausePlaceholder(pauseRaw)
+        val pauseCorrelated = DiagnosticGuidance.isPauseCorrelatedWithEnd(pauseRaw, endRaw)
+        pauseGuideBox.visibility = if ((hasRealPause && pauseCorrelated) || currentSnapshot.phase == SessionUiPhase.PAUSED) {
             View.VISIBLE
         } else {
             View.GONE
@@ -725,6 +726,13 @@ open class MainActivity : Activity() {
         val endEntry = DiagnosticGuidance.describeEnd(endRaw)
         endTitleText.text = endEntry.title
         endExplanationText.text = endEntry.explanation
+        if (endEntry.recovery.isNotBlank()) {
+            endRecoveryText.text = getString(R.string.recovery_prefix, endEntry.recovery)
+            endRecoveryText.visibility = View.VISIBLE
+        } else {
+            endRecoveryText.text = ""
+            endRecoveryText.visibility = View.GONE
+        }
         diagLastEndText.text = getString(R.string.diag_last_end_format, endEntry.compactLine)
     }
 

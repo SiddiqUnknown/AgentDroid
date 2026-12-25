@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use crate::brain::{
-    ApiTestResult, BrainDecision, BrainError, BrainProvider, BrainRequest, CancelSignal,
-    GlobalNavAction, RawToolCall, ScrollDirection,
+    ApiTestResult, BrainAttemptMetrics, BrainDecision, BrainError, BrainProvider, BrainRequest,
+    CancelSignal, GlobalNavAction, RawToolCall, ScrollDirection,
 };
 
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.8-flash";
@@ -45,6 +45,13 @@ pub mod key_test_code {
     pub const HTTP_200_NO_FINAL_TEXT: &str = "HTTP_200_NO_FINAL_TEXT";
     pub const HTTP_200_NON_STOP: &str = "HTTP_200_NON_STOP";
     pub const HTTP_200_INVALID_RESPONSE: &str = "HTTP_200_INVALID_RESPONSE";
+}
+
+pub mod session_diag_code {
+    pub const TOOL_PARSE_ERR: &str = "TOOL_PARSE_ERR";
+    pub const FRAME_INVALID: &str = "FRAME_INVALID";
+    pub const INVALID_CONFIG: &str = "INVALID_CONFIG";
+    pub const UNKNOWN_ERROR: &str = "UNKNOWN_ERROR";
 }
 
 const KEY_TEST_MAX_OUTPUT_TOKENS: u32 = 256;
@@ -91,6 +98,8 @@ impl TimeoutStage {
 struct RequestProgress {
     stage: TimeoutStage,
     http_status: Option<u16>,
+    post_sent: bool,
+    http_reply_received: bool,
 }
 
 impl RequestProgress {
@@ -98,7 +107,17 @@ impl RequestProgress {
         Self {
             stage: TimeoutStage::Dns,
             http_status: None,
+            post_sent: false,
+            http_reply_received: false,
         }
+    }
+}
+
+struct ActiveSocketGuard<'a>(&'a CancelSignal);
+
+impl Drop for ActiveSocketGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear_socket();
     }
 }
 
@@ -300,30 +319,6 @@ impl GeminiHttpBrain {
         })
     }
 
-    fn post_json(
-        &self,
-        endpoint: &ParsedEndpoint,
-        path: &str,
-        api_key: &str,
-        payload: &Value,
-        timeout: Duration,
-        cancel: &CancelSignal,
-        expected_epoch: u64,
-    ) -> Result<HttpResponse, BrainError> {
-        let mut progress = RequestProgress::new();
-        self.post_json_with_progress(
-            endpoint,
-            path,
-            api_key,
-            payload,
-            Instant::now(),
-            timeout,
-            cancel,
-            expected_epoch,
-            &mut progress,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn post_json_with_progress(
         &self,
@@ -391,13 +386,13 @@ impl GeminiHttpBrain {
         let _ = stream.set_read_timeout(Some(POLL_SLICE));
         let _ = stream.set_write_timeout(Some(POLL_SLICE));
         cancel.register_socket(&stream);
+        let _socket_guard = ActiveSocketGuard(cancel);
         if cancel.is_cancelled_for(expected_epoch) {
-            cancel.clear_socket();
             let _ = stream.shutdown(std::net::Shutdown::Both);
             return Err(BrainError::Cancelled);
         }
 
-        let result = if endpoint.use_tls {
+        if endpoint.use_tls {
             progress.stage = TimeoutStage::TlsHandshake;
             let tls_cfg = shared_tls_config();
             let server_name = ServerName::try_from(endpoint.host.clone()).map_err(|_| {
@@ -424,10 +419,7 @@ impl GeminiHttpBrain {
                 expected_epoch,
                 progress,
             )
-        };
-
-        cancel.clear_socket();
-        result
+        }
     }
 }
 
@@ -438,36 +430,112 @@ impl BrainProvider for GeminiHttpBrain {
         cancel: &CancelSignal,
         expected_epoch: u64,
     ) -> Result<BrainDecision, BrainError> {
+        self.decide_with_metrics(req, cancel, expected_epoch).0
+    }
+
+    fn decide_with_metrics(
+        &self,
+        req: &BrainRequest,
+        cancel: &CancelSignal,
+        expected_epoch: u64,
+    ) -> (Result<BrainDecision, BrainError>, BrainAttemptMetrics) {
+        let mut metrics = BrainAttemptMetrics::default();
         let key = Zeroizing::new(req.api_key.trim().to_string());
         if key.is_empty() {
-            return Err(BrainError::InvalidConfig("API key is empty".to_string()));
+            metrics.safe_error_code = Some(session_diag_code::INVALID_CONFIG);
+            return (
+                Err(BrainError::InvalidConfig("API key is empty".to_string())),
+                metrics,
+            );
         }
-        let clean_model = validate_model_name(&req.model)?;
-        let endpoint = self.parse_and_validate_endpoint()?;
+        let clean_model = match validate_model_name(&req.model) {
+            Ok(m) => m,
+            Err(err) => {
+                metrics.safe_error_code = Some(session_diag_code::INVALID_CONFIG);
+                return (Err(err), metrics);
+            }
+        };
+        let endpoint = match self.parse_and_validate_endpoint() {
+            Ok(ep) => ep,
+            Err(err) => {
+                metrics.safe_error_code = Some(session_diag_code::INVALID_CONFIG);
+                return (Err(err), metrics);
+            }
+        };
         let payload = build_generate_content_payload(req);
         let path = format!("{}/v1beta/models/{clean_model}:generateContent", endpoint.base_path);
 
-        let resp = self.post_json(
+        let started_at = Instant::now();
+        let mut progress = RequestProgress::new();
+        let resp = match self.post_json_with_progress(
             &endpoint,
             &path,
             &key,
             &payload,
+            started_at,
             req.timeout,
             cancel,
             expected_epoch,
-        )?;
+            &mut progress,
+        ) {
+            Ok(resp) => resp,
+            Err(err) => {
+                metrics.post_sent = progress.post_sent;
+                metrics.http_reply_received = progress.http_reply_received;
+                metrics.http_status = progress.http_status.filter(|s| (100..=599).contains(s)).unwrap_or(0);
+                metrics.elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                match &err {
+                    BrainError::Timeout => {
+                        metrics.timeout_stage = Some(progress.stage.as_code());
+                        metrics.safe_error_code = Some(key_test_code::TIMEOUT);
+                    }
+                    BrainError::Cancelled => {
+                        metrics.safe_error_code = None;
+                    }
+                    BrainError::InvalidConfig(m) if !m.contains("TLS") => {
+                        metrics.safe_error_code = Some(session_diag_code::INVALID_CONFIG);
+                    }
+                    _ => {
+                        metrics.safe_error_code = Some(classify_key_test_brain_error(&err));
+                    }
+                }
+                return (Err(err), metrics);
+            }
+        };
+
+        metrics.post_sent = progress.post_sent;
+        metrics.http_reply_received = progress.http_reply_received;
+        metrics.http_status = resp.status;
+        metrics.elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
         if !(200..300).contains(&resp.status) {
-            return Err(BrainError::Api {
-                status: resp.status,
-                message: sanitize_error_body(&resp.body, &key, resp.status),
-            });
+            metrics.safe_error_code = Some(classify_key_test_http_error(resp.status, &resp.body));
+            return (
+                Err(BrainError::Api {
+                    status: resp.status,
+                    message: sanitize_error_body(&resp.body, &key, resp.status),
+                }),
+                metrics,
+            );
         }
 
-        let parsed_json: Value = serde_json::from_slice(&resp.body).map_err(|e| {
-            BrainError::InvalidToolResponse(format!("invalid JSON from Gemini: {e}"))
-        })?;
-        parse_gemini_decision(&parsed_json)
+        let parsed_json: Value = match serde_json::from_slice(&resp.body) {
+            Ok(v) => v,
+            Err(e) => {
+                metrics.safe_error_code = Some(session_diag_code::TOOL_PARSE_ERR);
+                return (
+                    Err(BrainError::InvalidToolResponse(format!(
+                        "invalid JSON from Gemini: {e}"
+                    ))),
+                    metrics,
+                );
+            }
+        };
+        let decision_res = parse_gemini_decision(&parsed_json);
+        if matches!(decision_res, Err(BrainError::InvalidToolResponse(_))) {
+            metrics.safe_error_code = Some(session_diag_code::TOOL_PARSE_ERR);
+        }
+        (decision_res, metrics)
     }
 }
 
@@ -669,29 +737,6 @@ pub fn validate_model_name(model: &str) -> Result<&str, BrainError> {
 pub fn build_generate_content_payload(req: &BrainRequest) -> Value {
     let mut contents: Vec<Value> = Vec::with_capacity(req.history.len() * 2 + 1);
 
-    for turn in &req.history {
-        // Echo back exact model parts, preserving `thoughtSignature` and `functionCall.id` verbatim.
-        contents.push(json!({
-            "role": "model",
-            "parts": turn.model_parts
-        }));
-        if let Some(resp_obj) = &turn.function_response {
-            let mut fr = serde_json::Map::new();
-            if let Some(ref call_id) = turn.call_id {
-                fr.insert("id".to_string(), json!(call_id));
-            }
-            fr.insert("name".to_string(), json!(turn.tool_name));
-            fr.insert("response".to_string(), resp_obj.clone());
-
-            contents.push(json!({
-                "role": "function",
-                "parts": [{
-                    "functionResponse": Value::Object(fr)
-                }]
-            }));
-        }
-    }
-
     let b64_jpeg = BASE64_STANDARD.encode(&req.jpeg_bytes);
     let user_prompt = format!(
         "User command: {}\n\
@@ -712,19 +757,72 @@ pub fn build_generate_content_payload(req: &BrainRequest) -> Value {
         req.display_height.saturating_sub(1),
         req.pruned_tree_text
     );
+    let inline_image = json!({
+        "inlineData": {
+            "mimeType": "image/jpeg",
+            "data": b64_jpeg
+        }
+    });
 
-    contents.push(json!({
-        "role": "user",
-        "parts": [
-            { "text": user_prompt },
-            {
-                "inlineData": {
-                    "mimeType": "image/jpeg",
-                    "data": b64_jpeg
+    if req.history.is_empty() {
+        contents.push(json!({
+            "role": "user",
+            "parts": [
+                { "text": user_prompt },
+                inline_image
+            ]
+        }));
+    } else {
+        // Official Gemini v1beta Content schema requires starting with `user`, strictly
+        // alternating `user`/`model`, and returning `functionResponse` inside `role: "user"`.
+        contents.push(json!({
+            "role": "user",
+            "parts": [{
+                "text": format!(
+                    "User command: {}\nExecute this goal step by step using the declared tools until done.",
+                    req.command
+                )
+            }]
+        }));
+
+        for (idx, turn) in req.history.iter().enumerate() {
+            // Echo back exact model parts, preserving `thoughtSignature` and `functionCall.id` verbatim.
+            contents.push(json!({
+                "role": "model",
+                "parts": turn.model_parts
+            }));
+
+            let fr_part = turn.function_response.as_ref().map(|resp_obj| {
+                let mut fr = serde_json::Map::new();
+                if let Some(ref call_id) = turn.call_id {
+                    fr.insert("id".to_string(), json!(call_id));
                 }
+                fr.insert("name".to_string(), json!(turn.tool_name));
+                fr.insert("response".to_string(), resp_obj.clone());
+                json!({ "functionResponse": Value::Object(fr) })
+            });
+
+            if idx + 1 < req.history.len() {
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [
+                        fr_part.unwrap_or_else(|| json!({ "text": "Previous action recorded." }))
+                    ]
+                }));
+            } else {
+                let mut latest_parts = Vec::with_capacity(3);
+                if let Some(fr) = fr_part {
+                    latest_parts.push(fr);
+                }
+                latest_parts.push(json!({ "text": user_prompt }));
+                latest_parts.push(inline_image.clone());
+                contents.push(json!({
+                    "role": "user",
+                    "parts": latest_parts
+                }));
             }
-        ]
-    }));
+        }
+    }
 
     json!({
         "systemInstruction": {
@@ -1945,6 +2043,7 @@ fn exchange_http<S: Read + Write>(
         }
     }
 
+    progress.post_sent = true;
     progress.stage = TimeoutStage::FirstByte;
     let mut header_buf = Vec::with_capacity(1024);
     let mut buf = [0u8; 4096];
@@ -1971,6 +2070,7 @@ fn exchange_http<S: Read + Write>(
                 continue;
             }
             progress.http_status = Some(status);
+            progress.http_reply_received = true;
             return read_framed_body(
                 stream,
                 status,

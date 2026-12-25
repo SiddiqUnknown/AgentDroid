@@ -1,5 +1,8 @@
 package dev.agentdroid
 
+import dev.agentdroid.uniffi.AgentException
+import dev.agentdroid.uniffi.SessionDiagnosticsSnapshot
+
 /**
  * Privacy-safe, structured local diagnostics for AgentDroid session lifecycle and window checks.
  *
@@ -72,6 +75,24 @@ enum class DiagCode(
     LOOP_DETECTED(false, false, "Repeated action loop paused"),
     MODEL_TIMEOUT(false, false, "Provider request timed out"),
     PROVIDER_ERR(false, false, "Provider or tool error"),
+    API_HTTP_400_KEY(false, false, "API key rejected (HTTP 400)"),
+    API_HTTP_400(false, false, "Request rejected (HTTP 400)"),
+    API_HTTP_401(false, false, "Authentication rejected (HTTP 401)"),
+    API_HTTP_403(false, false, "Access denied (HTTP 403)"),
+    API_HTTP_404(false, false, "Model or endpoint not found (HTTP 404)"),
+    API_HTTP_429(false, false, "Rate limit or quota exceeded (HTTP 429)"),
+    API_HTTP_503(false, false, "Service unavailable (HTTP 503)"),
+    API_HTTP_5XX(false, false, "Server error (HTTP 5xx)"),
+    API_HTTP_ERR(false, false, "Unexpected HTTP error"),
+    NET_DNS(false, false, "DNS resolution failed"),
+    NET_TCP(false, false, "TCP connection failed"),
+    NET_TLS(false, false, "HTTPS/TLS handshake failed"),
+    NET_ERR(false, false, "Network transport error"),
+    TOOL_RESP_ERR(false, false, "Invalid model tool response"),
+    FRAME_INVALID(false, false, "Screen frame invalid"),
+    CONFIG_ERR(false, false, "Invalid session configuration"),
+    BRIDGE_ERR(false, false, "Internal native bridge error"),
+    UNKNOWN_ERR(false, false, "Unclassified session error"),
     USER_STOP_HUD(false, false, "Stopped from HUD"),
     USER_STOP_NOTIF(false, false, "Stopped from notification"),
     USER_STOP_APP(false, false, "Stopped from app"),
@@ -109,6 +130,16 @@ enum class DiagFrameStatus(val tag: String) {
     STALE_PROV("STALE"),
 }
 
+data class SessionDiagTelemetry(
+    val sessionId: Long? = null,
+    val stepAttempts: Int? = null,
+    val postsSent: Int? = null,
+    val httpReplies: Int? = null,
+    val httpStatus: Int? = null,
+    val timeoutStage: ApiKeyTimeoutStage? = null,
+    val elapsedMs: Long? = null,
+)
+
 data class LocalDiagnostic(
     val phase: DiagPhase,
     val code: DiagCode,
@@ -116,6 +147,7 @@ data class LocalDiagnostic(
     val counts: WindowCategoryCounts? = null,
     val nodeCount: Int? = null,
     val frameStatus: DiagFrameStatus? = null,
+    val telemetry: SessionDiagTelemetry? = null,
 ) {
     /** Compact code token placed at the very start of notifications so shade truncation keeps it. */
     fun formatCompact(): String = buildString {
@@ -144,15 +176,50 @@ data class LocalDiagnostic(
             append(" frm=")
             append(frameStatus.tag)
         }
+        if (telemetry != null) {
+            telemetry.sessionId?.takeIf { it > 0L }?.let {
+                append(" sid=")
+                append(it)
+            }
+            telemetry.stepAttempts?.takeIf { it in 0..999 }?.let {
+                append(" st=")
+                append(it)
+            }
+            telemetry.postsSent?.takeIf { it in 0..999 }?.let {
+                append(" tx=")
+                append(it)
+            }
+            telemetry.httpReplies?.takeIf { it in 0..999 }?.let {
+                append(" rx=")
+                append(it)
+            }
+            telemetry.httpStatus?.takeIf { it in 100..599 }?.let {
+                append(" http=")
+                append(it)
+            }
+            telemetry.timeoutStage?.let {
+                append(" stg=")
+                append(it.wireToken)
+            }
+            telemetry.elapsedMs?.takeIf { it in 0L..600_000L }?.let {
+                append(" ms=")
+                append(it)
+            }
+        }
     }
 
     fun formatNotification(): String = "${formatCompact()} · ${code.shortMessage}"
 
-    fun formatSummaryLine(): String = "${formatCompact()} — ${code.shortMessage}"
+    fun formatSummaryLine(): String {
+        val compact = formatCompact()
+        val full = "$compact — ${code.shortMessage}"
+        return if (full.length <= MAX_SUMMARY_LINE_LEN) full else compact.take(MAX_SUMMARY_LINE_LEN)
+    }
 
     fun formatHudLabel(prefix: String = "Paused"): String = "$prefix (${code.name})"
 
     companion object {
+        const val MAX_SUMMARY_LINE_LEN = 160
         private val CODE_BY_NAME: Map<String, DiagCode> =
             DiagCode.values().associateBy { it.name }
 
@@ -199,5 +266,131 @@ data class LocalDiagnostic(
             }
             return LocalDiagnostic(phase = DiagPhase.STOP, code = code)
         }
+    }
+}
+
+/**
+ * Pure closed-allowlist mapper converting typed UniFFI/Kotlin exceptions and Rust session snapshots
+ * into `LocalDiagnostic` records without ever reading `t.message` or `e.msg`.
+ */
+object SessionErrorMapper {
+    private val STAGE_BY_TOKEN: Map<String, ApiKeyTimeoutStage> =
+        ApiKeyTimeoutStage.values().associateBy { it.wireToken }
+
+    fun telemetryFromSnapshot(
+        snapshot: SessionDiagnosticsSnapshot?,
+        fallbackSessionId: Long? = null,
+        includeFailureDetails: Boolean = true,
+    ): SessionDiagTelemetry {
+        val sid = snapshot?.sessionId?.toLong()?.takeIf { it > 0L }
+            ?: fallbackSessionId?.takeIf { it > 0L }
+        val st = snapshot?.stepAttempts?.toInt()?.takeIf { it in 0..999 }
+        val tx = snapshot?.postsSent?.toInt()?.takeIf { it in 0..999 }
+        val rx = snapshot?.httpRepliesReceived?.toInt()?.takeIf { it in 0..999 }
+        if (!includeFailureDetails || snapshot == null) {
+            return SessionDiagTelemetry(
+                sessionId = sid,
+                stepAttempts = st,
+                postsSent = tx,
+                httpReplies = rx,
+            )
+        }
+        val http = snapshot.lastHttpStatus.toInt().takeIf { it in 100..599 }
+        val stage = STAGE_BY_TOKEN[snapshot.lastTimeoutStage]
+        val hasFailureSignal = stage != null || (http != null && http >= 400) || snapshot.lastErrorCode.isNotEmpty()
+        val ms = if (hasFailureSignal) snapshot.lastElapsedMs.toLong().takeIf { it in 0L..600_000L } else null
+        return SessionDiagTelemetry(
+            sessionId = sid,
+            stepAttempts = st,
+            postsSent = tx,
+            httpReplies = rx,
+            httpStatus = http,
+            timeoutStage = stage,
+            elapsedMs = ms,
+        )
+    }
+
+    fun classifyStepError(
+        t: Throwable,
+        snapshot: SessionDiagnosticsSnapshot?,
+        fallbackSessionId: Long? = null,
+    ): Pair<DiagCode, SessionDiagTelemetry> {
+        val baseTel = telemetryFromSnapshot(snapshot, fallbackSessionId, includeFailureDetails = true)
+        return when (t) {
+            is AgentException.ApiException -> {
+                val status = t.status.toInt().takeIf { it in 100..599 } ?: baseTel.httpStatus
+                val code = if (status == 400 && snapshot?.lastErrorCode == "HTTP_400_API_KEY_INVALID") {
+                    DiagCode.API_HTTP_400_KEY
+                } else {
+                    when (status) {
+                        400 -> DiagCode.API_HTTP_400
+                        401 -> DiagCode.API_HTTP_401
+                        403 -> DiagCode.API_HTTP_403
+                        404 -> DiagCode.API_HTTP_404
+                        429 -> DiagCode.API_HTTP_429
+                        503 -> DiagCode.API_HTTP_503
+                        in 500..599 -> DiagCode.API_HTTP_5XX
+                        else -> DiagCode.API_HTTP_ERR
+                    }
+                }
+                code to baseTel.copy(httpStatus = status, timeoutStage = null)
+            }
+            is AgentException.NetworkException -> {
+                val code = when (snapshot?.lastErrorCode) {
+                    "DNS_ERROR" -> DiagCode.NET_DNS
+                    "TCP_CONNECT_ERROR" -> DiagCode.NET_TCP
+                    "TLS_ERROR" -> DiagCode.NET_TLS
+                    else -> DiagCode.NET_ERR
+                }
+                code to baseTel.copy(timeoutStage = null)
+            }
+            is AgentException.Timeout -> DiagCode.MODEL_TIMEOUT to baseTel
+            is AgentException.InvalidToolResponse -> DiagCode.TOOL_RESP_ERR to baseTel.copy(timeoutStage = null)
+            is AgentException.FrameInvalid, is AgentException.FrameNotFound ->
+                DiagCode.FRAME_INVALID to baseTel.copy(httpStatus = null, timeoutStage = null, elapsedMs = null)
+            is AgentException.InvalidConfig ->
+                DiagCode.CONFIG_ERR to baseTel.copy(httpStatus = null, timeoutStage = null, elapsedMs = null)
+            is AgentException.InvalidState ->
+                DiagCode.BRIDGE_ERR to baseTel.copy(httpStatus = null, timeoutStage = null, elapsedMs = null)
+            is AgentException.ConsentRequired ->
+                DiagCode.CONSENT_REVOKED to baseTel.copy(httpStatus = null, timeoutStage = null, elapsedMs = null)
+            is AgentException.StaleConfirmation ->
+                DiagCode.CONF_STALE to baseTel.copy(httpStatus = null, timeoutStage = null, elapsedMs = null)
+            is AgentException.LoopDetected ->
+                DiagCode.LOOP_DETECTED to baseTel.copy(httpStatus = null, timeoutStage = null, elapsedMs = null)
+            is AgentException.SafetyBlocked ->
+                DiagCode.DISP_GUARD to baseTel.copy(httpStatus = null, timeoutStage = null, elapsedMs = null)
+            is AgentException.Cancelled ->
+                DiagCode.USER_STOP_APP to baseTel.copy(httpStatus = null, timeoutStage = null, elapsedMs = null)
+            is AgentException ->
+                DiagCode.UNKNOWN_ERR to baseTel.copy(timeoutStage = null)
+            is LinkageError, is Exception ->
+                DiagCode.BRIDGE_ERR to baseTel.copy(httpStatus = null, timeoutStage = null, elapsedMs = null)
+            else ->
+                DiagCode.UNKNOWN_ERR to baseTel.copy(httpStatus = null, timeoutStage = null, elapsedMs = null)
+        }
+    }
+
+    fun mapBridgeException(
+        t: Throwable,
+        snapshot: SessionDiagnosticsSnapshot?,
+        fallbackSessionId: Long? = null,
+    ): LocalDiagnostic {
+        val tel = telemetryFromSnapshot(snapshot, fallbackSessionId, includeFailureDetails = false)
+        return LocalDiagnostic(DiagPhase.STOP, DiagCode.BRIDGE_ERR, telemetry = tel)
+    }
+
+    fun mapReportException(
+        t: Throwable,
+        snapshot: SessionDiagnosticsSnapshot?,
+        fallbackSessionId: Long? = null,
+    ): LocalDiagnostic {
+        val tel = telemetryFromSnapshot(snapshot, fallbackSessionId, includeFailureDetails = false)
+        val code = when (t) {
+            is AgentException.ConsentRequired -> DiagCode.CONSENT_REVOKED
+            is AgentException.Cancelled -> DiagCode.USER_STOP_APP
+            else -> DiagCode.BRIDGE_ERR
+        }
+        return LocalDiagnostic(DiagPhase.STOP, code, telemetry = tel)
     }
 }

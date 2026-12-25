@@ -1127,19 +1127,36 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
 
     let (_, _, ref body2) = captured[1];
     let contents2 = body2["contents"].as_array().unwrap();
-    assert_eq!(contents2.len(), 3, "expected model turn + function response + user turn");
-    assert_eq!(contents2[0]["role"], json!("model"));
+    assert_eq!(contents2.len(), 3, "expected user + model + combined user turn");
+    assert_eq!(contents2[0]["role"], json!("user"));
+    assert!(
+        contents2[0]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Open Wi-Fi settings")
+    );
+    assert_eq!(contents2[1]["role"], json!("model"));
     assert_eq!(
-        contents2[0]["parts"][0]["thoughtSignature"],
+        contents2[1]["parts"][0]["thoughtSignature"],
         json!("ENCRYPTED_THOUGHT_SIG_TURN_1==")
     );
-    assert_eq!(contents2[1]["role"], json!("function"));
+    assert_eq!(contents2[2]["role"], json!("user"));
     assert_eq!(
-        contents2[1]["parts"][0]["functionResponse"]["id"],
+        contents2[2]["parts"][0]["functionResponse"]["id"],
         json!("call-wifi-1")
     );
     assert_eq!(
-        contents2[1]["parts"][0]["functionResponse"]["name"],
+        contents2[2]["parts"][0]["functionResponse"]["name"],
         json!("tap_node")
+    );
+    assert!(
+        contents2[2]["parts"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Open Wi-Fi settings")
+    );
+    assert_eq!(
+        contents2[2]["parts"][2]["inlineData"]["mimeType"],
+        json!("image/jpeg")
     );
 }

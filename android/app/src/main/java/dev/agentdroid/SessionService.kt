@@ -24,6 +24,7 @@ import dev.agentdroid.uniffi.ConfirmationRequest
 import dev.agentdroid.uniffi.ResolveOutcome
 import dev.agentdroid.uniffi.Session
 import dev.agentdroid.uniffi.SessionConfig
+import dev.agentdroid.uniffi.SessionDiagnosticsSnapshot
 import dev.agentdroid.uniffi.StepFrameStatus
 import dev.agentdroid.uniffi.StepOutcome
 import java.util.concurrent.ExecutorService
@@ -51,6 +52,7 @@ open class SessionService : Service() {
         override val generation: Long,
         override val attemptId: Long,
         override val consentEpochAtStart: Long,
+        val sessionId: Long,
         val session: Session,
         val hud: Hud,
         val screenCapture: ScreenCapture,
@@ -430,10 +432,17 @@ open class SessionService : Service() {
             Thread(r, "AgentDroid-Timer-$sessionGen").apply { isDaemon = true }
         }
 
+        val rustSessionId = try {
+            rustSession.sessionId().toLong()
+        } catch (_: Exception) {
+            0L
+        }
+
         val controller = SessionController(
             generation = sessionGen,
             attemptId = attemptId,
             consentEpochAtStart = consentEpochAtStart,
+            sessionId = rustSessionId,
             session = rustSession,
             hud = overlay,
             screenCapture = capture,
@@ -453,8 +462,9 @@ open class SessionService : Service() {
             return
         }
 
-        recordPauseDiag(this, "None (current session)")
-        recordEndDiag(this, "Running")
+        val sidSuffix = if (controller.sessionId > 0L) " (sid=${controller.sessionId})" else ""
+        recordPauseDiag(this, "None$sidSuffix")
+        recordEndDiag(this, "Running$sidSuffix")
         dispatchSnapshot(attached.snapshotToNotify)
         updateNotification(controller, "Listening · Tap Stop or Volume key to abort")
         controller.coordinator.startInitialLoop(delayMs = 300L)
@@ -528,9 +538,17 @@ open class SessionService : Service() {
                     expectedGeomSeq: Long,
                 ): SessionLoopCoordinator.ExecutionResult {
                     val p = payload as? PendingActionPayload
-                        ?: return SessionLoopCoordinator.ExecutionResult.FatalError("Missing action payload")
+                        ?: run {
+                            val diag = enrichDiagnostic(controller, LocalDiagnostic(DiagPhase.STOP, DiagCode.BRIDGE_ERR))
+                            controller.setPendingStopDiag(diag)
+                            return SessionLoopCoordinator.ExecutionResult.FatalError(diag.formatNotification(), diag)
+                        }
                     val a11y = AgentAccessibilityService.current()
-                        ?: return SessionLoopCoordinator.ExecutionResult.FatalError("Accessibility Service disconnected")
+                        ?: run {
+                            val diag = enrichDiagnostic(controller, LocalDiagnostic(DiagPhase.STOP, DiagCode.A11Y_DISCONNECTED))
+                            controller.setPendingStopDiag(diag)
+                            return SessionLoopCoordinator.ExecutionResult.FatalError(diag.formatNotification(), diag)
+                        }
                     return executeAndReportOnWorker(controller, a11y, actionId, p.action, p.target, expectedGeomSeq)
                 }
 
@@ -621,12 +639,12 @@ open class SessionService : Service() {
 
                 override fun recordPauseDiagnostic(diagnostic: LocalDiagnostic) {
                     if (!lifecycle.isActiveHandle(controller)) return
-                    recordPauseDiag(this@SessionService, diagnostic.formatSummaryLine())
+                    recordPauseDiag(this@SessionService, enrichDiagnostic(controller, diagnostic).formatSummaryLine())
                 }
 
                 override fun recordEndDiagnostic(diagnostic: LocalDiagnostic) {
                     if (!lifecycle.isActiveHandle(controller)) return
-                    controller.setPendingStopDiag(diagnostic)
+                    controller.setPendingStopDiag(enrichDiagnostic(controller, diagnostic))
                 }
             },
             confirmTtlMs = CONFIRM_TTL_MS,
@@ -661,6 +679,28 @@ open class SessionService : Service() {
         StepFrameStatus.DARK_CONTENT -> DiagFrameStatus.DARK_CONTENT
         StepFrameStatus.DISPLAY_MISMATCH -> DiagFrameStatus.DISP_MISMATCH
         StepFrameStatus.STALE_PROVENANCE -> DiagFrameStatus.STALE_PROV
+    }
+
+    private fun readDiagnosticsSnapshotSafe(controller: SessionController): SessionDiagnosticsSnapshot? {
+        return try {
+            controller.session.diagnosticsSnapshot()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun enrichDiagnostic(
+        controller: SessionController,
+        diag: LocalDiagnostic,
+        includeFailureDetails: Boolean = false,
+    ): LocalDiagnostic {
+        if (diag.telemetry != null) return diag
+        val tel = SessionErrorMapper.telemetryFromSnapshot(
+            snapshot = readDiagnosticsSnapshotSafe(controller),
+            fallbackSessionId = controller.sessionId,
+            includeFailureDetails = includeFailureDetails,
+        )
+        return diag.copy(telemetry = tel)
     }
 
     private fun readCoreStepMetrics(controller: SessionController): Pair<Int?, DiagFrameStatus?> {
@@ -858,10 +898,22 @@ open class SessionService : Service() {
             controller.session.step(captured.frameId.toULong(), capturedTree.nodes, correlatedMeta)
         } catch (e: AgentException) {
             return mapStepException(controller, e)
-        } catch (_: Exception) {
-            val diag = LocalDiagnostic(DiagPhase.STEP, DiagCode.PROVIDER_ERR)
+        } catch (e: LinkageError) {
+            val diag = SessionErrorMapper.mapBridgeException(
+                e,
+                readDiagnosticsSnapshotSafe(controller),
+                controller.sessionId,
+            )
             controller.setPendingStopDiag(diag)
-            return SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification())
+            return SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification(), diag)
+        } catch (e: Exception) {
+            val diag = SessionErrorMapper.mapBridgeException(
+                e,
+                readDiagnosticsSnapshotSafe(controller),
+                controller.sessionId,
+            )
+            controller.setPendingStopDiag(diag)
+            return SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification(), diag)
         }
 
         if (!isCurrent(controller)) return SessionLoopCoordinator.StepResult.Stopped
@@ -880,23 +932,33 @@ open class SessionService : Service() {
             is StepOutcome.SkipUnchanged -> SessionLoopCoordinator.StepResult.SkipUnchanged
             is StepOutcome.Paused -> {
                 val (nodeCount, frameStatus) = readCoreStepMetrics(controller)
-                val diag = LocalDiagnostic.fromCoreReason(
-                    outcome.reason,
-                    afterObs.capabilities,
-                    afterObs.counts,
-                    nodeCount = nodeCount,
-                    frameStatus = frameStatus,
+                val diag = enrichDiagnostic(
+                    controller,
+                    LocalDiagnostic.fromCoreReason(
+                        outcome.reason,
+                        afterObs.capabilities,
+                        afterObs.counts,
+                        nodeCount = nodeCount,
+                        frameStatus = frameStatus,
+                    ),
                 )
                 SessionLoopCoordinator.StepResult.PausedByCore(diag.formatNotification(), diag)
             }
-            is StepOutcome.Done -> SessionLoopCoordinator.StepResult.Done(outcome.summary)
+            is StepOutcome.Done -> {
+                val diag = enrichDiagnostic(controller, LocalDiagnostic(DiagPhase.STOP, DiagCode.DONE))
+                SessionLoopCoordinator.StepResult.Done(outcome.summary, diag)
+            }
             is StepOutcome.Stopped -> {
                 val stopCode = try {
                     controller.session.lastStopCode()
                 } catch (_: Exception) {
                     ""
                 }
-                val diag = LocalDiagnostic.fromStopCode(stopCode, DiagCode.SERVICE_DESTROYED)
+                val diag = enrichDiagnostic(
+                    controller,
+                    LocalDiagnostic.fromStopCode(stopCode, DiagCode.SERVICE_DESTROYED),
+                    includeFailureDetails = true,
+                )
                 controller.setPendingStopDiag(diag)
                 SessionLoopCoordinator.StepResult.Stopped
             }
@@ -1068,7 +1130,13 @@ open class SessionService : Service() {
             controller.session.report(actionId, result)
             SessionLoopCoordinator.ExecutionResult.CompletedContinue
         } catch (e: Exception) {
-            SessionLoopCoordinator.ExecutionResult.FatalError("Report error: ${e.message}")
+            val diag = SessionErrorMapper.mapReportException(
+                e,
+                readDiagnosticsSnapshotSafe(controller),
+                controller.sessionId,
+            )
+            controller.setPendingStopDiag(diag)
+            SessionLoopCoordinator.ExecutionResult.FatalError(diag.formatNotification(), diag)
         }
     }
 
@@ -1076,12 +1144,13 @@ open class SessionService : Service() {
         controller: SessionController,
         e: AgentException,
     ): SessionLoopCoordinator.StepResult {
-        val msg = e.message ?: e::class.java.simpleName
         val coreState = try {
             controller.session.state()
         } catch (_: Exception) {
             AgentState.Stopped
         }
+        val snapshot = readDiagnosticsSnapshotSafe(controller)
+        val (mappedCode, telemetry) = SessionErrorMapper.classifyStepError(e, snapshot, controller.sessionId)
         // If Rust transitioned terminally to Stopped (e.g. max_steps exhausted), NEVER retry.
         if (coreState is AgentState.Stopped) {
             val stopCode = try {
@@ -1089,9 +1158,9 @@ open class SessionService : Service() {
             } catch (_: Exception) {
                 ""
             }
-            val diag = LocalDiagnostic.fromStopCode(stopCode, DiagCode.PROVIDER_ERR)
+            val diag = LocalDiagnostic.fromStopCode(stopCode, mappedCode).copy(telemetry = telemetry)
             controller.setPendingStopDiag(diag)
-            return SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification())
+            return SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification(), diag)
         }
         return when (e) {
             is AgentException.Cancelled -> SessionLoopCoordinator.StepResult.Stopped
@@ -1102,6 +1171,7 @@ open class SessionService : Service() {
                     DiagCode.MODEL_TIMEOUT,
                     nodeCount = nodeCount,
                     frameStatus = frameStatus,
+                    telemetry = telemetry,
                 )
                 SessionLoopCoordinator.StepResult.PausedByCore(diag.formatNotification(), diag)
             }
@@ -1112,17 +1182,18 @@ open class SessionService : Service() {
                     DiagCode.LOOP_DETECTED,
                     nodeCount = nodeCount,
                     frameStatus = frameStatus,
+                    telemetry = telemetry,
                 )
                 SessionLoopCoordinator.StepResult.PausedByCore(diag.formatNotification(), diag)
             }
             is AgentException.SafetyBlocked ->
                 SessionLoopCoordinator.StepResult.RetryableStepError("STEP:DISP_GUARD · Safety blocked action", 500L)
             is AgentException.InvalidToolResponse ->
-                SessionLoopCoordinator.StepResult.RetryableStepError("STEP:PROVIDER_ERR · Model returned invalid action", 400L)
+                SessionLoopCoordinator.StepResult.RetryableStepError("STEP:TOOL_RESP_ERR · Model returned invalid action", 400L)
             else -> {
-                val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.PROVIDER_ERR)
+                val diag = LocalDiagnostic(DiagPhase.STOP, mappedCode, telemetry = telemetry)
                 controller.setPendingStopDiag(diag)
-                SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification())
+                SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification(), diag)
             }
         }
     }
@@ -1170,7 +1241,7 @@ open class SessionService : Service() {
         controller: SessionController,
         endDiag: LocalDiagnostic,
     ) {
-        terminateHandleOnService(controller, endDiag)
+        terminateHandleOnService(controller, enrichDiagnostic(controller, endDiag))
     }
 
     fun stopActiveSession(endDiag: LocalDiagnostic) {
