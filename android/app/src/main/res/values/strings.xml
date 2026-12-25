@@ -100,6 +100,7 @@
     <string name="diag_detail_show">Detail</string>
     <string name="diag_detail_hide">Sembunyikan detail</string>
     <string name="msg_pending_start_cancelled">Permintaan mulai sesi dibatalkan.</string>
+    <string name="msg_start_dispatch_failed">Gagal memulai layanan sesi. Periksa izin lalu coba lagi.</string>
     <string name="emergency_stop_hint">Berhenti darurat: tekan Hentikan sesi di HUD, notifikasi, halaman ini, atau tombol Volume Naik/Turun.</string>
     <string name="pause_box_heading">Alasan jeda terakhir &amp; cara pulih</string>
     <string name="end_box_heading">Hasil akhir sesi terakhir</string>
@@ -118,7 +119,7 @@
     <string name="settings_key_security_note">Layar ini dilindungi FLAG_SECURE. Kunci tidak pernah disimpan ke savedInstanceState, backup, log, atau Intent.</string>
     <string name="settings_key_offline_notice">Varian uji offline: izin INTERNET dihapus sehingga kunci API tidak diperlukan dan tombol uji kunci dinonaktifkan.</string>
     <string name="label_api_key">Input kunci API</string>
-    <string name="hint_api_key">Kunci API Gemini</string>
+    <string name="hint_api_key">Kunci API</string>
     <string name="btn_save_key">Simpan kunci</string>
     <string name="btn_test_key">Uji kunci</string>
     <string name="settings_test_key_transparency_note">Uji kunci secara eksplisit mengirim prompt uji konektivitas singkat (\"Reply with OK.\") tanpa data layar ke Gemini. Tombol ini dan Simpan kunci tidak mengubah pilihan model atau batas langkah yang tersimpan.</string>

@@ -39,26 +39,40 @@ class SessionService : Service() {
      * controller so old callbacks/workers can never touch the new session.
      */
     private class SessionController(
-        val generation: Long,
+        override val generation: Long,
+        override val attemptId: Long,
+        override val consentEpochAtStart: Long,
         val session: Session,
         val hud: Hud,
         val screenCapture: ScreenCapture,
         val worker: ExecutorService,
         val timer: ScheduledExecutorService,
-    ) {
+    ) : SessionLifecycleStore.SessionHandle {
         val stopped = AtomicBoolean(false)
-        val pendingStopDiag = AtomicReference<LocalDiagnostic?>(null)
+        private val pendingStopDiagRef = AtomicReference<LocalDiagnostic?>(null)
         // Volatile RAM-only Done summary from provider; never logged, persisted, or shown on HUD.
-        val pendingDoneSummary = AtomicReference<String?>(null)
+        private val pendingDoneSummaryRef = AtomicReference<String?>(null)
         val startedAtElapsedMs: Long = SystemClock.elapsedRealtime()
         lateinit var coordinator: SessionLoopCoordinator
 
         fun isStopped(): Boolean = stopped.get()
 
-        fun stopAndTeardown(endDiag: LocalDiagnostic? = null) {
+        override fun pendingStopDiag(): LocalDiagnostic? = pendingStopDiagRef.get()
+
+        override fun setPendingStopDiag(diag: LocalDiagnostic) {
+            pendingStopDiagRef.set(diag)
+        }
+
+        override fun pendingDoneSummary(): String? = pendingDoneSummaryRef.get()
+
+        override fun setPendingDoneSummary(summary: String?) {
+            pendingDoneSummaryRef.set(summary)
+        }
+
+        override fun stopAndTeardown(endDiag: LocalDiagnostic?) {
             if (!stopped.compareAndSet(false, true)) return
             if (endDiag != null) {
-                pendingStopDiag.compareAndSet(null, endDiag)
+                pendingStopDiagRef.compareAndSet(null, endDiag)
             }
             if (::coordinator.isInitialized) {
                 coordinator.requestStop(
@@ -99,9 +113,6 @@ class SessionService : Service() {
         }
     }
 
-    private val generationSeq = AtomicLong(0L)
-    private val activeControllerRef = AtomicReference<SessionController?>(null)
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -115,10 +126,34 @@ class SessionService : Service() {
             ACTION_STOP -> {
                 val rawCode = intent.getStringExtra(EXTRA_STOP_CODE).orEmpty()
                 val code = DiagCode.values().find { it.name == rawCode } ?: DiagCode.USER_STOP_NOTIF
-                stopActiveSession(LocalDiagnostic(DiagPhase.STOP, code))
+                val res = if (code == DiagCode.CONSENT_REVOKED) {
+                    lifecycle.onConsentRevoked()
+                } else {
+                    lifecycle.terminateAnyActiveOrStarting(
+                        LocalDiagnostic(DiagPhase.STOP, code),
+                        cancelPendingToo = true,
+                        preferPendingDiag = false,
+                    )
+                }
+                applyTransition(res, callStopService = true, startId = startId)
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                val attemptId = intent.getLongExtra(EXTRA_START_ATTEMPT_ID, -1L)
+                val claim = lifecycle.claimStartAttempt(
+                    attemptId = attemptId,
+                    consentGrantedNow = KeyStoreVault.isConsentGranted(this),
+                )
+                // Reject cancelled, late, duplicate, or redelivered start intents BEFORE
+                // startForeground, getMediaProjection, or touching any session/data.
+                if (!claim.accepted) {
+                    if (!lifecycle.isActiveOrStarting()) {
+                        stopSelf(startId)
+                    }
+                    return START_NOT_STICKY
+                }
+                dispatchSnapshot(claim.snapshotToNotify)
+
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val projectionData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
@@ -132,25 +167,25 @@ class SessionService : Service() {
                 val maxSteps = intent.getIntExtra(EXTRA_MAX_STEPS, KeyStoreVault.loadMaxSteps(this))
 
                 if (resultCode != Activity.RESULT_OK || projectionData == null || command.isEmpty()) {
-                    recordStartFailure(DiagCode.START_FAILED, "Cannot start: missing MediaProjection permission or command.")
-                    stopServiceCleanly()
+                    failStarting(
+                        claim.sessionGen,
+                        DiagCode.START_FAILED,
+                        "Cannot start: missing MediaProjection permission or command.",
+                        startId,
+                    )
                     return START_NOT_STICKY
                 }
                 if (maxSteps < KeyStoreVault.MIN_MAX_STEPS || maxSteps > KeyStoreVault.MAX_MAX_STEPS) {
-                    recordStartFailure(DiagCode.START_FAILED, "Cannot start: invalid max_steps ($maxSteps).")
-                    stopServiceCleanly()
+                    failStarting(
+                        claim.sessionGen,
+                        DiagCode.START_FAILED,
+                        "Cannot start: invalid max_steps ($maxSteps).",
+                        startId,
+                    )
                     return START_NOT_STICKY
                 }
 
                 // Android 14 STRICT requirement: call startForeground(MEDIA_PROJECTION) BEFORE getMediaProjection().
-                startInFlight.set(true)
-                publishUiSnapshot(
-                    SessionUiSnapshot(
-                        phase = SessionUiPhase.ACTIVE,
-                        statusText = "Memulai sesi...",
-                        transientDoneSummary = null,
-                    ),
-                )
                 try {
                     val notif = buildNotification("Starting session...")
                     startForeground(
@@ -159,36 +194,58 @@ class SessionService : Service() {
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
                     )
                 } catch (_: Exception) {
-                    recordStartFailure(DiagCode.START_FAILED, "startForeground failed.")
-                    stopServiceCleanly()
+                    failStarting(claim.sessionGen, DiagCode.START_FAILED, "startForeground failed.", startId)
                     return START_NOT_STICKY
                 }
 
-                beginSession(resultCode, projectionData, command, model, maxSteps)
+                beginSession(
+                    sessionGen = claim.sessionGen,
+                    attemptId = claim.attemptId,
+                    consentEpochAtStart = claim.consentEpochAtStart,
+                    resultCode = resultCode,
+                    projectionData = projectionData,
+                    command = command,
+                    model = model,
+                    maxSteps = maxSteps,
+                    startId = startId,
+                )
                 return START_NOT_STICKY
             }
             else -> {
-                stopServiceCleanly()
+                if (!lifecycle.isActiveOrStarting()) {
+                    stopSelf(startId)
+                }
                 return START_NOT_STICKY
             }
         }
     }
 
     private fun isCurrent(controller: SessionController): Boolean =
-        !controller.isStopped() && activeControllerRef.get() === controller
+        !controller.isStopped() && lifecycle.isActiveHandle(controller)
 
     private fun beginSession(
+        sessionGen: Long,
+        attemptId: Long,
+        consentEpochAtStart: Long,
         resultCode: Int,
         projectionData: Intent,
         command: String,
         model: String,
         maxSteps: Int,
+        startId: Int,
     ) {
-        activeControllerRef.getAndSet(null)?.stopAndTeardown()
+        if (!lifecycle.isStartingCurrent(sessionGen)) {
+            stopServiceCleanly(startId)
+            return
+        }
 
         if (!KeyStoreVault.isConsentGranted(this)) {
-            recordStartFailure(DiagCode.CONSENT_REVOKED, "Explicit privacy consent is required before starting.")
-            stopServiceCleanly()
+            failStarting(
+                sessionGen,
+                DiagCode.CONSENT_REVOKED,
+                "Explicit privacy consent is required before starting.",
+                startId,
+            )
             return
         }
 
@@ -197,16 +254,29 @@ class SessionService : Service() {
         } else {
             val loaded = KeyStoreVault.loadApiKey(this)
             if (loaded.isNullOrBlank()) {
-                recordStartFailure(DiagCode.START_FAILED, "No Gemini API key stored in Android Keystore.")
-                stopServiceCleanly()
+                failStarting(
+                    sessionGen,
+                    DiagCode.START_FAILED,
+                    "No Gemini API key stored in Android Keystore.",
+                    startId,
+                )
                 return
             }
             loaded
         }
 
         if (!AgentAccessibilityService.isConnected()) {
-            recordStartFailure(DiagCode.A11Y_DISCONNECTED, "Accessibility Service is not enabled.")
-            stopServiceCleanly()
+            failStarting(
+                sessionGen,
+                DiagCode.A11Y_DISCONNECTED,
+                "Accessibility Service is not enabled.",
+                startId,
+            )
+            return
+        }
+
+        if (!lifecycle.isStartingCurrent(sessionGen)) {
+            stopServiceCleanly(startId)
             return
         }
 
@@ -214,18 +284,15 @@ class SessionService : Service() {
         val projection = try {
             mpm.getMediaProjection(resultCode, projectionData)
         } catch (_: Exception) {
-            recordStartFailure(DiagCode.PROJ_REVOKED, "MediaProjection initialization failed.")
-            stopServiceCleanly()
+            failStarting(sessionGen, DiagCode.PROJ_REVOKED, "MediaProjection initialization failed.", startId)
             return
         }
 
         if (projection == null) {
-            recordStartFailure(DiagCode.PROJ_REVOKED, "MediaProjection returned null.")
-            stopServiceCleanly()
+            failStarting(sessionGen, DiagCode.PROJ_REVOKED, "MediaProjection returned null.", startId)
             return
         }
 
-        val gen = generationSeq.incrementAndGet()
         val rustSession = try {
             SessionFactory.createSession(
                 config = SessionConfig(
@@ -244,8 +311,7 @@ class SessionService : Service() {
                 projection.stop()
             } catch (_: Exception) {
             }
-            recordStartFailure(DiagCode.START_FAILED, "Failed to initialize Rust session.")
-            stopServiceCleanly()
+            failStarting(sessionGen, DiagCode.START_FAILED, "Failed to initialize Rust session.", startId)
             return
         }
 
@@ -261,8 +327,7 @@ class SessionService : Service() {
                 projection.stop()
             } catch (_: Exception) {
             }
-            recordStartFailure(DiagCode.START_FAILED, "Failed to start session.")
-            stopServiceCleanly()
+            failStarting(sessionGen, DiagCode.START_FAILED, "Failed to start session.", startId)
             return
         }
 
@@ -307,8 +372,12 @@ class SessionService : Service() {
                 projection.stop()
             } catch (_: Exception) {
             }
-            recordStartFailure(DiagCode.HUD_HANDOFF, "Failed to display HUD overlay (check overlay permission).")
-            stopServiceCleanly()
+            failStarting(
+                sessionGen,
+                DiagCode.HUD_HANDOFF,
+                "Failed to display HUD overlay (check overlay permission).",
+                startId,
+            )
             return
         }
 
@@ -337,20 +406,21 @@ class SessionService : Service() {
                 rustSession.close()
             } catch (_: Exception) {
             }
-            recordStartFailure(DiagCode.START_FAILED, "Failed to start ScreenCapture.")
-            stopServiceCleanly()
+            failStarting(sessionGen, DiagCode.START_FAILED, "Failed to start ScreenCapture.", startId)
             return
         }
 
         val exec = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "AgentDroid-Loop-$gen").apply { isDaemon = true }
+            Thread(r, "AgentDroid-Loop-$sessionGen").apply { isDaemon = true }
         }
         val timer = Executors.newSingleThreadScheduledExecutor { r ->
-            Thread(r, "AgentDroid-Timer-$gen").apply { isDaemon = true }
+            Thread(r, "AgentDroid-Timer-$sessionGen").apply { isDaemon = true }
         }
 
         val controller = SessionController(
-            generation = gen,
+            generation = sessionGen,
+            attemptId = attemptId,
+            consentEpochAtStart = consentEpochAtStart,
             session = rustSession,
             hud = overlay,
             screenCapture = capture,
@@ -359,22 +429,20 @@ class SessionService : Service() {
         )
         controller.coordinator = buildCoordinator(controller)
         controllerHolder.set(controller)
-        if (!startInFlight.compareAndSet(true, false)) {
+
+        val attached = lifecycle.attachActiveHandle(
+            handle = controller,
+            statusText = "Aktif · Mendengarkan (${SessionFactory.MODE_LABEL}, maks $maxSteps langkah)",
+        )
+        if (!attached.accepted) {
             controller.stopAndTeardown()
-            stopServiceCleanly()
+            stopServiceCleanly(startId)
             return
         }
-        activeControllerRef.set(controller)
 
         recordPauseDiag(this, "None (current session)")
         recordEndDiag(this, "Running")
-        publishUiSnapshot(
-            SessionUiSnapshot(
-                phase = SessionUiPhase.ACTIVE,
-                statusText = "Aktif · Mendengarkan (${SessionFactory.MODE_LABEL}, maks $maxSteps langkah)",
-                transientDoneSummary = null,
-            ),
-        )
+        dispatchSnapshot(attached.snapshotToNotify)
         updateNotification(controller, "Listening · Tap Stop or Volume key to abort")
         controller.coordinator.startInitialLoop(delayMs = 300L)
     }
@@ -513,46 +581,39 @@ class SessionService : Service() {
                 }
 
                 override fun emitStatus(status: String) {
-                    Companion.emitStatus(status)
+                    val res = lifecycle.updateActiveStatusText(controller, status)
+                    dispatchSnapshot(res.snapshotToNotify)
                 }
 
                 override fun onSessionPhaseChanged(phase: SessionUiPhase, statusText: String) {
-                    if (!isCurrent(controller)) return
-                    val doneSummary = if (phase == SessionUiPhase.IDLE &&
-                        controller.pendingStopDiag.get()?.code == DiagCode.DONE
-                    ) {
-                        controller.pendingDoneSummary.get()
-                    } else {
-                        null
-                    }
-                    publishUiSnapshot(
-                        SessionUiSnapshot(
-                            phase = phase,
-                            statusText = statusText,
-                            transientDoneSummary = doneSummary,
-                        ),
-                    )
+                    // Terminal IDLE is published strictly once via onTerminalStop -> stopController.
+                    if (phase == SessionUiPhase.IDLE) return
+                    val res = lifecycle.updateNonTerminalPhase(controller, phase, statusText)
+                    dispatchSnapshot(res.snapshotToNotify)
                 }
 
                 override fun onSessionDoneSummary(summary: String) {
-                    if (!isCurrent(controller)) return
-                    controller.pendingDoneSummary.set(summary.trim().take(MAX_TRANSIENT_DONE_CHARS).ifBlank { null })
+                    if (!lifecycle.isActiveHandle(controller)) return
+                    controller.setPendingDoneSummary(
+                        summary.trim().take(SessionLifecycleStore.MAX_TRANSIENT_DONE_CHARS).ifBlank { null },
+                    )
                 }
 
                 override fun onTerminalStop(reason: String) {
-                    val diag = controller.pendingStopDiag.get()
+                    val diag = controller.pendingStopDiag()
                         ?: controller.coordinator.lastEndDiagnostic
                         ?: LocalDiagnostic(DiagPhase.STOP, DiagCode.SERVICE_DESTROYED)
-                    stopController(controller, diag, reason)
+                    stopController(controller, diag)
                 }
 
                 override fun recordPauseDiagnostic(diagnostic: LocalDiagnostic) {
+                    if (!lifecycle.isActiveHandle(controller)) return
                     recordPauseDiag(this@SessionService, diagnostic.formatSummaryLine())
                 }
 
                 override fun recordEndDiagnostic(diagnostic: LocalDiagnostic) {
-                    controller.pendingStopDiag.set(diagnostic)
-                    recordEndDiag(this@SessionService, diagnostic.formatSummaryLine())
+                    if (!lifecycle.isActiveHandle(controller)) return
+                    controller.setPendingStopDiag(diagnostic)
                 }
             },
             confirmTtlMs = CONFIRM_TTL_MS,
@@ -561,17 +622,14 @@ class SessionService : Service() {
         )
     }
 
-    private fun recordStartFailure(code: DiagCode, fallbackMessage: String) {
-        startInFlight.set(false)
+    private fun failStarting(sessionGen: Long, code: DiagCode, fallbackMessage: String, startId: Int) {
         val diag = LocalDiagnostic(DiagPhase.STOP, code)
-        recordEndDiag(this, diag.formatSummaryLine())
-        publishUiSnapshot(
-            SessionUiSnapshot(
-                phase = SessionUiPhase.IDLE,
-                statusText = "${diag.formatCompact()} · $fallbackMessage",
-                transientDoneSummary = null,
-            ),
+        val res = lifecycle.failStartingSession(
+            sessionGen = sessionGen,
+            endDiag = diag,
+            statusText = "${diag.formatCompact()} · $fallbackMessage",
         )
+        applyTransition(res, callStopService = true, startId = startId)
     }
 
     private fun mapFrameStatus(status: StepFrameStatus): DiagFrameStatus = when (status) {
@@ -784,7 +842,7 @@ class SessionService : Service() {
             return mapStepException(controller, e)
         } catch (_: Exception) {
             val diag = LocalDiagnostic(DiagPhase.STEP, DiagCode.PROVIDER_ERR)
-            controller.pendingStopDiag.set(diag)
+            controller.setPendingStopDiag(diag)
             return SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification())
         }
 
@@ -821,8 +879,7 @@ class SessionService : Service() {
                     ""
                 }
                 val diag = LocalDiagnostic.fromStopCode(stopCode, DiagCode.SERVICE_DESTROYED)
-                controller.pendingStopDiag.set(diag)
-                recordEndDiag(this, diag.formatSummaryLine())
+                controller.setPendingStopDiag(diag)
                 SessionLoopCoordinator.StepResult.Stopped
             }
         }
@@ -941,7 +998,7 @@ class SessionService : Service() {
                 action = action,
                 target = target,
                 stopped = controller.isStopped(),
-                sessionGenerationMatches = activeControllerRef.get() === controller,
+                sessionGenerationMatches = lifecycle.isActiveHandle(controller),
                 coordinatorGenerationMatches = controller.coordinator.isGenerationCurrent(expectedGeomSeq),
                 consentGranted = KeyStoreVault.isConsentGranted(this),
                 liveGeometry = controller.screenCapture.currentGeometry(),
@@ -956,7 +1013,7 @@ class SessionService : Service() {
 
         val result = if (preVerifyError != null) {
             val dispDiag = LocalDiagnostic(DiagPhase.DISP, DiagCode.DISP_GUARD)
-            emitStatus(dispDiag.formatSummaryLine())
+            dispatchSnapshot(lifecycle.updateActiveStatusText(controller, dispDiag.formatSummaryLine()).snapshotToNotify)
             ActionExecutionResult(
                 success = false,
                 message = "Pre-execution live verification rejected action",
@@ -965,7 +1022,7 @@ class SessionService : Service() {
             val guardError = preDispatchGuard()
             if (guardError != null) {
                 val dispDiag = LocalDiagnostic(DiagPhase.DISP, DiagCode.DISP_GUARD)
-                emitStatus(dispDiag.formatSummaryLine())
+                dispatchSnapshot(lifecycle.updateActiveStatusText(controller, dispDiag.formatSummaryLine()).snapshotToNotify)
                 if (!isCurrent(controller) || !controller.coordinator.isGenerationCurrent(expectedGeomSeq)) {
                     return SessionLoopCoordinator.ExecutionResult.AbortedStale
                 }
@@ -1015,8 +1072,7 @@ class SessionService : Service() {
                 ""
             }
             val diag = LocalDiagnostic.fromStopCode(stopCode, DiagCode.PROVIDER_ERR)
-            controller.pendingStopDiag.set(diag)
-            recordEndDiag(this, diag.formatSummaryLine())
+            controller.setPendingStopDiag(diag)
             return SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification())
         }
         return when (e) {
@@ -1047,94 +1103,89 @@ class SessionService : Service() {
                 SessionLoopCoordinator.StepResult.RetryableStepError("STEP:PROVIDER_ERR · Model returned invalid action", 400L)
             else -> {
                 val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.PROVIDER_ERR)
-                controller.pendingStopDiag.set(diag)
+                controller.setPendingStopDiag(diag)
                 SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification())
             }
+        }
+    }
+
+    private fun applyTransition(
+        result: SessionLifecycleStore.TransitionResult,
+        callStopService: Boolean = false,
+        startId: Int? = null,
+    ) {
+        result.endDiagToRecord?.let { recordEndDiag(this, it.formatSummaryLine()) }
+        result.handleToTeardown?.let { handle ->
+            if (result.endDiagToRecord?.code != DiagCode.DONE) {
+                handle.setPendingDoneSummary(null)
+            }
+            handle.stopAndTeardown(result.endDiagToRecord)
+        }
+        dispatchSnapshot(result.snapshotToNotify)
+        if (callStopService && !lifecycle.isActiveOrStarting()) {
+            stopServiceCleanly(startId)
         }
     }
 
     private fun stopController(
         controller: SessionController,
         endDiag: LocalDiagnostic,
-        displayReason: String? = null,
     ) {
-        val wasActive = activeControllerRef.compareAndSet(controller, null)
-        if (wasActive) {
-            recordEndDiag(this, endDiag.formatSummaryLine())
-        }
-        val transientSummary = if (endDiag.code == DiagCode.DONE) {
-            controller.pendingDoneSummary.get()
-        } else {
-            controller.pendingDoneSummary.set(null)
-            null
-        }
-        controller.stopAndTeardown(endDiag)
-        if (wasActive) {
-            publishUiSnapshot(
-                SessionUiSnapshot(
-                    phase = SessionUiPhase.IDLE,
-                    statusText = displayReason ?: endDiag.formatSummaryLine(),
-                    transientDoneSummary = transientSummary,
-                ),
-            )
-            stopServiceCleanly()
-        }
+        val res = lifecycle.terminateHandle(
+            handle = controller,
+            endDiag = endDiag,
+            doneSummary = controller.pendingDoneSummary(),
+            consentGrantedNow = KeyStoreVault.isConsentGranted(this),
+        )
+        applyTransition(res, callStopService = res.accepted)
     }
 
     fun stopActiveSession(endDiag: LocalDiagnostic) {
-        val controller = activeControllerRef.getAndSet(null)
-        val hadPendingStart = startInFlight.getAndSet(false)
-        // Do not overwrite persisted Last Session End when stopping while already idle.
-        if (controller == null && !hadPendingStart) {
-            if (endDiag.code == DiagCode.CONSENT_REVOKED) {
-                clearTransientDoneSummary()
-            }
-            stopServiceCleanly()
-            return
+        val res = if (endDiag.code == DiagCode.CONSENT_REVOKED) {
+            lifecycle.onConsentRevoked()
+        } else {
+            lifecycle.terminateAnyActiveOrStarting(
+                endDiag = endDiag,
+                cancelPendingToo = true,
+                preferPendingDiag = false,
+            )
         }
-        recordEndDiag(this, endDiag.formatSummaryLine())
-        controller?.pendingDoneSummary?.set(null)
-        controller?.stopAndTeardown(endDiag)
-        publishUiSnapshot(
-            SessionUiSnapshot(
-                phase = SessionUiPhase.IDLE,
-                statusText = endDiag.formatSummaryLine(),
-                transientDoneSummary = null,
-            ),
-        )
-        stopServiceCleanly()
+        applyTransition(res, callStopService = true)
     }
 
     fun stopActiveSession(reason: String) {
         stopActiveSession(LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_APP))
     }
 
-    private fun stopServiceCleanly() {
+    private fun stopServiceCleanly(startId: Int? = null) {
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
         }
-        stopSelf()
+        if (startId != null) {
+            stopSelf(startId)
+        } else {
+            stopSelf()
+        }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val active = activeControllerRef.getAndSet(null)
-        if (active != null) {
-            val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.SERVICE_DESTROYED)
-            recordEndDiag(this, diag.formatSummaryLine())
-            active.stopAndTeardown(diag)
-        }
+        val res = lifecycle.terminateAnyActiveOrStarting(
+            endDiag = LocalDiagnostic(DiagPhase.STOP, DiagCode.SERVICE_DESTROYED),
+            cancelPendingToo = true,
+            preferPendingDiag = false,
+        )
+        applyTransition(res, callStopService = res.accepted)
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
-        val active = activeControllerRef.getAndSet(null)
-        if (active != null) {
-            val diag = active.pendingStopDiag.get()
-                ?: LocalDiagnostic(DiagPhase.STOP, DiagCode.SERVICE_DESTROYED)
-            recordEndDiag(this, diag.formatSummaryLine())
-            active.stopAndTeardown(diag)
-        }
+        val res = lifecycle.terminateAnyActiveOrStarting(
+            endDiag = LocalDiagnostic(DiagPhase.STOP, DiagCode.SERVICE_DESTROYED),
+            cancelPendingToo = false,
+            preferPendingDiag = true,
+        )
+        applyTransition(res, callStopService = false)
         activeServiceRef.compareAndSet(this, null)
         super.onDestroy()
     }
@@ -1207,6 +1258,7 @@ class SessionService : Service() {
         const val EXTRA_MODEL = "model"
         const val EXTRA_MAX_STEPS = "max_steps"
         const val EXTRA_STOP_CODE = "stop_code"
+        const val EXTRA_START_ATTEMPT_ID = "start_attempt_id"
 
         private const val CHANNEL_ID = "agentdroid_session_channel"
         private const val NOTIFICATION_ID = 4101
@@ -1214,11 +1266,9 @@ class SessionService : Service() {
         private const val VISIBILITY_RECOVERY_TIMEOUT_MS = 10_000L
         private const val MAX_SESSION_DURATION_MS = 180_000L
         private const val MAX_EMPTY_FRAME_RETRIES = 20
-        private const val MAX_TRANSIENT_DONE_CHARS = 4000
 
+        internal val lifecycle = SessionLifecycleStore()
         private val activeServiceRef = AtomicReference<SessionService?>(null)
-        private val startInFlight = AtomicBoolean(false)
-        private val latestUiSnapshotRef = AtomicReference(SessionUiSnapshot())
         private val latestPauseDiagRef = AtomicReference<String?>(null)
         private val latestEndDiagRef = AtomicReference<String?>(null)
 
@@ -1228,13 +1278,29 @@ class SessionService : Service() {
         @Volatile
         var uiSnapshotListener: ((SessionUiSnapshot) -> Unit)? = null
 
-        fun isRunning(): Boolean = activeServiceRef.get()?.activeControllerRef?.get()?.let { !it.isStopped() } == true
+        fun isRunning(): Boolean = lifecycle.isRunning()
 
-        fun isActiveOrPending(): Boolean = isRunning() || startInFlight.get()
+        fun isActiveOrPending(): Boolean = lifecycle.isActiveOrPending()
 
-        fun latestUiSnapshot(): SessionUiSnapshot = latestUiSnapshotRef.get()
+        fun reserveStartAttempt(): Long? {
+            val (attemptId, clearedSnapshot) = lifecycle.reserveStartAttempt()
+            dispatchSnapshot(clearedSnapshot)
+            return attemptId
+        }
 
-        fun latestStatus(): String = latestUiSnapshotRef.get().statusText
+        fun isPendingStartAttempt(attemptId: Long): Boolean = lifecycle.isPendingStartAttempt(attemptId)
+
+        fun hasPendingStartAttempt(): Boolean = lifecycle.hasPendingStartAttempt()
+
+        fun markStartDispatched(attemptId: Long, consentGrantedNow: Boolean): Boolean =
+            lifecycle.markStartDispatched(attemptId, consentGrantedNow)
+
+        fun cancelPendingStartAttempt(attemptId: Long? = null): Boolean =
+            lifecycle.cancelPendingStartAttempt(attemptId).cancelledPendingAttempt
+
+        fun latestUiSnapshot(): SessionUiSnapshot = lifecycle.latestSnapshot()
+
+        fun latestStatus(): String = lifecycle.latestSnapshot().statusText
 
         fun latestPauseDiag(context: Context): String =
             latestPauseDiagRef.get() ?: KeyStoreVault.loadLastPauseDiag(context)
@@ -1243,47 +1309,53 @@ class SessionService : Service() {
             latestEndDiagRef.get() ?: KeyStoreVault.loadLastEndDiag(context)
 
         fun clearTransientDoneSummary() {
-            while (true) {
-                val cur = latestUiSnapshotRef.get()
-                if (cur.transientDoneSummary == null) return
-                val updated = cur.copy(transientDoneSummary = null)
-                if (latestUiSnapshotRef.compareAndSet(cur, updated)) {
-                    uiSnapshotListener?.invoke(updated)
-                    return
-                }
-            }
+            dispatchSnapshot(lifecycle.clearTransientDoneSummary())
         }
 
-        fun cancelPendingStartIfIdle(): Boolean {
-            if (isRunning()) return false
-            val cancelled = startInFlight.compareAndSet(true, false)
-            if (cancelled) {
-                publishUiSnapshot(
-                    SessionUiSnapshot(
-                        phase = SessionUiPhase.IDLE,
-                        statusText = "Permintaan mulai sesi dibatalkan.",
-                        transientDoneSummary = null,
-                    ),
-                )
-            }
-            return cancelled
-        }
+        fun cancelPendingStartIfIdle(): Boolean = cancelPendingStartAttempt(null)
 
         internal fun resetUiSnapshotForTests(snapshot: SessionUiSnapshot = SessionUiSnapshot()) {
-            startInFlight.set(false)
-            latestUiSnapshotRef.set(snapshot)
+            lifecycle.resetForTests(snapshot)
             latestEndDiagRef.set(null)
             latestPauseDiagRef.set(null)
         }
 
-        fun requestEmergencyStop(endDiag: LocalDiagnostic) {
-            if (!isActiveOrPending()) {
-                if (endDiag.code == DiagCode.CONSENT_REVOKED) {
-                    clearTransientDoneSummary()
+        internal fun onConsentRevoked(context: Context): SessionLifecycleStore.TransitionResult {
+            val res = lifecycle.onConsentRevoked()
+            val svc = activeServiceRef.get()
+            if (svc != null) {
+                svc.applyTransition(res, callStopService = res.endDiagToRecord != null)
+            } else {
+                res.endDiagToRecord?.let { recordEndDiag(context, it.formatSummaryLine()) }
+                res.handleToTeardown?.let {
+                    it.setPendingDoneSummary(null)
+                    it.stopAndTeardown(res.endDiagToRecord)
                 }
+                dispatchSnapshot(res.snapshotToNotify)
+            }
+            return res
+        }
+
+        fun requestEmergencyStop(endDiag: LocalDiagnostic) {
+            val svc = activeServiceRef.get()
+            if (svc != null) {
+                svc.stopActiveSession(endDiag)
                 return
             }
-            activeServiceRef.get()?.stopActiveSession(endDiag) ?: cancelPendingStartIfIdle()
+            val res = if (endDiag.code == DiagCode.CONSENT_REVOKED) {
+                lifecycle.onConsentRevoked()
+            } else {
+                lifecycle.terminateAnyActiveOrStarting(
+                    endDiag = endDiag,
+                    cancelPendingToo = true,
+                    preferPendingDiag = false,
+                )
+            }
+            res.handleToTeardown?.let {
+                it.setPendingDoneSummary(null)
+                it.stopAndTeardown(res.endDiagToRecord)
+            }
+            dispatchSnapshot(res.snapshotToNotify)
         }
 
         fun requestEmergencyStop(reason: String = "Emergency stop triggered") {
@@ -1308,15 +1380,15 @@ class SessionService : Service() {
             }
         }
 
-        private fun publishUiSnapshot(snapshot: SessionUiSnapshot) {
-            latestUiSnapshotRef.set(snapshot)
-            uiSnapshotListener?.invoke(snapshot)
-            statusListener?.invoke(snapshot.statusText)
-        }
-
-        private fun emitStatus(status: String) {
-            val cur = latestUiSnapshotRef.get()
-            publishUiSnapshot(cur.copy(statusText = status))
+        /**
+         * Delivers the latest monotonic snapshot strictly outside locks so out-of-order threads
+         * cannot regress UI state or resurrect a cleared Done summary.
+         */
+        private fun dispatchSnapshot(snapshot: SessionUiSnapshot?) {
+            if (snapshot == null) return
+            val latest = lifecycle.latestSnapshot()
+            uiSnapshotListener?.invoke(latest)
+            statusListener?.invoke(latest.statusText)
         }
     }
 }

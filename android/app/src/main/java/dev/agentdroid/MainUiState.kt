@@ -59,9 +59,22 @@ data class SessionUiSnapshot(
     val statusText: String = "Siaga",
     // Volatile RAM-only provider Done summary; never persisted, logged, or placed on HUD.
     val transientDoneSummary: String? = null,
+    val version: Long = 0L,
 ) {
     val isActiveSession: Boolean
         get() = phase != SessionUiPhase.IDLE
+}
+
+/**
+ * Formats terminal `STOP:` diagnostic tokens as plain Indonesian titles for the main status
+ * banner so raw tokens such as `STOP:DONE` stay strictly inside the collapsible `Detail` section.
+ */
+fun formatUserFacingStatus(statusText: String): String {
+    val clean = statusText.trim()
+    if (clean.startsWith("STOP:")) {
+        return DiagnosticGuidance.describeEnd(clean).title
+    }
+    return clean.ifEmpty { "Siaga" }
 }
 
 object SetupSummaryFormatter {

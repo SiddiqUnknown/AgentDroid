@@ -344,8 +344,15 @@ class UiVisualRenderTest {
         assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.setupCompactSummary).visibility)
         assertTrue(activity.findViewById<TextView>(R.id.setupCompactSummary).text.toString().contains("4/4"))
 
-        // P2-7: Done summary visible inside FLAG_SECURE MainActivity, technical Detail collapsed by default.
+        // P2-7: Done summary visible inside FLAG_SECURE MainActivity; STOP:DONE stays inside Detail only.
         assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.doneSummaryBox).visibility)
+        assertFalse(
+            "Main statusBanner should show clean Indonesian title without raw STOP:DONE token",
+            activity.findViewById<TextView>(R.id.statusBanner).text.toString().contains("STOP:DONE"),
+        )
+        assertTrue(
+            activity.findViewById<TextView>(R.id.statusBanner).text.toString().contains("Sesi selesai"),
+        )
         assertEquals(
             "Versi Android di perangkat: Android 14.",
             activity.findViewById<TextView>(R.id.doneSummaryText).text.toString(),

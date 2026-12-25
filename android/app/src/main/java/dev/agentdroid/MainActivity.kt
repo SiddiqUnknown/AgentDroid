@@ -95,11 +95,12 @@ class MainActivity : Activity() {
     private lateinit var diagLastPauseText: TextView
     private lateinit var diagLastEndText: TextView
 
+    private var pendingAttemptId: Long = -1L
     private var pendingCommand: String? = null
     private var pendingModel: String? = null
     private var pendingMaxSteps: Int = KeyStoreVault.DEFAULT_MAX_STEPS
-    private var pendingStartDispatched: Boolean = false
     private var suppressConsentListener: Boolean = false
+    private var lastAppliedSnapshotVersion: Long = 0L
 
     private var previousRequiredReady: Boolean? = null
     private var manualSetupExpandedOverride: Boolean? = null
@@ -114,6 +115,8 @@ class MainActivity : Activity() {
     internal var diagnosticsOverride: Pair<String, String>? = null
     internal var sessionSnapshotOverride: SessionUiSnapshot? = null
     internal var pendingStartOverrideForTest: Boolean = false
+    internal var serviceStarterOverride: ((Intent) -> Unit)? = null
+    internal var screenCaptureLauncherOverride: ((Intent, Int) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -131,12 +134,13 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        SessionService.uiSnapshotListener = { snap ->
+        SessionService.uiSnapshotListener = { _ ->
             runOnUiThread {
-                applySessionSnapshot(snap)
+                applySessionSnapshot(currentUiSnapshot())
             }
         }
         syncConsentCheckboxQuietly()
+        reconcileLocalPendingAttempt()
         applySessionSnapshot(currentUiSnapshot())
     }
 
@@ -144,6 +148,7 @@ class MainActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             syncConsentCheckboxQuietly()
+            reconcileLocalPendingAttempt()
             applySessionSnapshot(currentUiSnapshot())
         }
     }
@@ -154,12 +159,18 @@ class MainActivity : Activity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        // Persist ONLY non-secret UI draft and toggle state; never store secrets or Done summary.
+        // Persist ONLY non-secret UI draft, toggles, and active pending attempt token; never secrets or Done summary.
         outState.putString(KEY_DRAFT_COMMAND, inputCommand.text?.toString().orEmpty())
         outState.putBoolean(KEY_EXAMPLES_EXPANDED, examplesExpanded)
         outState.putBoolean(KEY_DIAG_DETAIL_EXPANDED, diagDetailExpanded)
         manualSetupExpandedOverride?.let {
             outState.putBoolean(KEY_SETUP_EXPANDED_OVERRIDE, it)
+        }
+        if (pendingAttemptId > 0L && SessionService.isPendingStartAttempt(pendingAttemptId)) {
+            outState.putLong(KEY_PENDING_ATTEMPT_ID, pendingAttemptId)
+            pendingCommand?.let { outState.putString(KEY_PENDING_COMMAND, it) }
+            pendingModel?.let { outState.putString(KEY_PENDING_MODEL, it) }
+            outState.putInt(KEY_PENDING_MAX_STEPS, pendingMaxSteps)
         }
         super.onSaveInstanceState(outState)
     }
@@ -241,6 +252,18 @@ class MainActivity : Activity() {
             }
             examplesExpanded = savedInstanceState.getBoolean(KEY_EXAMPLES_EXPANDED, false)
             diagDetailExpanded = savedInstanceState.getBoolean(KEY_DIAG_DETAIL_EXPANDED, false)
+            val savedAttemptId = savedInstanceState.getLong(KEY_PENDING_ATTEMPT_ID, -1L)
+            if (savedAttemptId > 0L && SessionService.isPendingStartAttempt(savedAttemptId)) {
+                pendingAttemptId = savedAttemptId
+                pendingCommand = savedInstanceState.getString(KEY_PENDING_COMMAND)
+                pendingModel = savedInstanceState.getString(KEY_PENDING_MODEL)
+                pendingMaxSteps = savedInstanceState.getInt(KEY_PENDING_MAX_STEPS, KeyStoreVault.DEFAULT_MAX_STEPS)
+            } else {
+                pendingAttemptId = -1L
+                pendingCommand = null
+                pendingModel = null
+                pendingMaxSteps = KeyStoreVault.DEFAULT_MAX_STEPS
+            }
         }
         applyExamplesExpandedUi()
         applyDiagDetailExpandedUi()
@@ -309,16 +332,9 @@ class MainActivity : Activity() {
             if (suppressConsentListener) return@setOnCheckedChangeListener
             KeyStoreVault.setConsentGranted(this, isChecked)
             if (!isChecked) {
-                // Always clear transient Done summary & cancel any pending start immediately.
-                SessionService.clearTransientDoneSummary()
-                val hadLocalPending = cancelLocalPendingStart()
-                val hadServicePending = SessionService.cancelPendingStartIfIdle()
-                // Only invoke stop on an actually running session (never overwrite Last Session End when idle).
-                if (SessionService.isRunning()) {
-                    SessionService.requestEmergencyStop(
-                        LocalDiagnostic(DiagPhase.STOP, DiagCode.CONSENT_REVOKED),
-                    )
-                } else if (hadLocalPending || hadServicePending) {
+                cancelLocalPendingStart()
+                val res = SessionService.onConsentRevoked(this)
+                if (res.cancelledPendingAttempt && res.endDiagToRecord == null) {
                     showPermissionNotice(getString(R.string.msg_consent_revoked))
                 }
                 if (sessionSnapshotOverride?.transientDoneSummary != null) {
@@ -370,18 +386,26 @@ class MainActivity : Activity() {
     private fun currentUiSnapshot(): SessionUiSnapshot =
         sessionSnapshotOverride ?: SessionService.latestUiSnapshot()
 
+    private fun reconcileLocalPendingAttempt() {
+        if (pendingAttemptId > 0L && !SessionService.isPendingStartAttempt(pendingAttemptId)) {
+            pendingAttemptId = -1L
+            pendingCommand = null
+            pendingModel = null
+            pendingMaxSteps = KeyStoreVault.DEFAULT_MAX_STEPS
+        }
+    }
+
     private fun hasPendingStart(): Boolean =
-        pendingCommand != null ||
-            pendingStartDispatched ||
-            pendingStartOverrideForTest ||
-            (SessionService.isActiveOrPending() && !SessionService.isRunning())
+        pendingStartOverrideForTest ||
+            SessionService.hasPendingStartAttempt() ||
+            (pendingAttemptId > 0L && SessionService.isPendingStartAttempt(pendingAttemptId))
 
     private fun cancelLocalPendingStart(): Boolean {
-        val hadPending = pendingCommand != null || pendingStartDispatched || pendingStartOverrideForTest
+        val hadPending = pendingAttemptId > 0L || pendingCommand != null || pendingStartOverrideForTest
+        pendingAttemptId = -1L
         pendingCommand = null
         pendingModel = null
         pendingMaxSteps = KeyStoreVault.DEFAULT_MAX_STEPS
-        pendingStartDispatched = false
         pendingStartOverrideForTest = false
         return hadPending
     }
@@ -411,7 +435,9 @@ class MainActivity : Activity() {
     }
 
     private fun readCurrentReadinessInput(): SetupReadinessInput {
-        val activeSession = currentSnapshot.isActiveSession || SessionService.isActiveOrPending()
+        val activeSession = currentSnapshot.isActiveSession ||
+            SessionService.isActiveOrPending() ||
+            hasPendingStart()
         readinessSourceOverride?.let {
             val raw = it()
             return raw.copy(isSessionRunning = raw.isSessionRunning || activeSession)
@@ -685,11 +711,15 @@ class MainActivity : Activity() {
     }
 
     internal fun applySessionSnapshot(snapshot: SessionUiSnapshot) {
-        currentSnapshot = snapshot
-        if (!snapshot.isActiveSession) {
-            pendingStartDispatched = false
+        if (snapshot.version > 0L && snapshot.version < lastAppliedSnapshotVersion) {
+            return
         }
-        statusBanner.text = "${SessionFactory.MODE_LABEL} · ${snapshot.statusText}"
+        if (snapshot.version > 0L) {
+            lastAppliedSnapshotVersion = snapshot.version
+        }
+        currentSnapshot = snapshot
+        reconcileLocalPendingAttempt()
+        statusBanner.text = "${SessionFactory.MODE_LABEL} · ${formatUserFacingStatus(snapshot.statusText)}"
         sessionLogText.text = getString(R.string.emergency_stop_hint)
         when (snapshot.phase) {
             SessionUiPhase.IDLE -> {
@@ -849,22 +879,18 @@ class MainActivity : Activity() {
     }
 
     internal fun requestStop() {
-        val hasLocalPending = cancelLocalPendingStart()
-        val running = SessionService.isRunning()
-        val servicePending = SessionService.isActiveOrPending()
-        if (!running && !servicePending && !hasLocalPending) {
-            // Already idle: do not start SessionService or overwrite Last Session End.
-            applySessionSnapshot(currentUiSnapshot())
-            return
-        }
-        if (running) {
+        val hadLocalPending = cancelLocalPendingStart()
+        val activeOrStarting = SessionService.lifecycle.isActiveOrStarting()
+        if (activeOrStarting) {
             SessionService.requestEmergencyStop(
                 LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_APP),
             )
             sessionLogText.text = getString(R.string.msg_session_stopped_req)
         } else {
-            SessionService.cancelPendingStartIfIdle()
-            showPermissionNotice(getString(R.string.msg_pending_start_cancelled))
+            val cancelledStorePending = SessionService.cancelPendingStartAttempt(null)
+            if (cancelledStorePending || hadLocalPending) {
+                showPermissionNotice(getString(R.string.msg_pending_start_cancelled))
+            }
         }
         applySessionSnapshot(currentUiSnapshot())
     }
@@ -897,12 +923,18 @@ class MainActivity : Activity() {
         val model = KeyStoreVault.loadModel(this).trim().ifEmpty { KeyStoreVault.DEFAULT_MODEL }
         val maxSteps = KeyStoreVault.loadMaxSteps(this)
 
+        val attemptId = SessionService.reserveStartAttempt()
+        if (attemptId == null) {
+            applySessionSnapshot(currentUiSnapshot())
+            return
+        }
+
         clearPermissionNotice()
-        SessionService.clearTransientDoneSummary()
         if (sessionSnapshotOverride?.transientDoneSummary != null) {
             sessionSnapshotOverride = sessionSnapshotOverride?.copy(transientDoneSummary = null)
         }
         KeyStoreVault.setConsentGranted(this, true)
+        pendingAttemptId = attemptId
         pendingCommand = command
         pendingModel = model
         pendingMaxSteps = maxSteps
@@ -915,43 +947,76 @@ class MainActivity : Activity() {
         } else {
             mpm.createScreenCaptureIntent()
         }
-        @Suppress("DEPRECATION")
-        startActivityForResult(captureIntent, REQ_MEDIA_PROJECTION)
+        try {
+            val launcher = screenCaptureLauncherOverride
+            if (launcher != null) {
+                launcher(captureIntent, REQ_MEDIA_PROJECTION)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityForResult(captureIntent, REQ_MEDIA_PROJECTION)
+            }
+        } catch (_: Exception) {
+            SessionService.cancelPendingStartAttempt(attemptId)
+            cancelLocalPendingStart()
+            showPermissionNotice(getString(R.string.msg_start_dispatch_failed))
+            applySessionSnapshot(currentUiSnapshot())
+        }
     }
 
     @Deprecated("Using standard platform Activity result without AndroidX.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_MEDIA_PROJECTION) {
+            val attemptId = pendingAttemptId
             val command = pendingCommand
             val model = pendingModel
             val maxSteps = pendingMaxSteps
             pendingCommand = null
             pendingModel = null
             pendingMaxSteps = KeyStoreVault.DEFAULT_MAX_STEPS
-            if (resultCode != RESULT_OK || data == null || command.isNullOrEmpty()) {
-                pendingStartDispatched = false
+            if (resultCode != RESULT_OK || data == null || command.isNullOrEmpty() || attemptId <= 0L) {
+                if (attemptId > 0L) {
+                    SessionService.cancelPendingStartAttempt(attemptId)
+                }
+                pendingAttemptId = -1L
                 showPermissionNotice(getString(R.string.msg_capture_cancelled))
                 applySessionSnapshot(currentUiSnapshot())
                 return
             }
-            if (!KeyStoreVault.isConsentGranted(this)) {
-                pendingStartDispatched = false
-                showPermissionNotice(getString(R.string.msg_consent_revoked))
+            val consentNow = KeyStoreVault.isConsentGranted(this)
+            if (!SessionService.markStartDispatched(attemptId, consentGrantedNow = consentNow)) {
+                pendingAttemptId = -1L
+                showPermissionNotice(
+                    getString(if (!consentNow) R.string.msg_consent_revoked else R.string.msg_pending_start_cancelled),
+                )
                 applySessionSnapshot(currentUiSnapshot())
                 return
             }
             clearPermissionNotice()
-            pendingStartDispatched = true
             val svcIntent = Intent(this, SessionService::class.java).apply {
                 action = SessionService.ACTION_START
+                putExtra(SessionService.EXTRA_START_ATTEMPT_ID, attemptId)
                 putExtra(SessionService.EXTRA_RESULT_CODE, resultCode)
                 putExtra(SessionService.EXTRA_PROJECTION_DATA, data)
                 putExtra(SessionService.EXTRA_COMMAND, command)
                 putExtra(SessionService.EXTRA_MODEL, model)
                 putExtra(SessionService.EXTRA_MAX_STEPS, maxSteps)
             }
-            startForegroundService(svcIntent)
+            try {
+                val starter = serviceStarterOverride
+                if (starter != null) {
+                    starter(svcIntent)
+                } else {
+                    startForegroundService(svcIntent)
+                }
+            } catch (_: Exception) {
+                SessionService.cancelPendingStartAttempt(attemptId)
+                pendingAttemptId = -1L
+                showPermissionNotice(getString(R.string.msg_start_dispatch_failed))
+                applySessionSnapshot(currentUiSnapshot())
+                return
+            }
+            // Keep pendingAttemptId reserved in SessionLifecycleStore until SessionService claims it.
             applySessionSnapshot(currentUiSnapshot())
             // MainActivity can be finished or backgrounded safely while SessionService runs.
             moveTaskToBack(true)
@@ -992,5 +1057,9 @@ class MainActivity : Activity() {
         internal const val KEY_SETUP_EXPANDED_OVERRIDE = "setup_expanded_override"
         internal const val KEY_EXAMPLES_EXPANDED = "examples_expanded"
         internal const val KEY_DIAG_DETAIL_EXPANDED = "diag_detail_expanded"
+        internal const val KEY_PENDING_ATTEMPT_ID = "pending_start_attempt_id"
+        internal const val KEY_PENDING_COMMAND = "pending_start_command_non_secret"
+        internal const val KEY_PENDING_MODEL = "pending_start_model_non_secret"
+        internal const val KEY_PENDING_MAX_STEPS = "pending_start_max_steps"
     }
 }
