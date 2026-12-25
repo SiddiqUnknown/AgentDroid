@@ -42,16 +42,43 @@ enum class ApiKeyTestCode(
     UNKNOWN_ERROR("UNKNOWN_ERROR"),
 }
 
+enum class ApiKeyTimeoutStage(val wireToken: String) {
+    DNS("DNS"),
+    TCP_CONNECT("TCP_CONNECT"),
+    TLS_HANDSHAKE("TLS_HANDSHAKE"),
+    REQUEST_WRITE("REQUEST_WRITE"),
+    FIRST_BYTE("FIRST_BYTE"),
+    RESPONSE_HEADERS("RESPONSE_HEADERS"),
+    RESPONSE_BODY("RESPONSE_BODY"),
+    CHUNK_TERMINATOR("CHUNK_TERMINATOR"),
+}
+
+data class ApiKeyTestOutcome(
+    val code: ApiKeyTestCode,
+    val timeoutStage: ApiKeyTimeoutStage? = null,
+    val elapsedMs: Long? = null,
+    val httpStatus: Int? = null,
+)
+
 data class ApiKeyTestGuidance(
     val code: ApiKeyTestCode,
     val reasonRes: Int,
     val recoveryRes: Int,
 )
 
+data class ApiKeyTimeoutGuidance(
+    val stage: ApiKeyTimeoutStage,
+    val reasonRes: Int,
+    val recoveryRes: Int,
+)
+
 object ApiKeyTestDiagnostics {
     private const val MAX_MODEL_ID_LEN = 96
+    private const val MAX_TIMEOUT_ELAPSED_MS = 600_000L
     private val byWireCode: Map<String, ApiKeyTestCode> =
         ApiKeyTestCode.values().associateBy { it.wireCode }
+    private val byTimeoutStage: Map<String, ApiKeyTimeoutStage> =
+        ApiKeyTimeoutStage.values().associateBy { it.wireToken }
 
     /**
      * Mirrors Rust `validate_model_name` so invalid IDs are caught locally without echoing input.
@@ -67,17 +94,73 @@ object ApiKeyTestDiagnostics {
     fun parseWireCode(raw: String?): ApiKeyTestCode =
         raw?.let { byWireCode[it] } ?: ApiKeyTestCode.UNKNOWN_ERROR
 
-    fun fromApiTestResult(result: ApiTestResult): ApiKeyTestCode {
+    fun parseResult(result: ApiTestResult): ApiKeyTestOutcome {
         if (result.ok) {
             return if (result.message == ApiKeyTestCode.OK.wireCode) {
-                ApiKeyTestCode.OK
+                ApiKeyTestOutcome(ApiKeyTestCode.OK)
             } else {
-                ApiKeyTestCode.UNKNOWN_ERROR
+                ApiKeyTestOutcome(ApiKeyTestCode.UNKNOWN_ERROR)
             }
         }
-        val parsed = parseWireCode(result.message)
-        return if (parsed == ApiKeyTestCode.OK) ApiKeyTestCode.UNKNOWN_ERROR else parsed
+        val raw = result.message
+        if (raw.startsWith("TIMEOUT:")) {
+            return parseTimeoutWire(raw, result.httpStatus.toInt())
+        }
+        val parsed = parseWireCode(raw)
+        val safeCode = if (parsed == ApiKeyTestCode.OK) ApiKeyTestCode.UNKNOWN_ERROR else parsed
+        return ApiKeyTestOutcome(safeCode)
     }
+
+    private fun parseTimeoutWire(raw: String, wireHttpStatus: Int): ApiKeyTestOutcome {
+        val parts = raw.split(':')
+        if (parts.size != 3 && parts.size != 4) {
+            return ApiKeyTestOutcome(ApiKeyTestCode.UNKNOWN_ERROR)
+        }
+        if (parts[0] != ApiKeyTestCode.TIMEOUT.wireCode) {
+            return ApiKeyTestOutcome(ApiKeyTestCode.UNKNOWN_ERROR)
+        }
+        val stage = byTimeoutStage[parts[1]]
+            ?: return ApiKeyTestOutcome(ApiKeyTestCode.UNKNOWN_ERROR)
+        val elapsedStr = parts[2]
+        if (elapsedStr.isEmpty() || elapsedStr.length > 9 || !elapsedStr.all { it in '0'..'9' }) {
+            return ApiKeyTestOutcome(ApiKeyTestCode.UNKNOWN_ERROR)
+        }
+        val elapsedMs = elapsedStr.toLongOrNull()
+            ?.takeIf { it in 0L..MAX_TIMEOUT_ELAPSED_MS }
+            ?: return ApiKeyTestOutcome(ApiKeyTestCode.UNKNOWN_ERROR)
+
+        val validatedStatus = if (parts.size == 4) {
+            val statusToken = parts[3]
+            if (!statusToken.startsWith("HTTP_") || statusToken.length != 8) {
+                return ApiKeyTestOutcome(ApiKeyTestCode.UNKNOWN_ERROR)
+            }
+            val digits = statusToken.substring(5)
+            if (!digits.all { it in '0'..'9' }) {
+                return ApiKeyTestOutcome(ApiKeyTestCode.UNKNOWN_ERROR)
+            }
+            val parsedStatus = digits.toIntOrNull()
+                ?.takeIf { it in 100..599 }
+                ?: return ApiKeyTestOutcome(ApiKeyTestCode.UNKNOWN_ERROR)
+            if (wireHttpStatus != 0 && wireHttpStatus != parsedStatus) {
+                return ApiKeyTestOutcome(ApiKeyTestCode.UNKNOWN_ERROR)
+            }
+            parsedStatus
+        } else {
+            if (wireHttpStatus != 0) {
+                return ApiKeyTestOutcome(ApiKeyTestCode.UNKNOWN_ERROR)
+            }
+            null
+        }
+
+        return ApiKeyTestOutcome(
+            code = ApiKeyTestCode.TIMEOUT,
+            timeoutStage = stage,
+            elapsedMs = elapsedMs,
+            httpStatus = validatedStatus,
+        )
+    }
+
+    fun fromApiTestResult(result: ApiTestResult): ApiKeyTestCode = parseResult(result).code
 
     /**
      * Maps thrown errors strictly by typed class — never reads or forwards `t.message`.
@@ -219,6 +302,82 @@ object ApiKeyTestDiagnostics {
             R.string.key_test_reason_unknown_error,
             R.string.key_test_recovery_unknown_error,
         )
+    }
+
+    fun timeoutGuidanceFor(stage: ApiKeyTimeoutStage): ApiKeyTimeoutGuidance = when (stage) {
+        ApiKeyTimeoutStage.DNS -> ApiKeyTimeoutGuidance(
+            stage,
+            R.string.key_test_timeout_reason_dns,
+            R.string.key_test_timeout_recovery_dns,
+        )
+        ApiKeyTimeoutStage.TCP_CONNECT -> ApiKeyTimeoutGuidance(
+            stage,
+            R.string.key_test_timeout_reason_tcp_connect,
+            R.string.key_test_timeout_recovery_tcp_connect,
+        )
+        ApiKeyTimeoutStage.TLS_HANDSHAKE -> ApiKeyTimeoutGuidance(
+            stage,
+            R.string.key_test_timeout_reason_tls_handshake,
+            R.string.key_test_timeout_recovery_tls_handshake,
+        )
+        ApiKeyTimeoutStage.REQUEST_WRITE -> ApiKeyTimeoutGuidance(
+            stage,
+            R.string.key_test_timeout_reason_request_write,
+            R.string.key_test_timeout_recovery_request_write,
+        )
+        ApiKeyTimeoutStage.FIRST_BYTE -> ApiKeyTimeoutGuidance(
+            stage,
+            R.string.key_test_timeout_reason_first_byte,
+            R.string.key_test_timeout_recovery_first_byte,
+        )
+        ApiKeyTimeoutStage.RESPONSE_HEADERS -> ApiKeyTimeoutGuidance(
+            stage,
+            R.string.key_test_timeout_reason_response_headers,
+            R.string.key_test_timeout_recovery_response_headers,
+        )
+        ApiKeyTimeoutStage.RESPONSE_BODY -> ApiKeyTimeoutGuidance(
+            stage,
+            R.string.key_test_timeout_reason_response_body,
+            R.string.key_test_timeout_recovery_response_body,
+        )
+        ApiKeyTimeoutStage.CHUNK_TERMINATOR -> ApiKeyTimeoutGuidance(
+            stage,
+            R.string.key_test_timeout_reason_chunk_terminator,
+            R.string.key_test_timeout_recovery_chunk_terminator,
+        )
+    }
+
+    fun formatForUi(
+        context: Context,
+        outcome: ApiKeyTestOutcome,
+        validatedModel: String? = null,
+    ): String {
+        val stage = outcome.timeoutStage
+        val elapsedMs = outcome.elapsedMs
+        if (outcome.code == ApiKeyTestCode.TIMEOUT && stage != null && elapsedMs != null) {
+            val guidance = timeoutGuidanceFor(stage)
+            val baseReason = context.getString(guidance.reasonRes)
+            val recovery = context.getString(guidance.recoveryRes)
+            val status = outcome.httpStatus?.takeIf { it in 100..599 }
+            return if (status != null) {
+                val reason = context.getString(R.string.key_test_timeout_reason_with_http, baseReason, status)
+                val safeCode = context.getString(
+                    R.string.key_test_timeout_code_http,
+                    stage.wireToken,
+                    status,
+                    elapsedMs,
+                )
+                context.getString(R.string.key_test_fmt_result, reason, recovery, safeCode)
+            } else {
+                val safeCode = context.getString(
+                    R.string.key_test_timeout_code,
+                    stage.wireToken,
+                    elapsedMs,
+                )
+                context.getString(R.string.key_test_fmt_result, baseReason, recovery, safeCode)
+            }
+        }
+        return formatForUi(context, outcome.code, validatedModel)
     }
 
     fun formatForUi(

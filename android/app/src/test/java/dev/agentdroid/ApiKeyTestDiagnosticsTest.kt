@@ -180,5 +180,72 @@ class ApiKeyTestDiagnosticsTest {
         assertTrue(btnTest.isEnabled)
         assertTrue(output.text.toString().contains("Kode: UNKNOWN_ERROR"))
         assertFalse(output.text.toString().contains(canary))
+
+        // 7) Staged timeout renders Indonesian stage guidance, elapsed_ms, HTTP status, and safe code
+        activity.apiKeyTesterOverride = { _, m, _ ->
+            ApiTestResult(ok = false, httpStatus = 403u, model = m, message = "TIMEOUT:CHUNK_TERMINATOR:12022:HTTP_403")
+        }
+        btnTest.performClick()
+        ShadowLooper.idleMainLooper()
+        val timeoutText = output.text.toString()
+        assertTrue(btnTest.isEnabled)
+        assertTrue("Missing stage code: $timeoutText", timeoutText.contains("TIMEOUT:CHUNK_TERMINATOR"))
+        assertTrue("Missing HTTP status: $timeoutText", timeoutText.contains("HTTP 403"))
+        assertTrue("Missing elapsed_ms: $timeoutText", timeoutText.contains("12022 ms"))
+        assertTrue("Missing recovery guidance: $timeoutText", timeoutText.contains("Cara pulih:"))
+        assertEquals("gemini-3.8-flash", KeyStoreVault.loadModel(app))
+        assertEquals(20, KeyStoreVault.loadMaxSteps(app))
+    }
+
+    @Test
+    fun parsesAllEightTimeoutStagesAndRejectsInjectedOrMalformedTokens() {
+        for (stage in ApiKeyTimeoutStage.values()) {
+            val withoutHttp = ApiKeyTestDiagnostics.parseResult(
+                ApiTestResult(ok = false, httpStatus = 0u, model = "m", message = "TIMEOUT:${stage.wireToken}:412"),
+            )
+            assertEquals(ApiKeyTestCode.TIMEOUT, withoutHttp.code)
+            assertEquals(stage, withoutHttp.timeoutStage)
+            assertEquals(412L, withoutHttp.elapsedMs)
+            assertEquals(null, withoutHttp.httpStatus)
+            val uiNoHttp = ApiKeyTestDiagnostics.formatForUi(app, withoutHttp)
+            assertTrue(uiNoHttp.contains("TIMEOUT:${stage.wireToken} · 412 ms"))
+            assertTrue(uiNoHttp.contains("Cara pulih:"))
+
+            val withHttp = ApiKeyTestDiagnostics.parseResult(
+                ApiTestResult(
+                    ok = false,
+                    httpStatus = 403u,
+                    model = "m",
+                    message = "TIMEOUT:${stage.wireToken}:12015:HTTP_403",
+                ),
+            )
+            assertEquals(ApiKeyTestCode.TIMEOUT, withHttp.code)
+            assertEquals(stage, withHttp.timeoutStage)
+            assertEquals(12015L, withHttp.elapsedMs)
+            assertEquals(403, withHttp.httpStatus)
+            val uiWithHttp = ApiKeyTestDiagnostics.formatForUi(app, withHttp)
+            assertTrue(uiWithHttp.contains("HTTP 403"))
+            assertTrue(uiWithHttp.contains("TIMEOUT:${stage.wireToken} · HTTP 403 · 12015 ms"))
+        }
+
+        val badCases = listOf(
+            ApiTestResult(ok = false, httpStatus = 0u, model = canary, message = "TIMEOUT:BOGUS:100"),
+            ApiTestResult(ok = false, httpStatus = 0u, model = canary, message = "TIMEOUT:DNS:100:http://evil.example/$canary"),
+            ApiTestResult(ok = false, httpStatus = 0u, model = canary, message = "TIMEOUT:FIRST_BYTE:12000 $canary"),
+            ApiTestResult(ok = false, httpStatus = 99u, model = canary, message = "TIMEOUT:RESPONSE_BODY:500:HTTP_99"),
+            ApiTestResult(ok = false, httpStatus = 700u, model = canary, message = "TIMEOUT:RESPONSE_BODY:500:HTTP_700"),
+            ApiTestResult(ok = false, httpStatus = 500u, model = canary, message = "TIMEOUT:RESPONSE_BODY:500:HTTP_403"),
+            ApiTestResult(ok = false, httpStatus = 0u, model = canary, message = "TIMEOUT:DNS:-5"),
+            ApiTestResult(ok = false, httpStatus = 0u, model = canary, message = "TIMEOUT:DNS:9999999999"),
+            ApiTestResult(ok = false, httpStatus = 403u, model = canary, message = "TIMEOUT:FIRST_BYTE:500"),
+            ApiTestResult(ok = true, httpStatus = 0u, model = canary, message = "TIMEOUT:FIRST_BYTE:500"),
+        )
+        for (bad in badCases) {
+            val parsed = ApiKeyTestDiagnostics.parseResult(bad)
+            assertEquals("Expected UNKNOWN_ERROR for ${bad.message}", ApiKeyTestCode.UNKNOWN_ERROR, parsed.code)
+            val ui = ApiKeyTestDiagnostics.formatForUi(app, parsed, bad.model)
+            assertFalse("Leaked canary for ${bad.message}: $ui", ui.contains(canary))
+            assertFalse("Leaked evil url for ${bad.message}: $ui", ui.contains("evil.example"))
+        }
     }
 }

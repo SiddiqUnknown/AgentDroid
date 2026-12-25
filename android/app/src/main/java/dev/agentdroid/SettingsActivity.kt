@@ -218,11 +218,11 @@ class SettingsActivity : Activity() {
     internal fun readKeyTestModelInMemory(): String =
         inputModel.text?.toString()?.trim().orEmpty().ifEmpty { KeyStoreVault.loadModel(this) }
 
-    private fun renderKeyTestResult(code: ApiKeyTestCode, validatedModel: String? = null) {
-        apiTestOutput.text = ApiKeyTestDiagnostics.formatForUi(this, code, validatedModel)
+    private fun renderKeyTestResult(outcome: ApiKeyTestOutcome, validatedModel: String? = null) {
+        apiTestOutput.text = ApiKeyTestDiagnostics.formatForUi(this, outcome, validatedModel)
         val colorRes = when {
-            code.isSuccess -> R.color.status_ready_text
-            code.isWarning -> R.color.status_warn_text
+            outcome.code.isSuccess -> R.color.status_ready_text
+            outcome.code.isWarning -> R.color.status_warn_text
             else -> R.color.status_danger_text
         }
         apiTestOutput.setTextColor(getColor(colorRes))
@@ -239,21 +239,21 @@ class SettingsActivity : Activity() {
         } else {
             val hasSaved = vaultHasApiKeyOverride?.invoke() ?: KeyStoreVault.hasApiKey(this)
             if (!hasSaved) {
-                renderKeyTestResult(ApiKeyTestCode.LOCAL_KEY_MISSING)
+                renderKeyTestResult(ApiKeyTestOutcome(ApiKeyTestCode.LOCAL_KEY_MISSING))
                 return
             }
             val stored = (vaultLoadApiKeyOverride?.invoke() ?: KeyStoreVault.loadApiKey(this))
                 ?.trim()
                 .orEmpty()
             if (stored.isEmpty()) {
-                renderKeyTestResult(ApiKeyTestCode.LOCAL_VAULT_UNAVAILABLE)
+                renderKeyTestResult(ApiKeyTestOutcome(ApiKeyTestCode.LOCAL_VAULT_UNAVAILABLE))
                 return
             }
             stored
         }
 
         if (!ApiKeyTestDiagnostics.isValidModelId(model)) {
-            renderKeyTestResult(ApiKeyTestCode.INVALID_MODEL_ID)
+            renderKeyTestResult(ApiKeyTestOutcome(ApiKeyTestCode.INVALID_MODEL_ID))
             return
         }
 
@@ -261,17 +261,17 @@ class SettingsActivity : Activity() {
         apiTestOutput.text = getString(R.string.msg_key_testing, model)
         apiTestOutput.setTextColor(getColor(R.color.text_secondary))
         val task = {
-            val code = try {
+            val outcome = try {
                 val res = apiKeyTesterOverride?.invoke(keyToTest, model, 12_000uL)
                     ?: testGeminiApiKey(keyToTest, model, 12_000uL)
-                ApiKeyTestDiagnostics.fromApiTestResult(res)
+                ApiKeyTestDiagnostics.parseResult(res)
             } catch (t: Throwable) {
-                ApiKeyTestDiagnostics.fromThrowable(t)
+                ApiKeyTestOutcome(ApiKeyTestDiagnostics.fromThrowable(t))
             }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 btnTestKey.isEnabled = true
-                renderKeyTestResult(code, model)
+                renderKeyTestResult(outcome, model)
             }
         }
         val runner = asyncRunnerOverride

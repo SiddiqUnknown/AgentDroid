@@ -2,14 +2,17 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentdroid_core::brain::gemini_http::{
     build_key_test_payload, classify_key_test_brain_error, key_test_code, GeminiHttpBrain,
     DEFAULT_GEMINI_MODEL,
 };
-use agentdroid_core::brain::BrainError;
+use agentdroid_core::brain::{
+    BrainError, BrainProvider, BrainRequest, CancelSignal,
+};
 use serde_json::{json, Value};
 
 const CANARY_KEY: &str = "CANARY_SECRET_API_KEY_9988";
@@ -440,7 +443,12 @@ fn handles_local_validation_timeout_tcp_refused_and_tls_failures() {
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert!(!timeout_res.ok);
     assert_eq!(timeout_res.http_status, 0);
-    assert_eq!(timeout_res.message, key_test_code::TIMEOUT);
+    let parts: Vec<&str> = timeout_res.message.split(':').collect();
+    assert_eq!(parts.len(), 3, "expected TIMEOUT:FIRST_BYTE:<ms>, got {}", timeout_res.message);
+    assert_eq!(parts[0], "TIMEOUT");
+    assert_eq!(parts[1], "FIRST_BYTE");
+    let elapsed_ms: u64 = parts[2].parse().expect("elapsed_ms must be numeric");
+    assert!(elapsed_ms >= 150, "unexpectedly small elapsed_ms={elapsed_ms}");
     assert_no_canaries(&timeout_res.model, &timeout_res.message);
 
     // Refused TCP port -> TCP_CONNECT_ERROR (Windows loopback RST can take ~2s)
@@ -499,4 +507,320 @@ fn handles_local_validation_timeout_tcp_refused_and_tls_failures() {
         classify_key_test_brain_error(&BrainError::Network("read failed: reset".into())),
         key_test_code::NETWORK_ERROR
     );
+}
+
+fn serve_raw_wire(
+    scheme: &str,
+    chunks: Vec<(u64, Vec<u8>)>,
+    hold_open: bool,
+) -> (String, Arc<AtomicUsize>, mpsc::Sender<()>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let count_srv = post_count.clone();
+    let (release_tx, release_rx) = mpsc::channel();
+    let is_http = scheme == "http";
+    let handle = thread::spawn(move || {
+        let Ok((mut s, _)) = listener.accept() else {
+            return;
+        };
+        if is_http {
+            let _ = read_http_json(&mut s);
+            count_srv.fetch_add(1, Ordering::SeqCst);
+        }
+        for (delay_ms, bytes) in chunks {
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if !bytes.is_empty() {
+                if s.write_all(&bytes).is_err() {
+                    break;
+                }
+                let _ = s.flush();
+            }
+        }
+        if hold_open {
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        }
+    });
+    (format!("{scheme}://{addr}"), post_count, release_tx, handle)
+}
+
+fn parse_timeout_msg(msg: &str) -> (&str, u64, Option<u16>) {
+    let parts: Vec<&str> = msg.split(':').collect();
+    assert!(parts.len() == 3 || parts.len() == 4, "bad timeout format: {msg}");
+    assert_eq!(parts[0], "TIMEOUT", "bad timeout prefix: {msg}");
+    let elapsed_ms: u64 = parts[2].parse().expect("elapsed_ms must be numeric");
+    let http_status = if parts.len() == 4 {
+        let raw = parts[3].strip_prefix("HTTP_").expect("expected HTTP_<status>");
+        let code: u16 = raw.parse().expect("status must be numeric");
+        assert!((100..=599).contains(&code));
+        Some(code)
+    } else {
+        None
+    };
+    (parts[1], elapsed_ms, http_status)
+}
+
+#[test]
+fn chunked_keep_alive_responses_return_immediately_without_waiting_for_eof() {
+    // 1) probe.rs repro: complete chunked 403 held open -> HTTP_403_PERMISSION_DENIED (NOT TIMEOUT).
+    let chunked_403 = b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\n{}\r\n0\r\n\r\n".to_vec();
+    let (url, count, release, srv) = serve_raw_wire("http", vec![(0, chunked_403)], true);
+    let brain = GeminiHttpBrain::for_local_test_server(url).unwrap();
+    let start = Instant::now();
+    let res = brain
+        .test_api_key(CANARY_KEY, DEFAULT_GEMINI_MODEL, Duration::from_millis(800))
+        .unwrap();
+    let took = start.elapsed();
+    let _ = release.send(());
+    srv.join().unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(!res.ok);
+    assert_eq!(res.http_status, 403);
+    assert_eq!(res.message, key_test_code::HTTP_403_PERMISSION_DENIED);
+    assert!(took < Duration::from_millis(400), "waited too long on open chunked socket: {took:?}");
+
+    // 2) Complete chunked 200 STOP held open -> OK immediately.
+    let ok_json = json!({
+        "modelVersion": CANARY_MODEL_VER,
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": { "parts": [{ "text": "OK" }] }
+        }]
+    })
+    .to_string();
+    let chunked_200 = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        ok_json.len(),
+        ok_json
+    )
+    .into_bytes();
+    let (url2, count2, release2, srv2) = serve_raw_wire("http", vec![(0, chunked_200)], true);
+    let brain2 = GeminiHttpBrain::for_local_test_server(url2).unwrap();
+    let start2 = Instant::now();
+    let res2 = brain2
+        .test_api_key(CANARY_KEY, DEFAULT_GEMINI_MODEL, Duration::from_millis(800))
+        .unwrap();
+    let took2 = start2.elapsed();
+    let _ = release2.send(());
+    srv2.join().unwrap();
+    assert_eq!(count2.load(Ordering::SeqCst), 1);
+    assert!(res2.ok);
+    assert_eq!(res2.http_status, 200);
+    assert_eq!(res2.message, key_test_code::OK);
+    assert_no_canaries(&res2.model, &res2.message);
+    assert!(took2 < Duration::from_millis(400), "waited too long on open chunked 200: {took2:?}");
+
+    // 3) Complete Content-Length 403 held open -> HTTP_403_PERMISSION_DENIED immediately.
+    let cl_403 = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}".to_vec();
+    let (url3, count3, release3, srv3) = serve_raw_wire("http", vec![(0, cl_403)], true);
+    let brain3 = GeminiHttpBrain::for_local_test_server(url3).unwrap();
+    let start3 = Instant::now();
+    let res3 = brain3
+        .test_api_key(CANARY_KEY, DEFAULT_GEMINI_MODEL, Duration::from_millis(800))
+        .unwrap();
+    let _ = release3.send(());
+    srv3.join().unwrap();
+    assert_eq!(count3.load(Ordering::SeqCst), 1);
+    assert_eq!(res3.http_status, 403);
+    assert_eq!(res3.message, key_test_code::HTTP_403_PERMISSION_DENIED);
+    assert!(start3.elapsed() < Duration::from_millis(400));
+}
+
+#[test]
+fn fragmented_chunked_with_embedded_terminator_extension_trailers_and_100_continue_succeeds() {
+    let payload_with_marker = json!({
+        "modelVersion": CANARY_MODEL_VER,
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": { "parts": [{ "text": "0\r\n\r\nOK\r\n" }] }
+        }]
+    })
+    .to_string();
+    let bytes = payload_with_marker.as_bytes();
+    let mid = bytes.len() / 2;
+    let first_part = &bytes[..mid];
+    let second_part = &bytes[mid..];
+    let marker_pos = payload_with_marker.find("0\r\n\r\n").unwrap_or(mid);
+    let _ = marker_pos;
+
+    let chunks = vec![
+        (0, b"HTTP/1.1 100 Continue\r\n\r\n".to_vec()),
+        (5, b"HTTP/1.1 200 OK\r\nTransfer-Encod".to_vec()),
+        (5, b"ing: chunked\r\nConnection: keep-alive\r\n\r\n".to_vec()),
+        (5, format!("{:x};ext=\"val\";foo=1\r\n", first_part.len()).into_bytes()),
+        (5, first_part.to_vec()),
+        (5, b"\r\n".to_vec()),
+        (5, format!("{:X};bar=2\r", second_part.len()).into_bytes()),
+        (5, b"\n".to_vec()),
+        (5, second_part.to_vec()),
+        (5, b"\r\n0;fin=1\r\nX-Digest: abc".to_vec()),
+        (5, b"\r\nX-Note: ok\r\n\r\n".to_vec()),
+    ];
+
+    let (url, count, release, srv) = serve_raw_wire("http", chunks, true);
+    let brain = GeminiHttpBrain::for_local_test_server(url).unwrap();
+    let start = Instant::now();
+    let res = brain
+        .test_api_key(CANARY_KEY, DEFAULT_GEMINI_MODEL, Duration::from_millis(1200))
+        .unwrap();
+    let took = start.elapsed();
+    let _ = release.send(());
+    srv.join().unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(res.ok);
+    assert_eq!(res.http_status, 200);
+    assert_eq!(res.message, key_test_code::OK);
+    assert_no_canaries(&res.model, &res.message);
+    assert!(took < Duration::from_millis(700), "fragmented chunked took {took:?}");
+}
+
+#[test]
+fn ambiguous_overflow_and_truncated_http_responses_fail_closed() {
+    let bad_wires: &[(&str, &[u8])] = &[
+        ("TE+CL", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n"),
+        ("conflicting CL", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\n{}"),
+        ("chunked not last", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n2\r\n{}\r\n0\r\n\r\n"),
+        ("hex overflow", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\n"),
+        ("truncated chunked EOF", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"),
+        ("truncated CL EOF", b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nabcd"),
+    ];
+    for (label, wire) in bad_wires {
+        let (url, count, _release, srv) = serve_raw_wire("http", vec![(0, wire.to_vec())], false);
+        let brain = GeminiHttpBrain::for_local_test_server(url).unwrap();
+        let res = brain
+            .test_api_key(CANARY_KEY, DEFAULT_GEMINI_MODEL, Duration::from_secs(2))
+            .unwrap();
+        srv.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1, "{label}");
+        assert!(!res.ok, "{label}");
+        assert_eq!(res.http_status, 0, "{label}");
+        assert_eq!(res.message, key_test_code::NETWORK_ERROR, "{label}");
+        assert_no_canaries(&res.model, &res.message);
+    }
+}
+
+#[test]
+fn timeout_reports_exact_stage_elapsed_ms_and_validated_http_status() {
+    // 1) TLS_HANDSHAKE stall
+    let (tls_url, _c1, rel1, srv1) = serve_raw_wire("https", vec![], true);
+    let tls_brain = GeminiHttpBrain::for_local_test_server(tls_url).unwrap();
+    let tls_res = tls_brain
+        .test_api_key(CANARY_KEY, DEFAULT_GEMINI_MODEL, Duration::from_millis(280))
+        .unwrap();
+    let _ = rel1.send(());
+    srv1.join().unwrap();
+    assert!(!tls_res.ok);
+    assert_eq!(tls_res.http_status, 0);
+    let (stage1, ms1, st1) = parse_timeout_msg(&tls_res.message);
+    assert_eq!(stage1, "TLS_HANDSHAKE");
+    assert!(ms1 >= 200);
+    assert_eq!(st1, None);
+    assert_no_canaries(&tls_res.model, &tls_res.message);
+
+    // 2) FIRST_BYTE stall
+    let (fb_url, c2, rel2, srv2) = serve_raw_wire("http", vec![], true);
+    let fb_brain = GeminiHttpBrain::for_local_test_server(fb_url).unwrap();
+    let fb_res = fb_brain
+        .test_api_key(CANARY_KEY, DEFAULT_GEMINI_MODEL, Duration::from_millis(280))
+        .unwrap();
+    let _ = rel2.send(());
+    srv2.join().unwrap();
+    assert_eq!(c2.load(Ordering::SeqCst), 1);
+    assert_eq!(fb_res.http_status, 0);
+    let (stage2, ms2, st2) = parse_timeout_msg(&fb_res.message);
+    assert_eq!(stage2, "FIRST_BYTE");
+    assert!(ms2 >= 200);
+    assert_eq!(st2, None);
+
+    // 3) RESPONSE_HEADERS stall
+    let partial_hdr = b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n".to_vec();
+    let (hdr_url, c3, rel3, srv3) = serve_raw_wire("http", vec![(0, partial_hdr)], true);
+    let hdr_brain = GeminiHttpBrain::for_local_test_server(hdr_url).unwrap();
+    let hdr_res = hdr_brain
+        .test_api_key(CANARY_KEY, DEFAULT_GEMINI_MODEL, Duration::from_millis(280))
+        .unwrap();
+    let _ = rel3.send(());
+    srv3.join().unwrap();
+    assert_eq!(c3.load(Ordering::SeqCst), 1);
+    assert_eq!(hdr_res.http_status, 0);
+    let (stage3, ms3, st3) = parse_timeout_msg(&hdr_res.message);
+    assert_eq!(stage3, "RESPONSE_HEADERS");
+    assert!(ms3 >= 200);
+    assert_eq!(st3, None);
+
+    // 4) RESPONSE_BODY stall (incomplete Content-Length with HTTP 403)
+    let partial_cl = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 10\r\n\r\n{".to_vec();
+    let (body_url, c4, rel4, srv4) = serve_raw_wire("http", vec![(0, partial_cl)], true);
+    let body_brain = GeminiHttpBrain::for_local_test_server(body_url).unwrap();
+    let body_res = body_brain
+        .test_api_key(CANARY_KEY, DEFAULT_GEMINI_MODEL, Duration::from_millis(280))
+        .unwrap();
+    let _ = rel4.send(());
+    srv4.join().unwrap();
+    assert_eq!(c4.load(Ordering::SeqCst), 1);
+    assert_eq!(body_res.http_status, 403);
+    let (stage4, ms4, st4) = parse_timeout_msg(&body_res.message);
+    assert_eq!(stage4, "RESPONSE_BODY");
+    assert!(ms4 >= 200);
+    assert_eq!(st4, Some(403));
+
+    // 5) CHUNK_TERMINATOR stall (missing final CRLF after zero chunk with HTTP 403)
+    let partial_chunk = b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n".to_vec();
+    let (ch_url, c5, rel5, srv5) = serve_raw_wire("http", vec![(0, partial_chunk)], true);
+    let ch_brain = GeminiHttpBrain::for_local_test_server(ch_url).unwrap();
+    let ch_res = ch_brain
+        .test_api_key(CANARY_KEY, DEFAULT_GEMINI_MODEL, Duration::from_millis(280))
+        .unwrap();
+    let _ = rel5.send(());
+    srv5.join().unwrap();
+    assert_eq!(c5.load(Ordering::SeqCst), 1);
+    assert_eq!(ch_res.http_status, 403);
+    let (stage5, ms5, st5) = parse_timeout_msg(&ch_res.message);
+    assert_eq!(stage5, "CHUNK_TERMINATOR");
+    assert!(ms5 >= 200);
+    assert_eq!(st5, Some(403));
+}
+
+#[test]
+fn cancel_aborts_open_chunked_socket_promptly_with_single_post() {
+    let partial = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n".to_vec();
+    let (url, count, release, srv) = serve_raw_wire("http", vec![(0, partial)], true);
+    let brain = GeminiHttpBrain::for_local_test_server(url).unwrap();
+    let cancel = Arc::new(CancelSignal::new());
+    let epoch = cancel.current_epoch();
+    let cancel_trigger = cancel.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        cancel_trigger.cancel_and_interrupt();
+    });
+
+    let req = BrainRequest {
+        model: DEFAULT_GEMINI_MODEL.to_string(),
+        api_key: CANARY_KEY.to_string(),
+        command: "ping".to_string(),
+        step_index: 1,
+        max_steps: 5,
+        snapshot_id: 1,
+        active_package: "com.example.app".to_string(),
+        display_width: 100,
+        display_height: 100,
+        encoded_width: 100,
+        encoded_height: 100,
+        rotation_degrees: 0,
+        pruned_tree_text: String::new(),
+        jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        history: Vec::new(),
+        timeout: Duration::from_secs(5),
+    };
+
+    let start = Instant::now();
+    let err = brain.decide(&req, &cancel, epoch).unwrap_err();
+    let took = start.elapsed();
+    let _ = release.send(());
+    srv.join().unwrap();
+    assert_eq!(err, BrainError::Cancelled);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(took < Duration::from_secs(1), "cancel took too long: {took:?}");
 }

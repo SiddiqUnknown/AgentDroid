@@ -51,10 +51,63 @@ const KEY_TEST_MAX_OUTPUT_TOKENS: u32 = 256;
 
 const POLL_SLICE: Duration = Duration::from_millis(100);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+const MAX_TRAILER_BYTES: usize = 16 * 1024;
+const MAX_INTERIM_RESPONSES: usize = 4;
 const MAX_MODEL_PARTS_BYTES: usize = 32 * 1024;
 const MAX_TYPE_TEXT_BYTES: usize = 1024;
 const MAX_SUMMARY_BYTES: usize = 512;
 const MAX_CALL_ID_BYTES: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutStage {
+    Dns,
+    TcpConnect,
+    TlsHandshake,
+    RequestWrite,
+    FirstByte,
+    ResponseHeaders,
+    ResponseBody,
+    ChunkTerminator,
+}
+
+impl TimeoutStage {
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            TimeoutStage::Dns => "DNS",
+            TimeoutStage::TcpConnect => "TCP_CONNECT",
+            TimeoutStage::TlsHandshake => "TLS_HANDSHAKE",
+            TimeoutStage::RequestWrite => "REQUEST_WRITE",
+            TimeoutStage::FirstByte => "FIRST_BYTE",
+            TimeoutStage::ResponseHeaders => "RESPONSE_HEADERS",
+            TimeoutStage::ResponseBody => "RESPONSE_BODY",
+            TimeoutStage::ChunkTerminator => "CHUNK_TERMINATOR",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RequestProgress {
+    stage: TimeoutStage,
+    http_status: Option<u16>,
+}
+
+impl RequestProgress {
+    fn new() -> Self {
+        Self {
+            stage: TimeoutStage::Dns,
+            http_status: None,
+        }
+    }
+}
+
+fn format_key_test_timeout(stage: TimeoutStage, elapsed_ms: u64, http_status: Option<u16>) -> String {
+    match http_status.filter(|s| (100..=599).contains(s)) {
+        Some(status) => format!("TIMEOUT:{}:{elapsed_ms}:HTTP_{status}", stage.as_code()),
+        None => format!("TIMEOUT:{}:{elapsed_ms}", stage.as_code()),
+    }
+}
 
 #[derive(Debug, Clone)]
 struct ParsedEndpoint {
@@ -199,8 +252,30 @@ impl GeminiHttpBrain {
         let path = format!("{}/v1beta/models/{clean_model}:generateContent", endpoint.base_path);
         let cancel = CancelSignal::new();
         let epoch = cancel.current_epoch();
-        let resp = match self.post_json(&endpoint, &path, &key, &body, timeout, &cancel, epoch) {
+        let started_at = Instant::now();
+        let mut progress = RequestProgress::new();
+        let resp = match self.post_json_with_progress(
+            &endpoint,
+            &path,
+            &key,
+            &body,
+            started_at,
+            timeout,
+            &cancel,
+            epoch,
+            &mut progress,
+        ) {
             Ok(resp) => resp,
+            Err(BrainError::Timeout) => {
+                let elapsed_ms = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let valid_status = progress.http_status.filter(|s| (100..=599).contains(s));
+                return Ok(ApiTestResult {
+                    ok: false,
+                    http_status: valid_status.unwrap_or(0),
+                    model: clean_model.to_string(),
+                    message: format_key_test_timeout(progress.stage, elapsed_ms, valid_status),
+                });
+            }
             Err(err) => {
                 return Ok(ApiTestResult {
                     ok: false,
@@ -235,6 +310,33 @@ impl GeminiHttpBrain {
         cancel: &CancelSignal,
         expected_epoch: u64,
     ) -> Result<HttpResponse, BrainError> {
+        let mut progress = RequestProgress::new();
+        self.post_json_with_progress(
+            endpoint,
+            path,
+            api_key,
+            payload,
+            Instant::now(),
+            timeout,
+            cancel,
+            expected_epoch,
+            &mut progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_json_with_progress(
+        &self,
+        endpoint: &ParsedEndpoint,
+        path: &str,
+        api_key: &str,
+        payload: &Value,
+        started_at: Instant,
+        timeout: Duration,
+        cancel: &CancelSignal,
+        expected_epoch: u64,
+        progress: &mut RequestProgress,
+    ) -> Result<HttpResponse, BrainError> {
         // Double-check host guard right before sending x-goog-api-key header.
         if !self.allow_local_test_host && (!endpoint.use_tls || endpoint.host != OFFICIAL_GEMINI_HOST)
         {
@@ -243,7 +345,7 @@ impl GeminiHttpBrain {
             ));
         }
 
-        let deadline = Instant::now() + timeout;
+        let deadline = started_at + timeout;
         check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
 
         let json_bytes = serde_json::to_vec(payload)
@@ -274,8 +376,18 @@ impl GeminiHttpBrain {
         raw_req.extend_from_slice(&json_bytes);
         let raw_req = Zeroizing::new(raw_req);
 
-        let stream =
-            connect_with_deadline(&endpoint.host, endpoint.port, deadline, cancel, expected_epoch)?;
+        progress.stage = TimeoutStage::Dns;
+        let addrs = resolve_host_cancellable(&endpoint.host, endpoint.port, deadline, cancel, expected_epoch)?;
+        progress.stage = TimeoutStage::TcpConnect;
+        let mut stream = connect_addrs_with_deadline(
+            &addrs,
+            deadline,
+            PER_ADDR_CONNECT_TIMEOUT,
+            cancel,
+            expected_epoch,
+            Instant::now,
+            connect_addr_cancellable,
+        )?;
         let _ = stream.set_read_timeout(Some(POLL_SLICE));
         let _ = stream.set_write_timeout(Some(POLL_SLICE));
         cancel.register_socket(&stream);
@@ -286,26 +398,32 @@ impl GeminiHttpBrain {
         }
 
         let result = if endpoint.use_tls {
+            progress.stage = TimeoutStage::TlsHandshake;
             let tls_cfg = shared_tls_config();
             let server_name = ServerName::try_from(endpoint.host.clone()).map_err(|_| {
                 BrainError::InvalidConfig("invalid TLS server hostname".to_string())
             })?;
-            let conn = ClientConnection::new(tls_cfg, server_name)
+            let mut conn = ClientConnection::new(tls_cfg, server_name)
                 .map_err(|e| BrainError::Network(format!("TLS init failed: {e}")))?;
+            complete_tls_handshake(&mut conn, &mut stream, deadline, cancel, expected_epoch)?;
             let mut tls_stream = StreamOwned::new(conn, stream);
-            exchange_http(&mut tls_stream, &raw_req, deadline, cancel, expected_epoch).map_err(
-                |err| match err {
-                    BrainError::Network(msg)
-                        if tls_stream.conn.is_handshaking() && !msg.starts_with("TLS ") =>
-                    {
-                        BrainError::Network(format!("TLS handshake error: {msg}"))
-                    }
-                    other => other,
-                },
+            exchange_http(
+                &mut tls_stream,
+                &raw_req,
+                deadline,
+                cancel,
+                expected_epoch,
+                progress,
             )
         } else {
-            let mut plain = stream;
-            exchange_http(&mut plain, &raw_req, deadline, cancel, expected_epoch)
+            exchange_http(
+                &mut stream,
+                &raw_req,
+                deadline,
+                cancel,
+                expected_epoch,
+                progress,
+            )
         };
 
         cancel.clear_socket();
@@ -1356,23 +1474,427 @@ where
     Err(last_err.unwrap_or_else(|| BrainError::Network("TCP connect failed".to_string())))
 }
 
-fn connect_with_deadline(
-    host: &str,
-    port: u16,
+fn complete_tls_handshake(
+    conn: &mut ClientConnection,
+    stream: &mut TcpStream,
     deadline: Instant,
     cancel: &CancelSignal,
     expected_epoch: u64,
-) -> Result<TcpStream, BrainError> {
-    let addrs = resolve_host_cancellable(host, port, deadline, cancel, expected_epoch)?;
-    connect_addrs_with_deadline(
-        &addrs,
-        deadline,
-        PER_ADDR_CONNECT_TIMEOUT,
-        cancel,
-        expected_epoch,
-        Instant::now,
-        connect_addr_cancellable,
-    )
+) -> Result<(), BrainError> {
+    while conn.is_handshaking() {
+        check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
+        match conn.complete_io(stream) {
+            Ok((0, 0)) => {
+                return Err(BrainError::Network(
+                    "TLS handshake error: peer closed connection".to_string(),
+                ));
+            }
+            Ok(_) => continue,
+            Err(e) if is_timeout_or_wouldblock(&e) => continue,
+            Err(e) => {
+                if cancel.is_cancelled_for(expected_epoch) {
+                    return Err(BrainError::Cancelled);
+                }
+                return Err(BrainError::Network(format!("TLS handshake error: {e}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFraming {
+    NoBody,
+    ContentLength(usize),
+    Chunked,
+    CloseDelimited,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkedStep {
+    NeedMoreData,
+    Complete,
+    Malformed(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkedState {
+    SizeHex { size: usize, digits: usize },
+    SizePostWhitespace { size: usize, ws_count: usize },
+    ChunkExt { size: usize, ext_bytes: usize },
+    SizeLf { size: usize },
+    Data { remaining: usize },
+    DataCr,
+    DataLf,
+    TrailerLine { line_len: usize, trailer_bytes: usize },
+    TrailerLf { is_final_empty_line: bool, trailer_bytes: usize },
+    Done,
+}
+
+/// Incremental RFC 9112 section 7.1 chunked transfer-coding state machine.
+/// Processes each incoming byte slice once with zero substring scanning and zero body re-parsing.
+struct ChunkedDecoder {
+    state: ChunkedState,
+    decoded: Vec<u8>,
+    max_body_bytes: usize,
+    chunks_received: usize,
+}
+
+impl ChunkedDecoder {
+    fn new(max_body_bytes: usize) -> Self {
+        Self {
+            state: ChunkedState::SizeHex { size: 0, digits: 0 },
+            decoded: Vec::new(),
+            max_body_bytes,
+            chunks_received: 0,
+        }
+    }
+
+    fn is_awaiting_terminator(&self) -> bool {
+        match self.state {
+            ChunkedState::TrailerLine { .. }
+            | ChunkedState::TrailerLf { .. }
+            | ChunkedState::SizePostWhitespace { size: 0, .. }
+            | ChunkedState::ChunkExt { size: 0, .. }
+            | ChunkedState::SizeLf { size: 0 } => true,
+            ChunkedState::SizeHex { size: 0, digits } => digits > 0 || self.chunks_received > 0,
+            _ => false,
+        }
+    }
+
+    fn feed(&mut self, input: &[u8]) -> ChunkedStep {
+        let mut pos = 0usize;
+        while pos < input.len() {
+            match self.state {
+                ChunkedState::SizeHex { size, digits } => {
+                    let b = input[pos];
+                    let hex = match b {
+                        b'0'..=b'9' => Some((b - b'0') as usize),
+                        b'a'..=b'f' => Some((b - b'a' + 10) as usize),
+                        b'A'..=b'F' => Some((b - b'A' + 10) as usize),
+                        _ => None,
+                    };
+                    if let Some(val) = hex {
+                        if digits >= 32 {
+                            return ChunkedStep::Malformed("chunk size overflow");
+                        }
+                        let Some(next) = size.checked_mul(16).and_then(|s| s.checked_add(val))
+                        else {
+                            return ChunkedStep::Malformed("chunk size overflow");
+                        };
+                        if next > self.max_body_bytes {
+                            return ChunkedStep::Malformed("HTTP response exceeded 4 MiB limit");
+                        }
+                        self.state = ChunkedState::SizeHex {
+                            size: next,
+                            digits: digits + 1,
+                        };
+                        pos += 1;
+                    } else if digits > 0 && matches!(b, b' ' | b'\t') {
+                        self.state = ChunkedState::SizePostWhitespace { size, ws_count: 1 };
+                        pos += 1;
+                    } else if digits > 0 && b == b';' {
+                        self.state = ChunkedState::ChunkExt { size, ext_bytes: 1 };
+                        pos += 1;
+                    } else if digits > 0 && b == b'\r' {
+                        self.state = ChunkedState::SizeLf { size };
+                        pos += 1;
+                    } else {
+                        return ChunkedStep::Malformed("invalid chunked transfer encoding");
+                    }
+                }
+                ChunkedState::SizePostWhitespace { size, ws_count } => {
+                    let b = input[pos];
+                    if matches!(b, b' ' | b'\t') {
+                        if ws_count >= 64 {
+                            return ChunkedStep::Malformed("chunk size line too long");
+                        }
+                        self.state = ChunkedState::SizePostWhitespace {
+                            size,
+                            ws_count: ws_count + 1,
+                        };
+                        pos += 1;
+                    } else if b == b';' {
+                        self.state = ChunkedState::ChunkExt { size, ext_bytes: 1 };
+                        pos += 1;
+                    } else if b == b'\r' {
+                        self.state = ChunkedState::SizeLf { size };
+                        pos += 1;
+                    } else {
+                        return ChunkedStep::Malformed("invalid chunked transfer encoding");
+                    }
+                }
+                ChunkedState::ChunkExt { size, ext_bytes } => {
+                    let b = input[pos];
+                    if b == b'\r' {
+                        self.state = ChunkedState::SizeLf { size };
+                        pos += 1;
+                    } else if b == b'\n' {
+                        return ChunkedStep::Malformed("bare LF in chunk extension");
+                    } else {
+                        if ext_bytes >= MAX_CHUNK_LINE_BYTES {
+                            return ChunkedStep::Malformed("chunk extension exceeds limit");
+                        }
+                        self.state = ChunkedState::ChunkExt {
+                            size,
+                            ext_bytes: ext_bytes + 1,
+                        };
+                        pos += 1;
+                    }
+                }
+                ChunkedState::SizeLf { size } => {
+                    if input[pos] != b'\n' {
+                        return ChunkedStep::Malformed("missing LF after chunk size line");
+                    }
+                    pos += 1;
+                    if size == 0 {
+                        self.state = ChunkedState::TrailerLine {
+                            line_len: 0,
+                            trailer_bytes: 0,
+                        };
+                    } else {
+                        let Some(total) = self.decoded.len().checked_add(size) else {
+                            return ChunkedStep::Malformed("HTTP response exceeded 4 MiB limit");
+                        };
+                        if total > self.max_body_bytes {
+                            return ChunkedStep::Malformed("HTTP response exceeded 4 MiB limit");
+                        }
+                        self.state = ChunkedState::Data { remaining: size };
+                    }
+                }
+                ChunkedState::Data { remaining } => {
+                    let take = remaining.min(input.len() - pos);
+                    self.decoded.extend_from_slice(&input[pos..pos + take]);
+                    pos += take;
+                    let left = remaining - take;
+                    if left == 0 {
+                        self.state = ChunkedState::DataCr;
+                    } else {
+                        self.state = ChunkedState::Data { remaining: left };
+                    }
+                }
+                ChunkedState::DataCr => {
+                    if input[pos] != b'\r' {
+                        return ChunkedStep::Malformed("missing CR after chunk data");
+                    }
+                    pos += 1;
+                    self.state = ChunkedState::DataLf;
+                }
+                ChunkedState::DataLf => {
+                    if input[pos] != b'\n' {
+                        return ChunkedStep::Malformed("missing LF after chunk data");
+                    }
+                    pos += 1;
+                    self.chunks_received += 1;
+                    self.state = ChunkedState::SizeHex { size: 0, digits: 0 };
+                }
+                ChunkedState::TrailerLine {
+                    line_len,
+                    trailer_bytes,
+                } => {
+                    let b = input[pos];
+                    if b == b'\r' {
+                        self.state = ChunkedState::TrailerLf {
+                            is_final_empty_line: line_len == 0,
+                            trailer_bytes,
+                        };
+                        pos += 1;
+                    } else if b == b'\n' {
+                        return ChunkedStep::Malformed("bare LF in chunk trailer");
+                    } else {
+                        let Some(next_total) = trailer_bytes.checked_add(1) else {
+                            return ChunkedStep::Malformed("chunk trailer exceeds limit");
+                        };
+                        if next_total > MAX_TRAILER_BYTES {
+                            return ChunkedStep::Malformed("chunk trailer exceeds limit");
+                        }
+                        self.state = ChunkedState::TrailerLine {
+                            line_len: line_len + 1,
+                            trailer_bytes: next_total,
+                        };
+                        pos += 1;
+                    }
+                }
+                ChunkedState::TrailerLf {
+                    is_final_empty_line,
+                    trailer_bytes,
+                } => {
+                    if input[pos] != b'\n' {
+                        return ChunkedStep::Malformed("missing LF in chunk trailer");
+                    }
+                    pos += 1;
+                    if is_final_empty_line {
+                        self.state = ChunkedState::Done;
+                        return ChunkedStep::Complete;
+                    }
+                    let Some(next_total) = trailer_bytes.checked_add(2) else {
+                        return ChunkedStep::Malformed("chunk trailer exceeds limit");
+                    };
+                    if next_total > MAX_TRAILER_BYTES {
+                        return ChunkedStep::Malformed("chunk trailer exceeds limit");
+                    }
+                    self.state = ChunkedState::TrailerLine {
+                        line_len: 0,
+                        trailer_bytes: next_total,
+                    };
+                }
+                ChunkedState::Done => return ChunkedStep::Complete,
+            }
+        }
+        if matches!(self.state, ChunkedState::Done) {
+            ChunkedStep::Complete
+        } else {
+            ChunkedStep::NeedMoreData
+        }
+    }
+
+    fn into_body(self) -> Vec<u8> {
+        self.decoded
+    }
+}
+
+fn parse_response_headers(header_bytes: &[u8]) -> Result<(u16, BodyFraming), BrainError> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < header_bytes.len() {
+        if header_bytes[i] == b'\r' {
+            if i + 1 >= header_bytes.len() || header_bytes[i + 1] != b'\n' {
+                return Err(BrainError::Network(
+                    "malformed CR in HTTP response headers".to_string(),
+                ));
+            }
+            lines.push(&header_bytes[start..i]);
+            i += 2;
+            start = i;
+        } else if header_bytes[i] == b'\n' {
+            return Err(BrainError::Network(
+                "bare LF in HTTP response headers".to_string(),
+            ));
+        } else {
+            i += 1;
+        }
+    }
+    lines.push(&header_bytes[start..]);
+
+    let status_bytes = lines
+        .first()
+        .copied()
+        .ok_or_else(|| BrainError::Network("missing HTTP status line".to_string()))?;
+    if status_bytes.len() < 12
+        || (!status_bytes.starts_with(b"HTTP/1.1 ") && !status_bytes.starts_with(b"HTTP/1.0 "))
+        || !status_bytes[9..12].iter().all(|b| b.is_ascii_digit())
+        || (status_bytes.len() > 12 && status_bytes[12] != b' ')
+    {
+        return Err(BrainError::Network("invalid HTTP status line".to_string()));
+    }
+    let status_str = std::str::from_utf8(&status_bytes[9..12])
+        .map_err(|_| BrainError::Network("invalid HTTP status line".to_string()))?;
+    let status = status_str
+        .parse::<u16>()
+        .map_err(|_| BrainError::Network("invalid HTTP status line".to_string()))?;
+    if !(100..=599).contains(&status) {
+        return Err(BrainError::Network("invalid HTTP status code".to_string()));
+    }
+
+    let mut has_te = false;
+    let mut te_codings: Vec<String> = Vec::new();
+    let mut content_lengths: Vec<usize> = Vec::new();
+
+    for line in lines.iter().skip(1) {
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return Err(BrainError::Network(
+                "malformed HTTP response header line".to_string(),
+            ));
+        };
+        let name_bytes = &line[..colon];
+        if name_bytes.is_empty()
+            || name_bytes
+                .iter()
+                .any(|b| b.is_ascii_whitespace() || !b.is_ascii_graphic())
+        {
+            return Err(BrainError::Network(
+                "invalid HTTP response header name".to_string(),
+            ));
+        }
+        let val_bytes = &line[colon + 1..];
+        let val = std::str::from_utf8(val_bytes)
+            .map_err(|_| BrainError::Network("invalid UTF-8 in HTTP header".to_string()))?;
+        if name_bytes.eq_ignore_ascii_case(b"transfer-encoding") {
+            has_te = true;
+            let trimmed = val.trim_matches(|c| matches!(c, ' ' | '\t'));
+            if trimmed.is_empty() {
+                return Err(BrainError::Network(
+                    "empty Transfer-Encoding header".to_string(),
+                ));
+            }
+            for item in trimmed.split(',') {
+                let coding = item
+                    .trim_matches(|c| matches!(c, ' ' | '\t'))
+                    .to_ascii_lowercase();
+                if coding.is_empty() {
+                    return Err(BrainError::Network(
+                        "empty coding in Transfer-Encoding header".to_string(),
+                    ));
+                }
+                te_codings.push(coding);
+            }
+        } else if name_bytes.eq_ignore_ascii_case(b"content-length") {
+            let trimmed = val.trim_matches(|c| matches!(c, ' ' | '\t'));
+            if trimmed.is_empty() {
+                return Err(BrainError::Network(
+                    "invalid Content-Length header".to_string(),
+                ));
+            }
+            for item in trimmed.split(',') {
+                let token = item.trim_matches(|c| matches!(c, ' ' | '\t'));
+                if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(BrainError::Network(
+                        "invalid Content-Length header".to_string(),
+                    ));
+                }
+                let parsed = token.parse::<usize>().map_err(|_| {
+                    BrainError::Network("Content-Length overflow".to_string())
+                })?;
+                if parsed > MAX_RESPONSE_BYTES {
+                    return Err(BrainError::Network(
+                        "HTTP response exceeded 4 MiB limit".to_string(),
+                    ));
+                }
+                content_lengths.push(parsed);
+            }
+        }
+    }
+
+    if has_te && !content_lengths.is_empty() {
+        return Err(BrainError::Network(
+            "ambiguous HTTP framing: Transfer-Encoding and Content-Length".to_string(),
+        ));
+    }
+    if let Some(&first_cl) = content_lengths.first() {
+        if content_lengths.iter().any(|&v| v != first_cl) {
+            return Err(BrainError::Network(
+                "conflicting HTTP Content-Length headers".to_string(),
+            ));
+        }
+    }
+    if has_te && (te_codings.len() != 1 || te_codings[0] != "chunked") {
+        return Err(BrainError::Network(
+            "unsupported or ambiguous Transfer-Encoding".to_string(),
+        ));
+    }
+
+    let framing = if status == 204 || status == 304 || status < 200 {
+        BodyFraming::NoBody
+    } else if has_te {
+        BodyFraming::Chunked
+    } else if let Some(&clen) = content_lengths.first() {
+        BodyFraming::ContentLength(clen)
+    } else {
+        BodyFraming::CloseDelimited
+    };
+
+    Ok((status, framing))
 }
 
 fn exchange_http<S: Read + Write>(
@@ -1381,7 +1903,9 @@ fn exchange_http<S: Read + Write>(
     deadline: Instant,
     cancel: &CancelSignal,
     expected_epoch: u64,
+    progress: &mut RequestProgress,
 ) -> Result<HttpResponse, BrainError> {
+    progress.stage = TimeoutStage::RequestWrite;
     let mut written = 0;
     while written < req_bytes.len() {
         check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
@@ -1421,56 +1945,76 @@ fn exchange_http<S: Read + Write>(
         }
     }
 
-    let mut raw_resp = Vec::with_capacity(8192);
+    progress.stage = TimeoutStage::FirstByte;
+    let mut header_buf = Vec::with_capacity(1024);
     let mut buf = [0u8; 4096];
-    let mut header_end: Option<usize> = None;
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
+    let mut total_wire_bytes = 0usize;
+    let mut interim_count = 0usize;
 
     loop {
+        while let Some(hend) = find_header_end(&header_buf) {
+            let (status, framing) = parse_response_headers(&header_buf[..hend])?;
+            let rem = header_buf.split_off(hend + 4);
+            if (100..200).contains(&status) {
+                if status == 101 {
+                    return Err(BrainError::Network(
+                        "unexpected HTTP 101 Switching Protocols".to_string(),
+                    ));
+                }
+                interim_count += 1;
+                if interim_count > MAX_INTERIM_RESPONSES {
+                    return Err(BrainError::Network(
+                        "too many HTTP 1xx interim responses".to_string(),
+                    ));
+                }
+                header_buf = rem;
+                continue;
+            }
+            progress.http_status = Some(status);
+            return read_framed_body(
+                stream,
+                status,
+                framing,
+                rem,
+                &mut buf,
+                &mut total_wire_bytes,
+                deadline,
+                cancel,
+                expected_epoch,
+                progress,
+            );
+        }
+
         check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
         match stream.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                return Err(BrainError::Network(
+                    "incomplete HTTP response (missing header terminator)".to_string(),
+                ));
+            }
             Ok(n) => {
-                if raw_resp.len() + n > MAX_RESPONSE_BYTES {
+                if progress.stage == TimeoutStage::FirstByte {
+                    progress.stage = TimeoutStage::ResponseHeaders;
+                }
+                total_wire_bytes = total_wire_bytes.checked_add(n).ok_or_else(|| {
+                    BrainError::Network("HTTP response exceeded 4 MiB limit".to_string())
+                })?;
+                if total_wire_bytes > MAX_RESPONSE_BYTES {
                     return Err(BrainError::Network(
                         "HTTP response exceeded 4 MiB limit".to_string(),
                     ));
                 }
-                raw_resp.extend_from_slice(&buf[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = find_header_end(&raw_resp) {
-                        header_end = Some(pos);
-                        let headers_str = String::from_utf8_lossy(&raw_resp[..pos]);
-                        for line in headers_str.lines().skip(1) {
-                            if let Some((k, v)) = line.split_once(':') {
-                                let kl = k.trim().to_ascii_lowercase();
-                                let vl = v.trim().to_ascii_lowercase();
-                                if kl == "content-length" {
-                                    content_length = vl.parse::<usize>().ok();
-                                } else if kl == "transfer-encoding" && vl.contains("chunked") {
-                                    is_chunked = true;
-                                }
-                            }
-                        }
-                    }
+                if header_buf.len() + n > MAX_HEADER_BYTES {
+                    return Err(BrainError::Network(
+                        "HTTP response headers exceeded 64 KiB limit".to_string(),
+                    ));
                 }
-                if let (Some(hend), Some(clen)) = (header_end, content_length) {
-                    if raw_resp.len() >= hend + 4 + clen {
-                        break;
-                    }
-                }
+                header_buf.extend_from_slice(&buf[..n]);
             }
             Err(e) if is_timeout_or_wouldblock(&e) => continue,
             Err(e) => {
                 if cancel.is_cancelled_for(expected_epoch) {
                     return Err(BrainError::Cancelled);
-                }
-                // Some TLS servers close TCP abruptly right after sending the full body.
-                if let Some(hend) = header_end {
-                    if raw_resp.len() > hend + 4 {
-                        break;
-                    }
                 }
                 if is_tls_io_error(&e) {
                     return Err(BrainError::Network(format!("TLS transport error: {e}")));
@@ -1479,32 +2023,184 @@ fn exchange_http<S: Read + Write>(
             }
         }
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn read_framed_body<S: Read>(
+    stream: &mut S,
+    status: u16,
+    framing: BodyFraming,
+    remainder: Vec<u8>,
+    buf: &mut [u8],
+    total_wire_bytes: &mut usize,
+    deadline: Instant,
+    cancel: &CancelSignal,
+    expected_epoch: u64,
+    progress: &mut RequestProgress,
+) -> Result<HttpResponse, BrainError> {
     if cancel.is_cancelled_for(expected_epoch) {
         return Err(BrainError::Cancelled);
     }
 
-    let hend = header_end.ok_or_else(|| {
-        BrainError::Network("incomplete HTTP response (missing header terminator)".to_string())
-    })?;
-    let header_text = String::from_utf8_lossy(&raw_resp[..hend]);
-    let status_line = header_text.lines().next().unwrap_or("");
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| BrainError::Network("invalid HTTP status line".to_string()))?;
+    match framing {
+        BodyFraming::NoBody => Ok(HttpResponse {
+            status,
+            body: Vec::new(),
+        }),
+        BodyFraming::ContentLength(clen) => {
+            let mut body = Vec::with_capacity(clen.min(65_536));
+            let take = remainder.len().min(clen);
+            body.extend_from_slice(&remainder[..take]);
+            if body.len() == clen {
+                return Ok(HttpResponse { status, body });
+            }
+            progress.stage = TimeoutStage::ResponseBody;
+            while body.len() < clen {
+                check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
+                match stream.read(buf) {
+                    Ok(0) => {
+                        return Err(BrainError::Network(
+                            "truncated HTTP response body".to_string(),
+                        ));
+                    }
+                    Ok(n) => {
+                        *total_wire_bytes = total_wire_bytes.checked_add(n).ok_or_else(|| {
+                            BrainError::Network("HTTP response exceeded 4 MiB limit".to_string())
+                        })?;
+                        if *total_wire_bytes > MAX_RESPONSE_BYTES {
+                            return Err(BrainError::Network(
+                                "HTTP response exceeded 4 MiB limit".to_string(),
+                            ));
+                        }
+                        let needed = clen - body.len();
+                        body.extend_from_slice(&buf[..n.min(needed)]);
+                    }
+                    Err(e) if is_timeout_or_wouldblock(&e) => continue,
+                    Err(e) => {
+                        if cancel.is_cancelled_for(expected_epoch) {
+                            return Err(BrainError::Cancelled);
+                        }
+                        if is_tls_io_error(&e) {
+                            return Err(BrainError::Network(format!("TLS transport error: {e}")));
+                        }
+                        return Err(BrainError::Network(format!("read failed: {e}")));
+                    }
+                }
+            }
+            Ok(HttpResponse { status, body })
+        }
+        BodyFraming::Chunked => {
+            let mut decoder = ChunkedDecoder::new(MAX_RESPONSE_BYTES);
+            match decoder.feed(&remainder) {
+                ChunkedStep::Complete => {
+                    return Ok(HttpResponse {
+                        status,
+                        body: decoder.into_body(),
+                    });
+                }
+                ChunkedStep::Malformed(msg) => {
+                    return Err(BrainError::Network(msg.to_string()));
+                }
+                ChunkedStep::NeedMoreData => {
+                    progress.stage = if decoder.is_awaiting_terminator() {
+                        TimeoutStage::ChunkTerminator
+                    } else {
+                        TimeoutStage::ResponseBody
+                    };
+                }
+            }
 
-    let body_slice = &raw_resp[hend + 4..];
-    let body = if is_chunked {
-        decode_chunked_body(body_slice)?
-    } else if let Some(clen) = content_length {
-        body_slice[..body_slice.len().min(clen)].to_vec()
-    } else {
-        body_slice.to_vec()
-    };
-
-    Ok(HttpResponse { status, body })
+            loop {
+                check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
+                match stream.read(buf) {
+                    Ok(0) => {
+                        return Err(BrainError::Network(
+                            "truncated chunked HTTP body".to_string(),
+                        ));
+                    }
+                    Ok(n) => {
+                        *total_wire_bytes = total_wire_bytes.checked_add(n).ok_or_else(|| {
+                            BrainError::Network("HTTP response exceeded 4 MiB limit".to_string())
+                        })?;
+                        if *total_wire_bytes > MAX_RESPONSE_BYTES {
+                            return Err(BrainError::Network(
+                                "HTTP response exceeded 4 MiB limit".to_string(),
+                            ));
+                        }
+                        match decoder.feed(&buf[..n]) {
+                            ChunkedStep::Complete => {
+                                return Ok(HttpResponse {
+                                    status,
+                                    body: decoder.into_body(),
+                                });
+                            }
+                            ChunkedStep::Malformed(msg) => {
+                                return Err(BrainError::Network(msg.to_string()));
+                            }
+                            ChunkedStep::NeedMoreData => {
+                                progress.stage = if decoder.is_awaiting_terminator() {
+                                    TimeoutStage::ChunkTerminator
+                                } else {
+                                    TimeoutStage::ResponseBody
+                                };
+                            }
+                        }
+                    }
+                    Err(e) if is_timeout_or_wouldblock(&e) => continue,
+                    Err(e) => {
+                        if cancel.is_cancelled_for(expected_epoch) {
+                            return Err(BrainError::Cancelled);
+                        }
+                        if is_tls_io_error(&e) {
+                            return Err(BrainError::Network(format!("TLS transport error: {e}")));
+                        }
+                        return Err(BrainError::Network(format!("read failed: {e}")));
+                    }
+                }
+            }
+        }
+        BodyFraming::CloseDelimited => {
+            let mut body = remainder;
+            if body.len() > MAX_RESPONSE_BYTES {
+                return Err(BrainError::Network(
+                    "HTTP response exceeded 4 MiB limit".to_string(),
+                ));
+            }
+            progress.stage = TimeoutStage::ResponseBody;
+            loop {
+                check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
+                match stream.read(buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        *total_wire_bytes = total_wire_bytes.checked_add(n).ok_or_else(|| {
+                            BrainError::Network("HTTP response exceeded 4 MiB limit".to_string())
+                        })?;
+                        if *total_wire_bytes > MAX_RESPONSE_BYTES {
+                            return Err(BrainError::Network(
+                                "HTTP response exceeded 4 MiB limit".to_string(),
+                            ));
+                        }
+                        body.extend_from_slice(&buf[..n]);
+                    }
+                    Err(e) if is_timeout_or_wouldblock(&e) => continue,
+                    Err(e) => {
+                        if cancel.is_cancelled_for(expected_epoch) {
+                            return Err(BrainError::Cancelled);
+                        }
+                        // Allow abrupt non-TLS EOF only for close-delimited responses.
+                        if e.kind() == io::ErrorKind::UnexpectedEof && !is_tls_io_error(&e) {
+                            break;
+                        }
+                        if is_tls_io_error(&e) {
+                            return Err(BrainError::Network(format!("TLS transport error: {e}")));
+                        }
+                        return Err(BrainError::Network(format!("read failed: {e}")));
+                    }
+                }
+            }
+            Ok(HttpResponse { status, body })
+        }
+    }
 }
 
 fn is_timeout_or_wouldblock(e: &io::Error) -> bool {
@@ -1522,34 +2218,6 @@ fn is_tls_io_error(e: &io::Error) -> bool {
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, BrainError> {
-    let mut out = Vec::new();
-    loop {
-        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_line = String::from_utf8_lossy(&input[..crlf]);
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| BrainError::Network("invalid chunked transfer encoding".to_string()))?;
-        input = &input[crlf + 2..];
-        if chunk_len == 0 {
-            break;
-        }
-        if input.len() < chunk_len {
-            return Err(BrainError::Network(
-                "truncated chunked HTTP body".to_string(),
-            ));
-        }
-        out.extend_from_slice(&input[..chunk_len]);
-        input = &input[chunk_len..];
-        if input.starts_with(b"\r\n") {
-            input = &input[2..];
-        }
-    }
-    Ok(out)
 }
 
 fn redact_key(msg: &str, api_key: &str) -> String {
@@ -1971,5 +2639,150 @@ mod connect_fallback_tests {
             epoch,
         );
         assert!(matches!(cancel_res, Err(AddrConnectError::Cancelled)));
+    }
+}
+
+#[cfg(test)]
+mod http_framing_tests {
+    use super::*;
+
+    #[test]
+    fn chunked_decoder_handles_byte_fragmentation_embedded_terminator_ext_and_trailers() {
+        let payload_with_marker = b"{\"msg\":\"0\r\n\r\ninside\"}";
+        let part_a = b"{\"a\":";
+        let wire = [
+            format!("{:X};ext=\"val\";foo=1\r\n", part_a.len()).as_bytes(),
+            part_a,
+            b"\r\n",
+            format!("{:x} \t;bar=baz\r\n", payload_with_marker.len()).as_bytes(),
+            payload_with_marker,
+            b"\r\n0;last=1\r\nX-Digest: abc\r\nX-Note: ok\r\n\r\n",
+        ]
+        .concat();
+
+        let mut dec = ChunkedDecoder::new(MAX_RESPONSE_BYTES);
+        for (idx, b) in wire.iter().enumerate() {
+            let step = dec.feed(&[*b]);
+            if idx + 1 < wire.len() {
+                assert_eq!(step, ChunkedStep::NeedMoreData, "premature completion at idx={idx}");
+            } else {
+                assert_eq!(step, ChunkedStep::Complete);
+            }
+        }
+        let mut expected = part_a.to_vec();
+        expected.extend_from_slice(payload_with_marker);
+        assert_eq!(dec.into_body(), expected);
+
+        // Empty trailer byte-by-byte also terminates immediately.
+        let mut dec_empty = ChunkedDecoder::new(MAX_RESPONSE_BYTES);
+        let wire_empty = b"2\r\n{}\r\n0\r\n\r\n";
+        for (idx, b) in wire_empty.iter().enumerate() {
+            let step = dec_empty.feed(&[*b]);
+            if idx + 1 < wire_empty.len() {
+                assert_eq!(step, ChunkedStep::NeedMoreData);
+            } else {
+                assert_eq!(step, ChunkedStep::Complete);
+            }
+        }
+        assert_eq!(dec_empty.into_body(), b"{}");
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_overflow_limit_bad_hex_bare_lf_and_missing_crlf() {
+        let cases: &[(&str, &[u8], usize)] = &[
+            ("overflow", b"fffffffffffffffff\r\n", MAX_RESPONSE_BYTES),
+            ("exceeds cap", b"10\r\n0123456789abcdef\r\n0\r\n\r\n", 8),
+            ("bad hex", b"zz\r\n{}\r\n0\r\n\r\n", MAX_RESPONSE_BYTES),
+            ("bare LF size", b"2\n{}\r\n0\r\n\r\n", MAX_RESPONSE_BYTES),
+            ("bare LF ext", b"2;x=1\n{}\r\n0\r\n\r\n", MAX_RESPONSE_BYTES),
+            ("bare LF trailer", b"2\r\n{}\r\n0\r\nX-A: 1\n\r\n", MAX_RESPONSE_BYTES),
+            ("missing data CRLF", b"2\r\n{}xx0\r\n\r\n", MAX_RESPONSE_BYTES),
+        ];
+        for (label, wire, cap) in cases {
+            let mut dec = ChunkedDecoder::new(*cap);
+            assert!(
+                matches!(dec.feed(wire), ChunkedStep::Malformed(_)),
+                "expected Malformed for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_response_headers_enforces_strict_rfc9112_framing() {
+        assert_eq!(
+            parse_response_headers(b"HTTP/1.1 204 No Content\r\nContent-Length: 0").unwrap(),
+            (204, BodyFraming::NoBody)
+        );
+        assert_eq!(
+            parse_response_headers(b"HTTP/1.1 304 Not Modified").unwrap(),
+            (304, BodyFraming::NoBody)
+        );
+        assert_eq!(
+            parse_response_headers(b"HTTP/1.1 100 Continue").unwrap(),
+            (100, BodyFraming::NoBody)
+        );
+        assert_eq!(
+            parse_response_headers(b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: Chunked").unwrap(),
+            (403, BodyFraming::Chunked)
+        );
+        assert_eq!(
+            parse_response_headers(b"HTTP/1.1 200 OK\r\nContent-Length: 12, 12").unwrap(),
+            (200, BodyFraming::ContentLength(12))
+        );
+        assert_eq!(
+            parse_response_headers(b"HTTP/1.1 200 OK\r\nConnection: close").unwrap(),
+            (200, BodyFraming::CloseDelimited)
+        );
+
+        let bad_cases: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2a",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip",
+            b"HTTP/1.1 200 OK\nContent-Length: 2",
+            b"INVALID 200 OK",
+        ];
+        for raw in bad_cases {
+            assert!(parse_response_headers(raw).is_err(), "expected error for {:?}", String::from_utf8_lossy(raw));
+        }
+    }
+
+    #[test]
+    fn exchange_http_records_request_write_stage_on_write_timeout() {
+        struct StallWriteStream;
+        impl Write for StallWriteStream {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                thread::sleep(Duration::from_millis(20));
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "write stalled"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Read for StallWriteStream {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+
+        let mut stream = StallWriteStream;
+        let cancel = CancelSignal::new();
+        let epoch = cancel.current_epoch();
+        let mut progress = RequestProgress::new();
+        let err = exchange_http(
+            &mut stream,
+            b"POST / HTTP/1.1\r\n\r\n{}",
+            Instant::now() + Duration::from_millis(60),
+            &cancel,
+            epoch,
+            &mut progress,
+        )
+        .err()
+        .expect("expected timeout");
+        assert_eq!(err, BrainError::Timeout);
+        assert_eq!(progress.stage, TimeoutStage::RequestWrite);
+        assert_eq!(progress.http_status, None);
     }
 }
