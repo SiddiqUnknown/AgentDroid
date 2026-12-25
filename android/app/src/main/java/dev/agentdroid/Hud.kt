@@ -171,7 +171,12 @@ class Hud(
         runOnMain {
             if (dismissed) return@runOnMain
             statusText?.text = status
-            resumeBtn?.text = resumeButtonLabel
+            val localizedLabel = when (resumeButtonLabel) {
+                "Retry" -> context.getString(R.string.hud_action_retry)
+                "Resume" -> context.getString(R.string.hud_action_resume)
+                else -> resumeButtonLabel
+            }
+            resumeBtn?.text = localizedLabel
             resumeBtn?.visibility = if (showResume) View.VISIBLE else View.GONE
             updateBoundsLocked()
         }
@@ -197,7 +202,7 @@ class Hud(
             }
             activeConfirmId = request.confirmId
             root.visibility = View.VISIBLE
-            statusText?.text = "Waiting Confirm"
+            statusText?.text = context.getString(R.string.hud_waiting_confirm)
             resumeBtn?.visibility = View.GONE
             confirmSummary?.text = request.summary
             confirmReason?.text = request.reason

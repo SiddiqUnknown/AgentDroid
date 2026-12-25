@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Surfaces (dark slate intentional palette, zero generic purple-blue gradient) -->
+    <color name="bg_canvas">#0B1117</color>
+    <color name="bg_surface">#131C26</color>
+    <color name="bg_elevated">#1A2634</color>
+    <color name="bg_surface_highlight">#15252D</color>
+    <color name="bg_card_risk">#1A1317</color>
+    <color name="bg_hud_pill">#F2101923</color>
+    <color name="bg_input_surface">#0D141C</color>
+
+    <!-- Borders -->
+    <color name="border_subtle">#29384A</color>
+    <color name="border_input">#33485E</color>
+    <color name="border_focus">#2DD4BF</color>
+    <color name="border_ready">#1E523E</color>
+    <color name="border_warn">#5C4315</color>
+    <color name="border_danger">#B91C1C</color>
+    <color name="border_highlight">#266B6B</color>
+
+    <!-- Text (WCAG 2.2 AA >= 4.5:1 on bg_surface #131C26 & bg_input_surface #0D141C) -->
+    <color name="text_primary">#F3F6FA</color>
+    <color name="text_secondary">#B4C2D2</color>
+    <color name="text_muted">#8DA0B5</color>
+    <color name="text_on_accent">#FFFFFF</color>
+    <color name="text_disabled">#7E93AA</color>
+
+    <!-- Interactive buttons -->
+    <color name="btn_primary">#0F766E</color>
+    <color name="btn_primary_pressed">#115E59</color>
+    <color name="btn_primary_disabled">#1F2D3B</color>
+    <color name="btn_secondary">#1D2B3A</color>
+    <color name="btn_secondary_pressed">#243547</color>
+    <color name="btn_danger">#B91C1C</color>
+    <color name="btn_danger_pressed">#991B1B</color>
+    <color name="btn_confirm">#15803D</color>
+    <color name="btn_confirm_pressed">#166534</color>
+    <color name="btn_chip">#172330</color>
+    <color name="btn_chip_pressed">#213244</color>
+
+    <!-- Semantic badges -->
+    <color name="status_ready_text">#4ADE80</color>
+    <color name="status_ready_bg">#122B22</color>
+    <color name="status_warn_text">#FBBF24</color>
+    <color name="status_warn_bg">#2B2210</color>
+    <color name="status_danger_text">#FCA5A5</color>
+    <color name="status_danger_bg">#2E1518</color>
+    <color name="status_info_text">#5EEAD4</color>
+    <color name="status_info_bg">#0F2929</color>
+</resources>

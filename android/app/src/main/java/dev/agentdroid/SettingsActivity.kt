@@ -1,0 +1,293 @@
+package dev.agentdroid
+
+import android.app.Activity
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.ScrollView
+import android.widget.TextView
+import dev.agentdroid.uniffi.defaultGeminiModel
+import dev.agentdroid.uniffi.testGeminiApiKey
+import java.util.concurrent.Executors
+
+/**
+ * Dedicated settings screen for masked Gemini API key storage (Keystore AES-256-GCM),
+ * model selection, explicit API key testing, and hard max_steps configuration (1..100).
+ * Always protected with FLAG_SECURE and never persists API key input in savedInstanceState.
+ */
+class SettingsActivity : Activity() {
+
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    private lateinit var settingsScrollView: ScrollView
+    private lateinit var btnBackSettings: ImageButton
+    private lateinit var statusApiKey: TextView
+    private lateinit var offlineSettingsNotice: TextView
+    private lateinit var inputApiKey: EditText
+    private lateinit var btnSaveKey: Button
+    private lateinit var btnTestKey: Button
+    private lateinit var btnClearKey: Button
+    private lateinit var apiTestOutput: TextView
+
+    private lateinit var inputModel: EditText
+    private lateinit var chipModelDefault: Button
+    private lateinit var errorModel: TextView
+    private lateinit var inputMaxSteps: EditText
+    private lateinit var chipSteps10: Button
+    private lateinit var chipSteps20: Button
+    private lateinit var chipSteps40: Button
+    private lateinit var errorMaxSteps: TextView
+    private lateinit var btnSaveSettings: Button
+    private lateinit var settingsSavedFeedback: TextView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Protect masked API key viewing/entry from screenshots and screen capture.
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        setContentView(R.layout.activity_settings)
+
+        bindViews()
+        applySystemInsets(settingsScrollView)
+        loadInitialValues()
+        wireControls()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        // Never persist API key text in Android savedInstanceState bundles.
+        inputApiKey.setText("")
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onDestroy() {
+        inputApiKey.setText("")
+        ioExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun bindViews() {
+        settingsScrollView = findViewById(R.id.settingsScrollView)
+        btnBackSettings = findViewById(R.id.btnBackSettings)
+        statusApiKey = findViewById(R.id.statusApiKey)
+        offlineSettingsNotice = findViewById(R.id.offlineSettingsNotice)
+        inputApiKey = findViewById(R.id.inputApiKey)
+        btnSaveKey = findViewById(R.id.btnSaveKey)
+        btnTestKey = findViewById(R.id.btnTestKey)
+        btnClearKey = findViewById(R.id.btnClearKey)
+        apiTestOutput = findViewById(R.id.apiTestOutput)
+
+        inputModel = findViewById(R.id.inputModel)
+        chipModelDefault = findViewById(R.id.chipModelDefault)
+        errorModel = findViewById(R.id.errorModel)
+        inputMaxSteps = findViewById(R.id.inputMaxSteps)
+        chipSteps10 = findViewById(R.id.chipSteps10)
+        chipSteps20 = findViewById(R.id.chipSteps20)
+        chipSteps40 = findViewById(R.id.chipSteps40)
+        errorMaxSteps = findViewById(R.id.errorMaxSteps)
+        btnSaveSettings = findViewById(R.id.btnSaveSettings)
+        settingsSavedFeedback = findViewById(R.id.settingsSavedFeedback)
+    }
+
+    private fun loadInitialValues() {
+        val fallbackModel = try {
+            defaultGeminiModel()
+        } catch (_: Throwable) {
+            KeyStoreVault.DEFAULT_MODEL
+        }
+        val savedModel = KeyStoreVault.loadModel(this).ifBlank { fallbackModel }
+        val savedMaxSteps = KeyStoreVault.loadMaxSteps(this)
+        inputModel.setText(savedModel)
+        inputMaxSteps.setText(savedMaxSteps.toString())
+        refreshKeyStatus(savedModel, savedMaxSteps)
+
+        if (SessionFactory.IS_OFFLINE_TEST_VARIANT) {
+            offlineSettingsNotice.visibility = View.VISIBLE
+            inputApiKey.isEnabled = false
+            btnSaveKey.isEnabled = false
+            btnTestKey.isEnabled = false
+            btnClearKey.isEnabled = false
+        }
+    }
+
+    private fun wireControls() {
+        btnBackSettings.setOnClickListener { finish() }
+
+        btnSaveKey.setOnClickListener {
+            val raw = inputApiKey.text?.toString()?.trim().orEmpty()
+            if (raw.isEmpty()) {
+                apiTestOutput.text = getString(R.string.msg_key_empty)
+                apiTestOutput.setTextColor(getColor(R.color.status_warn_text))
+                return@setOnClickListener
+            }
+            try {
+                KeyStoreVault.saveApiKey(this, raw)
+                val model = inputModel.text?.toString()?.trim().orEmpty().ifEmpty { KeyStoreVault.DEFAULT_MODEL }
+                KeyStoreVault.saveModel(this, model)
+                inputApiKey.setText("")
+                refreshKeyStatus(model, KeyStoreVault.loadMaxSteps(this))
+                apiTestOutput.text = getString(R.string.msg_key_saved)
+                apiTestOutput.setTextColor(getColor(R.color.status_ready_text))
+            } catch (_: Exception) {
+                apiTestOutput.text = getString(R.string.msg_key_save_failed)
+                apiTestOutput.setTextColor(getColor(R.color.status_danger_text))
+            }
+        }
+
+        btnClearKey.setOnClickListener {
+            KeyStoreVault.clearApiKey(this)
+            inputApiKey.setText("")
+            refreshKeyStatus(KeyStoreVault.loadModel(this), KeyStoreVault.loadMaxSteps(this))
+            apiTestOutput.text = getString(R.string.msg_key_cleared)
+            apiTestOutput.setTextColor(getColor(R.color.text_secondary))
+        }
+
+        btnTestKey.setOnClickListener {
+            runExplicitApiKeyTest()
+        }
+
+        chipModelDefault.setOnClickListener {
+            inputModel.setText(KeyStoreVault.DEFAULT_MODEL)
+            errorModel.visibility = View.GONE
+        }
+
+        chipSteps10.setOnClickListener {
+            inputMaxSteps.setText("10")
+            errorMaxSteps.visibility = View.GONE
+        }
+        chipSteps20.setOnClickListener {
+            inputMaxSteps.setText("20")
+            errorMaxSteps.visibility = View.GONE
+        }
+        chipSteps40.setOnClickListener {
+            inputMaxSteps.setText("40")
+            errorMaxSteps.visibility = View.GONE
+        }
+
+        btnSaveSettings.setOnClickListener {
+            saveModelAndMaxSteps()
+        }
+    }
+
+    internal fun saveModelAndMaxSteps(): Boolean {
+        val model = inputModel.text?.toString()?.trim().orEmpty()
+        val rawMaxSteps = inputMaxSteps.text?.toString()?.trim().orEmpty()
+        val parsedSteps = rawMaxSteps.toIntOrNull()
+
+        var valid = true
+        if (model.isEmpty()) {
+            errorModel.text = getString(R.string.error_model_empty)
+            errorModel.visibility = View.VISIBLE
+            valid = false
+        } else {
+            errorModel.visibility = View.GONE
+        }
+
+        if (parsedSteps == null ||
+            parsedSteps < KeyStoreVault.MIN_MAX_STEPS ||
+            parsedSteps > KeyStoreVault.MAX_MAX_STEPS
+        ) {
+            errorMaxSteps.text = getString(R.string.error_max_steps_range)
+            errorMaxSteps.visibility = View.VISIBLE
+            valid = false
+        } else {
+            errorMaxSteps.visibility = View.GONE
+        }
+
+        if (!valid || parsedSteps == null) {
+            settingsSavedFeedback.visibility = View.GONE
+            return false
+        }
+
+        KeyStoreVault.saveModel(this, model)
+        KeyStoreVault.saveMaxSteps(this, parsedSteps)
+        refreshKeyStatus(model, parsedSteps)
+        settingsSavedFeedback.text = getString(R.string.msg_settings_saved, model, parsedSteps)
+        settingsSavedFeedback.visibility = View.VISIBLE
+        return true
+    }
+
+    private fun runExplicitApiKeyTest() {
+        val model = inputModel.text?.toString()?.trim().orEmpty().ifEmpty { KeyStoreVault.DEFAULT_MODEL }
+        KeyStoreVault.saveModel(this, model)
+        val typed = inputApiKey.text?.toString()?.trim().orEmpty()
+        val keyToTest = typed.ifEmpty { KeyStoreVault.loadApiKey(this).orEmpty() }
+        if (keyToTest.isEmpty()) {
+            apiTestOutput.text = getString(R.string.msg_key_test_need_key)
+            apiTestOutput.setTextColor(getColor(R.color.status_warn_text))
+            return
+        }
+
+        btnTestKey.isEnabled = false
+        apiTestOutput.text = getString(R.string.msg_key_testing, model)
+        apiTestOutput.setTextColor(getColor(R.color.text_secondary))
+        ioExecutor.execute {
+            val (ok, resultText) = try {
+                val res = testGeminiApiKey(keyToTest, model, 12_000uL)
+                if (res.ok) {
+                    true to getString(R.string.msg_key_test_ok, res.message)
+                } else {
+                    false to getString(R.string.msg_key_test_fail, res.httpStatus.toInt(), res.message)
+                }
+            } catch (e: Exception) {
+                false to getString(R.string.msg_key_test_error, e.message ?: "unknown")
+            }
+            runOnUiThread {
+                btnTestKey.isEnabled = true
+                apiTestOutput.text = resultText
+                apiTestOutput.setTextColor(
+                    getColor(if (ok) R.color.status_ready_text else R.color.status_danger_text),
+                )
+            }
+        }
+    }
+
+    private fun refreshKeyStatus(model: String, maxSteps: Int) {
+        if (SessionFactory.IS_OFFLINE_TEST_VARIANT) {
+            statusApiKey.text = getString(R.string.status_key_offline, maxSteps)
+            statusApiKey.setBackgroundResource(R.drawable.bg_badge_ready)
+            statusApiKey.setTextColor(getColor(R.color.status_ready_text))
+            return
+        }
+        val keySaved = KeyStoreVault.hasApiKey(this)
+        if (keySaved) {
+            statusApiKey.text = getString(R.string.status_key_saved, model, maxSteps)
+            statusApiKey.setBackgroundResource(R.drawable.bg_badge_ready)
+            statusApiKey.setTextColor(getColor(R.color.status_ready_text))
+        } else {
+            statusApiKey.text = getString(R.string.status_key_missing)
+            statusApiKey.setBackgroundResource(R.drawable.bg_badge_warn)
+            statusApiKey.setTextColor(getColor(R.color.status_warn_text))
+        }
+    }
+
+    private fun applySystemInsets(target: View) {
+        val baseLeft = target.paddingLeft
+        val baseTop = target.paddingTop
+        val baseRight = target.paddingRight
+        val baseBottom = target.paddingBottom
+        target.setOnApplyWindowInsetsListener { v, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sys = insets.getInsets(
+                    WindowInsets.Type.systemBars() or
+                        WindowInsets.Type.displayCutout() or
+                        WindowInsets.Type.ime(),
+                )
+                v.setPadding(baseLeft + sys.left, baseTop + sys.top, baseRight + sys.right, baseBottom + sys.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                v.setPadding(
+                    baseLeft + insets.systemWindowInsetLeft,
+                    baseTop + insets.systemWindowInsetTop,
+                    baseRight + insets.systemWindowInsetRight,
+                    baseBottom + insets.systemWindowInsetBottom,
+                )
+            }
+            insets
+        }
+        target.requestApplyInsets()
+    }
+}

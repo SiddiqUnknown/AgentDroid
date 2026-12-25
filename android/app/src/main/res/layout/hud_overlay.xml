@@ -5,128 +5,163 @@
     android:layout_height="wrap_content"
     android:filterTouchesWhenObscured="true"
     android:orientation="vertical"
-    android:padding="4dp">
+    android:padding="@dimen/space_4">
 
-    <!-- Status Pill + Stop Button -->
+    <!-- Compact HUD Status Pill (2-row layout prevents button crushing at 320dp + 2.0x font scale) -->
     <LinearLayout
         android:id="@+id/hudPill"
-        android:layout_width="wrap_content"
+        android:layout_width="@dimen/hud_confirm_width"
         android:layout_height="wrap_content"
         android:background="@drawable/bg_hud_pill"
         android:filterTouchesWhenObscured="true"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingStart="12dp"
-        android:paddingTop="6dp"
-        android:paddingEnd="8dp"
-        android:paddingBottom="6dp">
+        android:orientation="vertical"
+        android:padding="@dimen/space_8">
 
         <TextView
             android:id="@+id/hudStatusText"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:maxWidth="200dp"
-            android:singleLine="true"
-            android:text="AgentDroid · Idle"
-            android:textColor="#F8FAFC"
-            android:textSize="12sp"
-            android:textStyle="bold" />
-
-        <Button
-            android:id="@+id/hudResumeBtn"
-            android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:layout_marginStart="8dp"
-            android:backgroundTint="#0284C7"
-            android:filterTouchesWhenObscured="true"
-            android:minWidth="64dp"
-            android:paddingStart="10dp"
-            android:paddingEnd="10dp"
-            android:text="Resume"
-            android:textColor="#FFFFFF"
-            android:textSize="11sp"
-            android:visibility="gone" />
-
-        <Button
-            android:id="@+id/hudStopBtn"
-            android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:layout_marginStart="8dp"
-            android:backgroundTint="#DC2626"
-            android:filterTouchesWhenObscured="true"
-            android:minWidth="64dp"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp"
-            android:text="STOP"
-            android:textColor="#FFFFFF"
-            android:textSize="11sp"
-            android:textStyle="bold" />
-    </LinearLayout>
-
-    <!-- Confirmation Card (shown ONLY in WaitingConfirm state) -->
-    <LinearLayout
-        android:id="@+id/hudConfirmCard"
-        android:layout_width="296dp"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:background="@drawable/bg_card"
-        android:filterTouchesWhenObscured="true"
-        android:orientation="vertical"
-        android:padding="14dp"
-        android:visibility="gone">
-
-        <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Confirm Sensitive Action"
-            android:textColor="#FBBF24"
-            android:textSize="14sp"
+            android:accessibilityLiveRegion="polite"
+            android:ellipsize="end"
+            android:maxLines="2"
+            android:text="@string/hud_idle"
+            android:textColor="@color/text_primary"
+            android:textSize="13sp"
             android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/space_8"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/hudResumeBtn"
+                style="@style/AgentDroid.ButtonPrimary"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="@dimen/space_8"
+                android:layout_weight="1"
+                android:filterTouchesWhenObscured="true"
+                android:minHeight="@dimen/touch_min"
+                android:paddingStart="@dimen/space_8"
+                android:paddingTop="@dimen/space_8"
+                android:paddingEnd="@dimen/space_8"
+                android:paddingBottom="@dimen/space_8"
+                android:text="@string/hud_action_resume"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/hudStopBtn"
+                style="@style/AgentDroid.ButtonDanger"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:contentDescription="@string/cd_hud_stop"
+                android:filterTouchesWhenObscured="true"
+                android:minHeight="@dimen/touch_min"
+                android:paddingStart="@dimen/space_12"
+                android:paddingTop="@dimen/space_8"
+                android:paddingEnd="@dimen/space_12"
+                android:paddingBottom="@dimen/space_8"
+                android:text="@string/hud_action_stop"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Risk Confirmation Card (shown ONLY in WaitingConfirm state; local tap only) -->
+    <LinearLayout
+        android:id="@+id/hudConfirmCard"
+        android:layout_width="@dimen/hud_confirm_width"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/space_8"
+        android:background="@drawable/bg_card_risk"
+        android:filterTouchesWhenObscured="true"
+        android:orientation="vertical"
+        android:padding="@dimen/space_12"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_alert" />
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="@dimen/space_8"
+                android:layout_weight="1"
+                android:text="@string/hud_confirm_title"
+                android:textColor="@color/status_warn_text"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+        </LinearLayout>
 
         <TextView
             android:id="@+id/hudConfirmSummary"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:textColor="#F8FAFC"
-            android:textSize="13sp"
+            android:layout_marginTop="@dimen/space_8"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/hudConfirmReason"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:textColor="#CBD5E1"
+            android:layout_marginTop="@dimen/space_4"
+            android:textColor="@color/text_secondary"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/space_8"
+            android:text="@string/hud_confirm_local_note"
+            android:textColor="@color/text_muted"
             android:textSize="12sp" />
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="@dimen/space_16"
             android:orientation="horizontal">
 
             <Button
                 android:id="@+id/hudCancelBtn"
+                style="@style/AgentDroid.ButtonSecondary"
                 android:layout_width="0dp"
-                android:layout_height="48dp"
+                android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:backgroundTint="#334155"
                 android:filterTouchesWhenObscured="true"
-                android:text="Cancel"
-                android:textColor="#FFFFFF" />
+                android:minHeight="@dimen/touch_min"
+                android:paddingStart="@dimen/space_4"
+                android:paddingEnd="@dimen/space_4"
+                android:text="@string/hud_btn_cancel"
+                android:textSize="12sp" />
 
             <Button
                 android:id="@+id/hudConfirmBtn"
+                style="@style/AgentDroid.ButtonConfirm"
                 android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_marginStart="8dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="@dimen/space_16"
                 android:layout_weight="1"
-                android:backgroundTint="#16A34A"
                 android:filterTouchesWhenObscured="true"
-                android:text="Confirm"
-                android:textColor="#FFFFFF"
-                android:textStyle="bold" />
+                android:minHeight="@dimen/touch_min"
+                android:paddingStart="@dimen/space_4"
+                android:paddingEnd="@dimen/space_4"
+                android:text="@string/hud_btn_confirm"
+                android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
 </LinearLayout>

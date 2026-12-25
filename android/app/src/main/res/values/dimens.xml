@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="space_4">4dp</dimen>
+    <dimen name="space_8">8dp</dimen>
+    <dimen name="space_12">12dp</dimen>
+    <dimen name="space_16">16dp</dimen>
+    <dimen name="space_20">20dp</dimen>
+    <dimen name="touch_min">48dp</dimen>
+    <dimen name="cta_min">52dp</dimen>
+    <dimen name="radius_sm">8dp</dimen>
+    <dimen name="radius_md">12dp</dimen>
+    <dimen name="radius_pill">24dp</dimen>
+    <dimen name="stroke_thin">1dp</dimen>
+    <dimen name="stroke_focus">2dp</dimen>
+    <dimen name="hud_confirm_width">304dp</dimen>
+</resources>
