@@ -31,8 +31,8 @@ use crate::tree::{
 pub const DEFAULT_MAX_STEPS: u32 = 20;
 pub const MIN_MAX_STEPS: u32 = 1;
 pub const MAX_MAX_STEPS: u32 = 100;
-pub const DEFAULT_STEP_TIMEOUT_MS: u64 = 25_000;
-pub const DEFAULT_MAX_SESSION_DURATION_MS: u64 = 180_000;
+pub const DEFAULT_STEP_TIMEOUT_MS: u64 = 40_000;
+pub const DEFAULT_MAX_SESSION_DURATION_MS: u64 = 300_000;
 const MAX_HISTORY_TURNS: usize = 16;
 const MAX_HISTORY_BYTES: usize = 64 * 1024;
 const MAX_REPORT_MSG_BYTES: usize = 512;
@@ -135,6 +135,18 @@ pub struct SessionDiagnosticsSnapshot {
     pub last_timeout_stage: String,
     pub last_elapsed_ms: u64,
     pub last_error_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LiveFrameSnapshot {
+    pub jpeg_bytes: Vec<u8>,
+    pub pruned_tree_text: String,
+    pub active_package: String,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub rotation_degrees: i32,
+    pub unchanged: bool,
+    pub protected_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -969,6 +981,8 @@ impl SessionCore {
                 return Ok(StepOutcome::Stopped);
             }
             Err(BrainError::Timeout) => {
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
                 finish_error_state(&mut inner, &self.cancel, self.session_id, true);
                 return Err(AgentError::Timeout);
             }
@@ -977,10 +991,14 @@ impl SessionCore {
                 return Err(AgentError::InvalidConfig { msg });
             }
             Err(BrainError::Network(msg)) => {
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
                 finish_error_state(&mut inner, &self.cancel, self.session_id, false);
                 return Err(AgentError::NetworkError { msg });
             }
             Err(BrainError::Api { status, message }) => {
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
                 finish_error_state(&mut inner, &self.cancel, self.session_id, false);
                 return Err(AgentError::ApiError {
                     status,
@@ -1033,6 +1051,8 @@ impl SessionCore {
                     }),
                 );
                 inner.pending_result_for_model = true;
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
                 finish_error_state(&mut inner, &self.cancel, self.session_id, false);
                 return Err(err);
             }
@@ -1107,6 +1127,8 @@ impl SessionCore {
                     }),
                 );
                 inner.pending_result_for_model = true;
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
                 finish_error_state(&mut inner, &self.cancel, self.session_id, false);
                 return Err(AgentError::SafetyBlocked { msg: reason });
             }
@@ -1147,6 +1169,8 @@ impl SessionCore {
                     }),
                 );
                 inner.pending_result_for_model = true;
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
                 finish_error_state(&mut inner, &self.cancel, self.session_id, false);
                 Err(AgentError::SafetyBlocked { msg: reason })
             }
@@ -1528,6 +1552,7 @@ impl SessionCore {
             });
         }
 
+        let should_flush_immediately = !result.success;
         let safe_msg = truncate_utf8_bytes(&result.message, MAX_REPORT_MSG_BYTES);
         push_history_turn(
             &mut inner.history,
@@ -1537,9 +1562,374 @@ impl SessionCore {
                 "message": safe_msg
             }),
         );
+        if should_flush_immediately {
+            inner.last_frame_hash = None;
+            inner.last_tree_hash = None;
+        }
         inner.pending_result_for_model = true;
         inner.state = AgentState::Listening;
         Ok(inner.state.clone())
+    }
+
+    /// Privacy-gates and masks a live screen frame + UI tree for Gemini Live WebSocket streaming.
+    /// Never returns JPEG pixels or UI text when the screen is dark/secure, protected, or mismatched.
+    pub fn prepare_live_frame(
+        &self,
+        frame_id: u64,
+        nodes: Vec<RawUiNode>,
+        meta: UiTreeMeta,
+    ) -> Result<LiveFrameSnapshot, AgentError> {
+        let (frame, snapshot, hud_bounds, unchanged) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.state == AgentState::Stopped || self.cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+            if !inner.config.consent_granted {
+                return Err(AgentError::ConsentRequired);
+            }
+            if inner.state == AgentState::Idle {
+                inner.state = AgentState::Listening;
+            } else if inner.state != AgentState::Listening {
+                return Err(AgentError::InvalidState {
+                    msg: format!(
+                        "prepare_live_frame() requires Listening state, found {:?}",
+                        inner.state
+                    ),
+                });
+            }
+
+            let Some(frame) = frame::get_session_frame(self.session_id, frame_id) else {
+                inner.last_error_code = session_diag_code::FRAME_INVALID;
+                return Err(AgentError::FrameNotFound { frame_id });
+            };
+
+            let empty_protected = |reason: String, geom: &FrameGeometry| LiveFrameSnapshot {
+                jpeg_bytes: Vec::new(),
+                pruned_tree_text: String::new(),
+                active_package: String::new(),
+                display_width: geom.display_width,
+                display_height: geom.display_height,
+                rotation_degrees: geom.rotation_degrees,
+                unchanged: false,
+                protected_reason: Some(reason),
+            };
+
+            if frame.is_black_or_secure {
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
+                let (status, reason) = match frame.dark_kind {
+                    FrameDarkKind::EmptyAlpha => (
+                        StepFrameStatus::EmptyAlpha,
+                        "STEP:PROT_EMPTY_FRAME Empty or transparent frame received.".to_string(),
+                    ),
+                    FrameDarkKind::WholeDark => (
+                        StepFrameStatus::WholeDark,
+                        "STEP:PROT_SECURE_DARK Dark or blank frame detected.".to_string(),
+                    ),
+                    FrameDarkKind::InteriorDark | FrameDarkKind::None => (
+                        StepFrameStatus::InteriorDark,
+                        "STEP:PROT_SECURE_DARK Dark or blank application content detected.".to_string(),
+                    ),
+                };
+                inner.last_frame_status = status;
+                return Ok(empty_protected(reason, &frame.geometry));
+            }
+
+            let snapshot_id = inner.next_snapshot_id;
+            inner.next_snapshot_id += 1;
+            let meta_display_id = meta.active_display_id;
+            let meta_frame_gen = meta.frame_generation;
+            let meta_frame_ts = meta.frame_timestamp_ns;
+            let snapshot = UiSnapshot::build_with_meta(
+                snapshot_id,
+                nodes,
+                &inner.config.app_package,
+                inner.hud_bounds,
+                meta,
+            );
+            inner.last_pruned_node_count = snapshot.pruned.len().min(u32::MAX as usize) as u32;
+            inner.last_frame_status = if frame.geometry.single_app_cropped {
+                StepFrameStatus::Cropped
+            } else {
+                StepFrameStatus::Ok
+            };
+
+            if let Some(ref reason) = snapshot.protected_reason {
+                if reason.starts_with("STEP:PROT_") {
+                    inner.last_frame_hash = None;
+                    inner.last_tree_hash = None;
+                    return Ok(empty_protected(reason.clone(), &frame.geometry));
+                }
+            }
+            if frame.geometry.single_app_cropped {
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
+                inner.last_frame_status = StepFrameStatus::Cropped;
+                return Ok(empty_protected(
+                    "STEP:GEOM_UNVERIFIED Partial or unverified capture geometry.".to_string(),
+                    &frame.geometry,
+                ));
+            }
+            if meta_display_id != frame.geometry.display_id {
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
+                inner.last_frame_status = StepFrameStatus::DisplayMismatch;
+                return Ok(empty_protected(
+                    "STEP:DISP_MISMATCH Active window display does not match captured display.".to_string(),
+                    &frame.geometry,
+                ));
+            }
+            if (frame.frame_generation > 0 || meta_frame_gen > 0)
+                && (frame.frame_generation != meta_frame_gen
+                    || frame.frame_timestamp_ns != meta_frame_ts
+                    || frame.frame_timestamp_ns <= 0)
+            {
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
+                inner.last_frame_status = StepFrameStatus::StaleProvenance;
+                return Ok(empty_protected(
+                    "STEP:FRAME_STALE Frame generation or timestamp provenance mismatch.".to_string(),
+                    &frame.geometry,
+                ));
+            }
+            if let Some(ref reason) = snapshot.protected_reason {
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
+                return Ok(empty_protected(ensure_step_code_prefix(reason.clone()), &frame.geometry));
+            }
+
+            let unchanged = inner.last_frame_hash == Some(frame.frame_hash)
+                && inner.last_tree_hash == Some(snapshot.tree_hash);
+            inner.latest_snapshot = Some(snapshot.clone());
+            inner.latest_geometry = Some(frame.geometry.clone());
+            (frame, snapshot, inner.hud_bounds, unchanged)
+        };
+
+        let lum_assessment = frame.assess_app_content_excluding_overlays(
+            snapshot.active_window_bounds,
+            &snapshot.sensitive_rects,
+            hud_bounds,
+        );
+        if !matches!(lum_assessment, ContentLuminanceAssessment::VisibleContent) {
+            let (frame_status, reason) = match lum_assessment {
+                ContentLuminanceAssessment::InsufficientUnmaskedArea { .. } => (
+                    StepFrameStatus::InsuffArea,
+                    "STEP:PROT_INSUFF_AREA Insufficient unmasked application area.".to_string(),
+                ),
+                ContentLuminanceAssessment::DarkOrProtectedContent { .. } => (
+                    StepFrameStatus::DarkContent,
+                    "STEP:PROT_SECURE_DARK Dark or blank application content detected.".to_string(),
+                ),
+                ContentLuminanceAssessment::VisibleContent => unreachable!(),
+            };
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.last_frame_status = frame_status;
+            inner.last_frame_hash = None;
+            inner.last_tree_hash = None;
+            return Ok(LiveFrameSnapshot {
+                jpeg_bytes: Vec::new(),
+                pruned_tree_text: String::new(),
+                active_package: String::new(),
+                display_width: frame.geometry.display_width,
+                display_height: frame.geometry.display_height,
+                rotation_degrees: frame.geometry.rotation_degrees,
+                unchanged: false,
+                protected_reason: Some(reason),
+            });
+        }
+
+        let pruned_tree_text = snapshot.render_for_prompt();
+        let jpeg_bytes = if unchanged {
+            Vec::new()
+        } else {
+            let bytes = frame
+                .encode_masked_jpeg(&snapshot.sensitive_rects, hud_bounds, DEFAULT_JPEG_QUALITY)
+                .map_err(|e| AgentError::FrameInvalid { msg: e.to_string() })?;
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.state != AgentState::Stopped && !self.cancel.is_cancelled() {
+                inner.last_frame_hash = Some(frame.frame_hash);
+                inner.last_tree_hash = Some(snapshot.tree_hash);
+            }
+            bytes
+        };
+
+        Ok(LiveFrameSnapshot {
+            jpeg_bytes,
+            pruned_tree_text,
+            active_package: snapshot.meta.active_package.clone(),
+            display_width: frame.geometry.display_width,
+            display_height: frame.geometry.display_height,
+            rotation_degrees: frame.geometry.rotation_degrees,
+            unchanged,
+            protected_reason: None,
+        })
+    }
+
+    /// Strictly parses and safety-gates an incoming Gemini Live WebSocket tool call against
+    /// the latest verified privacy-masked snapshot (without enforcing REST `max_steps`).
+    pub fn evaluate_live_tool_call(
+        &self,
+        call_id: String,
+        tool_name: String,
+        args_json: String,
+    ) -> Result<StepOutcome, AgentError> {
+        let parsed: serde_json::Value = serde_json::from_str(&args_json).map_err(|e| {
+            AgentError::InvalidToolResponse {
+                msg: format!("invalid tool args JSON: {e}"),
+            }
+        })?;
+        let Some(args_map) = parsed.as_object() else {
+            return Err(AgentError::InvalidToolResponse {
+                msg: "tool args JSON must be an object".to_string(),
+            });
+        };
+        let raw_call = crate::brain::gemini_http::parse_strict_tool_call(&tool_name, args_map)
+            .map_err(|e| AgentError::InvalidToolResponse {
+                msg: match e {
+                    BrainError::InvalidToolResponse(m) => m,
+                    other => format!("{other:?}"),
+                },
+            })?;
+
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.state == AgentState::Stopped || self.cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        if !inner.config.consent_granted {
+            return Err(AgentError::ConsentRequired);
+        }
+        if inner.state != AgentState::Listening {
+            return Err(AgentError::InvalidState {
+                msg: format!(
+                    "evaluate_live_tool_call() requires Listening state, found {:?}",
+                    inner.state
+                ),
+            });
+        }
+        let Some(snapshot) = inner.latest_snapshot.clone() else {
+            return Err(AgentError::InvalidState {
+                msg: "No live snapshot available yet".to_string(),
+            });
+        };
+        let Some(geometry) = inner.latest_geometry.clone() else {
+            return Err(AgentError::InvalidState {
+                msg: "No live geometry available yet".to_string(),
+            });
+        };
+
+        let resolved_action = resolve_raw_tool_call(&raw_call, &snapshot, &geometry)?;
+
+        if let Some(allowed_pkg) = self.brain.allowed_target_package() {
+            enforce_allowed_target_package(&resolved_action, &snapshot, None, None, allowed_pkg)
+                .map_err(|reason| AgentError::SafetyBlocked { msg: reason })?;
+        }
+
+        let current_step = inner.step_count.saturating_add(1);
+        match evaluate_action_with_geometry(&resolved_action, &snapshot, Some(&geometry)) {
+            SafetyDecision::Block { reason } => Err(AgentError::SafetyBlocked { msg: reason }),
+            SafetyDecision::PauseForManualInput { reason } => Ok(StepOutcome::Paused {
+                reason: ensure_step_code_prefix(reason),
+            }),
+            SafetyDecision::RequireConfirmation {
+                summary,
+                reason,
+                risk_category,
+                target_fingerprint,
+            } => {
+                let action_id = format!("act-{}-{}", self.session_id, inner.next_action_seq);
+                inner.next_action_seq += 1;
+                let confirm_id =
+                    generate_confirm_id(self.session_id, inner.epoch, snapshot.snapshot_id);
+                let target_binding = build_action_target_binding(
+                    self.session_id,
+                    inner.epoch,
+                    &resolved_action,
+                    &snapshot,
+                    &geometry,
+                    &risk_category,
+                );
+                let trajectory_anchors = capture_trajectory_anchors(&resolved_action, &snapshot);
+                let ttl = Duration::from_millis(inner.config.confirm_ttl_ms);
+                inner.pending_confirm = Some(PendingConfirmation {
+                    confirm_id: confirm_id.clone(),
+                    session_id: self.session_id,
+                    epoch: inner.epoch,
+                    snapshot_id: snapshot.snapshot_id,
+                    action_id: action_id.clone(),
+                    action: resolved_action.clone(),
+                    summary: summary.clone(),
+                    risk_category: risk_category.clone(),
+                    target_fingerprint: target_fingerprint.clone(),
+                    target_binding: target_binding.clone(),
+                    created_at: Instant::now(),
+                    ttl,
+                });
+                inner.pending_confirm_turn = Some(PendingAction {
+                    action_id: action_id.clone(),
+                    call_id: Some(call_id),
+                    tool_name,
+                    step_index: current_step,
+                    model_parts: Vec::new(),
+                    thought_signature: None,
+                    action: resolved_action,
+                    target_binding,
+                    trajectory_anchors,
+                    confirmed_risk_category: Some(risk_category.clone()),
+                    confirmed_fingerprint: Some(target_fingerprint),
+                });
+                inner.state = AgentState::WaitingConfirm {
+                    summary: summary.clone(),
+                };
+                Ok(StepOutcome::NeedsConfirmation {
+                    confirmation: ConfirmationRequest {
+                        confirm_id,
+                        action_id,
+                        summary,
+                        reason,
+                        risk_category,
+                    },
+                })
+            }
+            SafetyDecision::Allow => {
+                if let AgentAction::Done { summary } = resolved_action {
+                    // Live session stays connected in Listening state for subsequent voice commands.
+                    return Ok(StepOutcome::Done { summary });
+                }
+                let action_id = format!("act-{}-{}", self.session_id, inner.next_action_seq);
+                inner.next_action_seq += 1;
+                let target_binding = build_action_target_binding(
+                    self.session_id,
+                    inner.epoch,
+                    &resolved_action,
+                    &snapshot,
+                    &geometry,
+                    "allow",
+                );
+                let trajectory_anchors = capture_trajectory_anchors(&resolved_action, &snapshot);
+                inner.pending_action = Some(PendingAction {
+                    action_id: action_id.clone(),
+                    call_id: Some(call_id),
+                    tool_name,
+                    step_index: current_step,
+                    model_parts: Vec::new(),
+                    thought_signature: None,
+                    action: resolved_action.clone(),
+                    target_binding: target_binding.clone(),
+                    trajectory_anchors,
+                    confirmed_risk_category: None,
+                    confirmed_fingerprint: None,
+                });
+                inner.step_count = current_step;
+                inner.last_frame_hash = None;
+                inner.last_tree_hash = None;
+                inner.state = AgentState::Acting;
+                Ok(StepOutcome::ExecuteAction {
+                    action_id,
+                    action: resolved_action,
+                    target: target_binding,
+                })
+            }
+        }
     }
 
     /// Immediately stops the session, interrupts any in-flight HTTP request without blocking,
@@ -1747,7 +2137,7 @@ fn resolve_raw_tool_call(
                 duration_ms: 350,
             })
         }
-        RawToolCall::TypeText { text, node_id } => {
+        RawToolCall::TypeText { text, node_id, submit } => {
             if let Some(nid) = node_id {
                 let Some(p) = snapshot.find_by_id(nid) else {
                     return Err(AgentError::InvalidToolResponse {
@@ -1767,6 +2157,7 @@ fn resolve_raw_tool_call(
                     target_x: Some(vx),
                     target_y: Some(vy),
                     sensitive_target: p.sensitive || snapshot.is_node_effectively_sensitive(p.raw_index),
+                    submit: *submit,
                 })
             } else {
                 let focused_sensitive = snapshot.raw_nodes.iter().any(|n| {
@@ -1780,6 +2171,7 @@ fn resolve_raw_tool_call(
                     target_x: None,
                     target_y: None,
                     sensitive_target: focused_sensitive,
+                    submit: *submit,
                 })
             }
         }

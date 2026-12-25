@@ -4,70 +4,108 @@
     android:layout_width="wrap_content"
     android:layout_height="wrap_content"
     android:filterTouchesWhenObscured="true"
+    android:gravity="center_horizontal"
     android:orientation="vertical"
     android:padding="@dimen/space_4">
 
-    <!-- Compact HUD Status Pill (2-row layout prevents button crushing at 320dp + 2.0x font scale) -->
+    <!-- Sleek Single-Row Dynamic Pill (centered, draggable, compact so top search bars stay unobstructed) -->
     <LinearLayout
         android:id="@+id/hudPill"
-        android:layout_width="@dimen/hud_confirm_width"
+        android:layout_width="@dimen/hud_pill_width"
         android:layout_height="wrap_content"
+        android:layout_gravity="center_horizontal"
         android:background="@drawable/bg_hud_pill"
+        android:elevation="8dp"
         android:filterTouchesWhenObscured="true"
-        android:orientation="vertical"
-        android:padding="@dimen/space_8">
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="@dimen/space_12"
+        android:paddingTop="@dimen/space_4"
+        android:paddingEnd="@dimen/space_4"
+        android:paddingBottom="@dimen/space_4">
+
+        <ImageView
+            android:id="@+id/hudStatusDot"
+            android:layout_width="8dp"
+            android:layout_height="8dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_status_dot_live" />
 
         <TextView
             android:id="@+id/hudStatusText"
-            android:layout_width="match_parent"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/space_8"
+            android:layout_marginEnd="@dimen/space_8"
+            android:layout_weight="1"
             android:accessibilityLiveRegion="polite"
             android:ellipsize="end"
-            android:maxLines="2"
+            android:maxLines="1"
+            android:singleLine="true"
             android:text="@string/hud_idle"
             android:textColor="@color/text_primary"
             android:textSize="13sp"
             android:textStyle="bold" />
 
-        <LinearLayout
-            android:layout_width="match_parent"
+        <Button
+            android:id="@+id/hudResumeBtn"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/space_8"
-            android:orientation="horizontal">
+            android:layout_marginEnd="@dimen/space_4"
+            android:background="@drawable/bg_hud_btn_mic_active"
+            android:filterTouchesWhenObscured="true"
+            android:minWidth="@dimen/touch_min"
+            android:minHeight="@dimen/touch_min"
+            android:paddingStart="@dimen/space_12"
+            android:paddingTop="@dimen/space_8"
+            android:paddingEnd="@dimen/space_12"
+            android:paddingBottom="@dimen/space_8"
+            android:text="@string/hud_action_resume"
+            android:textAllCaps="false"
+            android:textColor="@color/status_info_text"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
 
-            <Button
-                android:id="@+id/hudResumeBtn"
-                style="@style/AgentDroid.ButtonPrimary"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="@dimen/space_8"
-                android:layout_weight="1"
-                android:filterTouchesWhenObscured="true"
-                android:minHeight="@dimen/touch_min"
-                android:paddingStart="@dimen/space_8"
-                android:paddingTop="@dimen/space_8"
-                android:paddingEnd="@dimen/space_8"
-                android:paddingBottom="@dimen/space_8"
-                android:text="@string/hud_action_resume"
-                android:textSize="12sp"
-                android:visibility="gone" />
+        <Button
+            android:id="@+id/hudMicBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="@dimen/space_4"
+            android:background="@drawable/bg_hud_btn_mic"
+            android:contentDescription="@string/cd_hud_mic"
+            android:filterTouchesWhenObscured="true"
+            android:minWidth="@dimen/touch_min"
+            android:minHeight="@dimen/touch_min"
+            android:paddingStart="@dimen/space_12"
+            android:paddingTop="@dimen/space_8"
+            android:paddingEnd="@dimen/space_12"
+            android:paddingBottom="@dimen/space_8"
+            android:text="@string/hud_action_mic"
+            android:textAllCaps="false"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
 
-            <Button
-                android:id="@+id/hudStopBtn"
-                style="@style/AgentDroid.ButtonDanger"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:contentDescription="@string/cd_hud_stop"
-                android:filterTouchesWhenObscured="true"
-                android:minHeight="@dimen/touch_min"
-                android:paddingStart="@dimen/space_12"
-                android:paddingTop="@dimen/space_8"
-                android:paddingEnd="@dimen/space_12"
-                android:paddingBottom="@dimen/space_8"
-                android:text="@string/hud_action_stop"
-                android:textSize="12sp" />
-        </LinearLayout>
+        <Button
+            android:id="@+id/hudStopBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_hud_btn_stop"
+            android:contentDescription="@string/cd_hud_stop"
+            android:filterTouchesWhenObscured="true"
+            android:minWidth="60dp"
+            android:minHeight="@dimen/touch_min"
+            android:paddingStart="@dimen/space_12"
+            android:paddingTop="@dimen/space_8"
+            android:paddingEnd="@dimen/space_12"
+            android:paddingBottom="@dimen/space_8"
+            android:text="@string/hud_action_stop"
+            android:textAllCaps="false"
+            android:textColor="@color/text_on_accent"
+            android:textSize="12sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
     <!-- Risk Confirmation Card (shown ONLY in WaitingConfirm state; local tap only) -->
@@ -75,6 +113,7 @@
         android:id="@+id/hudConfirmCard"
         android:layout_width="@dimen/hud_confirm_width"
         android:layout_height="wrap_content"
+        android:layout_gravity="center_horizontal"
         android:layout_marginTop="@dimen/space_8"
         android:background="@drawable/bg_card_risk"
         android:filterTouchesWhenObscured="true"

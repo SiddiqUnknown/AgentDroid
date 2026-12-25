@@ -7,8 +7,11 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageButton
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import dev.agentdroid.uniffi.ApiTestResult
@@ -48,8 +51,17 @@ class SettingsActivity : Activity() {
     private lateinit var chipSteps20: Button
     private lateinit var chipSteps40: Button
     private lateinit var errorMaxSteps: TextView
+    private lateinit var checkboxVoiceTts: CheckBox
     private lateinit var btnSaveSettings: Button
     private lateinit var settingsSavedFeedback: TextView
+    private lateinit var radioGroupLiveThinking: RadioGroup
+    private lateinit var radioThinkingMinimal: RadioButton
+    private lateinit var radioThinkingLow: RadioButton
+    private lateinit var radioThinkingMedium: RadioButton
+    private lateinit var checkboxLiveLearning: CheckBox
+    private lateinit var checkboxLiveGameMode: CheckBox
+    private lateinit var memorySummaryText: TextView
+    private lateinit var btnClearMemory: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,6 +79,11 @@ class SettingsActivity : Activity() {
         // Never persist API key text in Android savedInstanceState bundles.
         inputApiKey.setText("")
         super.onSaveInstanceState(outState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshMemorySummary()
     }
 
     override fun onDestroy() {
@@ -94,8 +111,17 @@ class SettingsActivity : Activity() {
         chipSteps20 = findViewById(R.id.chipSteps20)
         chipSteps40 = findViewById(R.id.chipSteps40)
         errorMaxSteps = findViewById(R.id.errorMaxSteps)
+        checkboxVoiceTts = findViewById(R.id.checkboxVoiceTts)
         btnSaveSettings = findViewById(R.id.btnSaveSettings)
         settingsSavedFeedback = findViewById(R.id.settingsSavedFeedback)
+        radioGroupLiveThinking = findViewById(R.id.radioGroupLiveThinking)
+        radioThinkingMinimal = findViewById(R.id.radioThinkingMinimal)
+        radioThinkingLow = findViewById(R.id.radioThinkingLow)
+        radioThinkingMedium = findViewById(R.id.radioThinkingMedium)
+        checkboxLiveLearning = findViewById(R.id.checkboxLiveLearning)
+        checkboxLiveGameMode = findViewById(R.id.checkboxLiveGameMode)
+        memorySummaryText = findViewById(R.id.memorySummaryText)
+        btnClearMemory = findViewById(R.id.btnClearMemory)
     }
 
     private fun loadInitialValues() {
@@ -108,6 +134,15 @@ class SettingsActivity : Activity() {
         val savedMaxSteps = KeyStoreVault.loadMaxSteps(this)
         inputModel.setText(savedModel)
         inputMaxSteps.setText(savedMaxSteps.toString())
+        checkboxVoiceTts.isChecked = KeyStoreVault.isVoiceTtsEnabled(this)
+        when (KeyStoreVault.loadLiveThinkingLevel(this)) {
+            KeyStoreVault.THINKING_MINIMAL -> radioThinkingMinimal.isChecked = true
+            KeyStoreVault.THINKING_MEDIUM -> radioThinkingMedium.isChecked = true
+            else -> radioThinkingLow.isChecked = true
+        }
+        checkboxLiveLearning.isChecked = KeyStoreVault.isLiveLearningEnabled(this)
+        checkboxLiveGameMode.isChecked = KeyStoreVault.isLiveGameModeEnabled(this)
+        refreshMemorySummary()
         refreshKeyStatus(savedModel, savedMaxSteps)
 
         if (SessionFactory.IS_OFFLINE_TEST_VARIANT) {
@@ -170,6 +205,33 @@ class SettingsActivity : Activity() {
         chipSteps40.setOnClickListener {
             inputMaxSteps.setText("40")
             errorMaxSteps.visibility = View.GONE
+        }
+
+        checkboxVoiceTts.setOnCheckedChangeListener { _, isChecked ->
+            KeyStoreVault.saveVoiceTtsEnabled(this, isChecked)
+        }
+
+        radioGroupLiveThinking.setOnCheckedChangeListener { _, checkedId ->
+            val level = when (checkedId) {
+                R.id.radioThinkingMinimal -> KeyStoreVault.THINKING_MINIMAL
+                R.id.radioThinkingMedium -> KeyStoreVault.THINKING_MEDIUM
+                else -> KeyStoreVault.THINKING_LOW
+            }
+            KeyStoreVault.saveLiveThinkingLevel(this, level)
+        }
+
+        checkboxLiveLearning.setOnCheckedChangeListener { _, isChecked ->
+            KeyStoreVault.saveLiveLearningEnabled(this, isChecked)
+        }
+
+        checkboxLiveGameMode.setOnCheckedChangeListener { _, isChecked ->
+            KeyStoreVault.saveLiveGameModeEnabled(this, isChecked)
+        }
+
+        btnClearMemory.setOnClickListener {
+            AgentMemoryStore.forContext(this).clearAll()
+            refreshMemorySummary()
+            memorySummaryText.text = getString(R.string.msg_memory_cleared)
         }
 
         btnSaveSettings.setOnClickListener {
@@ -280,6 +342,13 @@ class SettingsActivity : Activity() {
         } else {
             ioExecutor.execute(task)
         }
+    }
+
+    private fun refreshMemorySummary() {
+        val store = AgentMemoryStore.forContext(this)
+        val snap = store.loadSnapshot()
+        memorySummaryText.text = store.formatSummaryForSettings()
+        btnClearMemory.isEnabled = snap.facts.isNotEmpty() || snap.playbooks.isNotEmpty()
     }
 
     private fun refreshKeyStatus(model: String, maxSteps: Int) {

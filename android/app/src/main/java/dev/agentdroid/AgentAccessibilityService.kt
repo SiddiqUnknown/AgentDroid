@@ -158,8 +158,10 @@ class AgentAccessibilityService : AccessibilityService() {
                     }
                     val rootPresent = root != null
                     var rootChildCount = 0
+                    var rootVisible = false
                     val pkg = try {
                         rootChildCount = root?.childCount ?: 0
+                        rootVisible = root?.isVisibleToUser ?: false
                         root?.packageName?.toString().orEmpty().trim()
                     } finally {
                         @Suppress("DEPRECATION")
@@ -167,6 +169,9 @@ class AgentAccessibilityService : AccessibilityService() {
                             root?.recycle()
                         } catch (_: Exception) {
                         }
+                    }
+                    if (kind == UiWindowKind.SYSTEM && !w.isActive && !w.isFocused && rootPresent && !rootVisible) {
+                        continue
                     }
                     observed.add(
                         ObservedWindowInfo(
@@ -324,7 +329,7 @@ class AgentAccessibilityService : AccessibilityService() {
      * multi-window layers are inspected, masked, or fail-closed paused cleanly.
      */
     fun captureTree(
-        maxNodes: Int = 1200,
+        maxNodes: Int = 2500,
         displayHeightPx: Int = 0,
         expectedDisplayId: Int = Display.DEFAULT_DISPLAY,
     ): CapturedTree {
@@ -354,7 +359,11 @@ class AgentAccessibilityService : AccessibilityService() {
                 windowsNullOrEmpty = true
                 emptyList()
             } else {
-                list
+                // Always traverse active APPLICATION window(s) FIRST so background/SystemUI
+                // windows can never exhaust the node budget or cause false TREE_TRUNCATED pauses.
+                list.sortedBy { w ->
+                    if (w.isActive && w.type == AccessibilityWindowInfo.TYPE_APPLICATION) 0 else 1
+                }
             }
         } catch (_: Exception) {
             windowsThrew = true
@@ -362,6 +371,8 @@ class AgentAccessibilityService : AccessibilityService() {
         }
 
         if (interactiveWindows.isNotEmpty()) {
+            val activeBudget = minOf(2000, maxNodes)
+            val secondaryBudget = minOf(250, maxNodes)
             for (win in interactiveWindows) {
                 try {
                     windowsInspected += 1u
@@ -394,7 +405,13 @@ class AgentAccessibilityService : AccessibilityService() {
                         activeRootMissingOrThrew = true
                     }
                     val rootChildCount = root?.childCount ?: 0
+                    val rootVisible = root?.isVisibleToUser ?: false
                     val rootPkg = capStr(root?.packageName?.toString().orEmpty().trim(), 160)
+
+                    // Skip invisible ghost system windows (e.g., HiOS NotificationShade mViewVisibility=0x4).
+                    if (winKind == UiWindowKind.SYSTEM && !winActive && !winFocused && root != null && !rootVisible) {
+                        continue
+                    }
 
                     observedWindows.add(
                         ObservedWindowInfo(
@@ -415,7 +432,26 @@ class AgentAccessibilityService : AccessibilityService() {
 
                     // Skip our own app/HUD window from overlay masking; HUD bounds are masked separately.
                     val isSelfWin = rootPkg.equals(packageName, ignoreCase = true)
-                    if (wRect.width() > 0 && wRect.height() > 0) {
+                    val isFullScreenSystem = winKind == UiWindowKind.SYSTEM &&
+                        displayHeightPx > 0 &&
+                        wRect.height() >= (displayHeightPx * 80) / 100
+                    val isShadeOrProtectedTitle = winTitle.lowercase().let {
+                        it.contains("notification") ||
+                            it.contains("lock") ||
+                            it.contains("shade") ||
+                            it.contains("keyguard") ||
+                            it.contains("biometric") ||
+                            it.contains("credential") ||
+                            it.contains("autofill")
+                    }
+                    val isActiveSystemUi = rootPkg.equals("com.android.systemui", ignoreCase = true) &&
+                        rootChildCount > 0 &&
+                        (winActive || winFocused)
+                    val isTransparentNonShadeSystem = isFullScreenSystem &&
+                        !isShadeOrProtectedTitle &&
+                        !isActiveSystemUi
+
+                    if (wRect.width() > 0 && wRect.height() > 0 && !isTransparentNonShadeSystem) {
                         windowRecords.add(
                             WindowRecord(winKind, winId, dispId, winLayer, uiWinRect, isSelfWin),
                         )
@@ -427,16 +463,7 @@ class AgentAccessibilityService : AccessibilityService() {
                             UiWindowKind.ACCESSIBILITY_OVERLAY,
                             -> sensitiveOverlayRects.add(uiWinRect)
                             UiWindowKind.SYSTEM -> {
-                                val titleLow = winTitle.lowercase()
-                                val isFullScreenSystem = displayHeightPx > 0 &&
-                                    wRect.height() >= (displayHeightPx * 80) / 100
-                                val isNotificationOrLock = titleLow.contains("notification") ||
-                                    titleLow.contains("keyguard") ||
-                                    titleLow.contains("lock") ||
-                                    titleLow.contains("biometric") ||
-                                    titleLow.contains("credential") ||
-                                    titleLow.contains("autofill")
-                                if (!(isFullScreenSystem && (isNotificationOrLock || rootChildCount > 0))) {
+                                if (!isFullScreenSystem) {
                                     // Status bar, nav bar, heads-up notification banner -> mask in JPEG.
                                     sensitiveOverlayRects.add(uiWinRect)
                                 }
@@ -446,22 +473,41 @@ class AgentAccessibilityService : AccessibilityService() {
                     }
 
                     if (root != null) {
-                        val traverseResult = traverseWindowRoot(
-                            root = root,
-                            winId = winId,
-                            dispId = dispId,
-                            winKind = winKind,
-                            winActive = winActive,
-                            winFocused = winFocused,
-                            winLayer = winLayer,
-                            winTitle = winTitle,
-                            result = result,
-                            startIndex = nextIndex,
-                            maxNodes = maxNodes,
-                        )
-                        nextIndex = traverseResult.nextIndex
-                        if (traverseResult.truncated) {
-                            treeTruncated = true
+                        val isActiveAppWin = winActive && winKind == UiWindowKind.APPLICATION
+                        val winCap = if (isTransparentNonShadeSystem) {
+                            // Never traverse transparent full-screen HiOS overlays (e.g. multiwindow),
+                            // otherwise Rust's tree.rs marks 100% of the screen as sensitive (PROT_INSUFF_AREA).
+                            0
+                        } else if (isActiveAppWin) {
+                            activeBudget
+                        } else {
+                            minOf(secondaryBudget, (maxNodes - result.size).coerceAtLeast(0))
+                        }
+                        if (winCap > 0) {
+                            val traverseResult = traverseWindowRoot(
+                                root = root,
+                                winId = winId,
+                                dispId = dispId,
+                                winKind = winKind,
+                                winActive = winActive,
+                                winFocused = winFocused,
+                                winLayer = winLayer,
+                                winTitle = winTitle,
+                                winBounds = uiWinRect,
+                                result = result,
+                                startIndex = nextIndex,
+                                maxNodes = result.size + winCap,
+                            )
+                            nextIndex = traverseResult.nextIndex
+                            if (isActiveAppWin && traverseResult.truncated) {
+                                treeTruncated = true
+                            }
+                        } else {
+                            @Suppress("DEPRECATION")
+                            try {
+                                root.recycle()
+                            } catch (_: Exception) {
+                            }
                         }
                     }
                 } finally {
@@ -548,6 +594,11 @@ class AgentAccessibilityService : AccessibilityService() {
             "status_bar_expanded",
         )
         for (node in nodes) {
+            // Hidden or zero-area SystemUI nodes (e.g. collapsed notification_shade / keyguard
+            // containers present on Android 14 / HiOS) must NOT trigger false PROT_CRED pauses.
+            if (!node.visible || node.bounds.right <= node.bounds.left || node.bounds.bottom <= node.bounds.top) {
+                continue
+            }
             if (node.packageName.equals(selfPackage, ignoreCase = true)) continue
             val pkgLow = node.packageName.lowercase()
             val titleLow = node.windowTitle.lowercase()
@@ -584,6 +635,7 @@ class AgentAccessibilityService : AccessibilityService() {
         winFocused: Boolean,
         winLayer: Int,
         winTitle: String,
+        winBounds: UiRect,
         result: ArrayList<RawUiNode>,
         startIndex: UInt,
         maxNodes: Int,
@@ -600,8 +652,6 @@ class AgentAccessibilityService : AccessibilityService() {
                     break
                 }
                 val (node, parentIndex) = queue.removeFirst()
-                val myIndex = nextIndex
-                nextIndex += 1u
                 try {
                     val rect = Rect()
                     node.getBoundsInScreen(rect)
@@ -612,6 +662,16 @@ class AgentAccessibilityService : AccessibilityService() {
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
                             node.isAccessibilityDataSensitive
                         )
+                    val isVisible = node.isVisibleToUser
+                    val childCount = node.childCount
+
+                    // Skip invisible zero-child non-sensitive leaf nodes so they don't waste the budget.
+                    if (!isVisible && childCount == 0 && !isPwd && !isSens) {
+                        continue
+                    }
+
+                    val myIndex = nextIndex
+                    nextIndex += 1u
 
                     result.add(
                         RawUiNode(
@@ -629,23 +689,26 @@ class AgentAccessibilityService : AccessibilityService() {
                             viewId = capStr(node.viewIdResourceName.orEmpty(), 160),
                             text = if (isPwd) "" else capStr(node.text?.toString().orEmpty(), 256),
                             contentDesc = if (isPwd) "" else capStr(node.contentDescription?.toString().orEmpty(), 256),
-                            bounds = UiRect(
-                                left = rect.left,
-                                top = rect.top,
-                                right = rect.right,
-                                bottom = rect.bottom,
+                            bounds = clampNodeBoundsToWindow(
+                                nodeBounds = UiRect(
+                                    left = rect.left,
+                                    top = rect.top,
+                                    right = rect.right,
+                                    bottom = rect.bottom,
+                                ),
+                                winBounds = winBounds,
+                                winKind = winKind,
                             ),
                             clickable = node.isClickable,
                             editable = node.isEditable,
                             scrollable = node.isScrollable,
-                            visible = node.isVisibleToUser,
+                            visible = isVisible,
                             focused = node.isFocused,
                             password = isPwd,
                             sensitive = isSens,
                         ),
                     )
 
-                    val childCount = node.childCount
                     for (i in 0 until childCount) {
                         if (result.size + queue.size >= maxNodes) {
                             truncated = true
@@ -1118,14 +1181,32 @@ class AgentAccessibilityService : AccessibilityService() {
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, action.text)
             }
-            return if (liveTarget.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                ActionExecutionResult(success = true, message = "Text entered via ACTION_SET_TEXT")
-            } else {
-                ActionExecutionResult(
+            if (!liveTarget.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                return ActionExecutionResult(
                     success = false,
                     message = "ACTION_SET_TEXT failed on verified editable field (clipboard paste disabled)",
                 )
             }
+            if (action.submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (isCancelled()) {
+                    return ActionExecutionResult(success = false, message = "Cancelled before IME submit")
+                }
+                preDispatchGuard()?.let { reason ->
+                    return ActionExecutionResult(success = false, message = "Blocked before IME submit: $reason")
+                }
+                val submitted = liveTarget.performAction(
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id,
+                )
+                return ActionExecutionResult(
+                    success = true,
+                    message = if (submitted) {
+                        "Text entered and submitted via ACTION_IME_ENTER"
+                    } else {
+                        "Text entered via ACTION_SET_TEXT (IME Enter unavailable; tap submit button if needed)"
+                    },
+                )
+            }
+            return ActionExecutionResult(success = true, message = "Text entered via ACTION_SET_TEXT")
         } finally {
             @Suppress("DEPRECATION")
             try {
@@ -1227,8 +1308,8 @@ class AgentAccessibilityService : AccessibilityService() {
             if (!shortCls.equals(target.className, ignoreCase = true)) return false
         }
         if (!requireEditable && target.label.isNotEmpty()) {
-            val liveText = node.text?.toString()?.trim().orEmpty()
-            val liveDesc = node.contentDescription?.toString()?.trim().orEmpty()
+            val liveText = truncateUtf8Bytes(capStr(node.text?.toString().orEmpty(), 256), 256).trim()
+            val liveDesc = truncateUtf8Bytes(capStr(node.contentDescription?.toString().orEmpty(), 256), 256).trim()
             val liveLabel = liveText.ifEmpty { liveDesc }
             if (!liveLabel.equals(target.label, ignoreCase = true)) return false
         }
@@ -1302,11 +1383,62 @@ class AgentAccessibilityService : AccessibilityService() {
                 message = "Blocked opening AgentDroid itself",
             )
         }
-        val launch = packageManager.getLaunchIntentForPackage(targetPackage)
-            ?: return ActionExecutionResult(
+        val requiredPkg = SessionFactory.REQUIRED_TARGET_PACKAGE
+        if (requiredPkg != null && !targetPackage.equals(requiredPkg, ignoreCase = true)) {
+            return ActionExecutionResult(
+                success = false,
+                message = "Offline variant restricts open_app strictly to $requiredPkg",
+            )
+        }
+
+        var resolvedPackage = targetPackage
+        var launch = packageManager.getLaunchIntentForPackage(targetPackage)
+        if (launch == null && requiredPkg == null) {
+            val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val installed = try {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentActivities(mainIntent, 0).mapNotNull { ri ->
+                    val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+                    if (pkg.isEmpty()) return@mapNotNull null
+                    val label = try {
+                        ri.loadLabel(packageManager)?.toString().orEmpty().trim()
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    AppPackageResolver.InstalledApp(pkg, label)
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            when (val res = AppPackageResolver.resolveBestPackage(targetPackage, installed, packageName)) {
+                is AppPackageResolver.Resolution.ExactMatch -> {
+                    resolvedPackage = res.packageName
+                    launch = packageManager.getLaunchIntentForPackage(resolvedPackage)
+                }
+                is AppPackageResolver.Resolution.Resolved -> {
+                    resolvedPackage = res.packageName
+                    launch = packageManager.getLaunchIntentForPackage(resolvedPackage)
+                }
+                is AppPackageResolver.Resolution.NotFound -> {
+                    val hint = if (res.suggestions.isNotEmpty()) {
+                        " Try one of: ${res.suggestions.joinToString(", ")}"
+                    } else {
+                        ""
+                    }
+                    return ActionExecutionResult(
+                        success = false,
+                        message = "App package not found or not launchable: $targetPackage.$hint",
+                    )
+                }
+            }
+        }
+
+        if (launch == null) {
+            return ActionExecutionResult(
                 success = false,
                 message = "App package not found or not launchable: $targetPackage",
             )
+        }
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (isCancelled()) {
             return ActionExecutionResult(success = false, message = "Cancelled before startActivity")
@@ -1316,9 +1448,9 @@ class AgentAccessibilityService : AccessibilityService() {
         }
         return try {
             startActivity(launch)
-            ActionExecutionResult(success = true, message = "Launched $targetPackage")
+            ActionExecutionResult(success = true, message = "Launched $resolvedPackage")
         } catch (e: Exception) {
-            ActionExecutionResult(success = false, message = "Failed to launch $targetPackage: ${e.message}")
+            ActionExecutionResult(success = false, message = "Failed to launch $resolvedPackage: ${e.message}")
         }
     }
 
@@ -1351,6 +1483,16 @@ class AgentAccessibilityService : AccessibilityService() {
     private fun capStr(s: String, maxChars: Int): String =
         if (s.length <= maxChars) s else s.substring(0, maxChars)
 
+    private fun truncateUtf8Bytes(s: String, maxBytes: Int): String {
+        val bytes = s.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= maxBytes) return s
+        var end = maxBytes
+        while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) {
+            end -= 1
+        }
+        return String(bytes, 0, end, Charsets.UTF_8)
+    }
+
     private fun isPasswordInputType(inputType: Int): Boolean {
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         val cls = inputType and InputType.TYPE_MASK_CLASS
@@ -1362,7 +1504,7 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val MAX_BOUNDS_DRIFT_PX = 12
+        private const val MAX_BOUNDS_DRIFT_PX = 24
         private val LIVE_SENSITIVE_MARKERS = listOf(
             "password",
             "kata sandi",
@@ -1387,5 +1529,23 @@ class AgentAccessibilityService : AccessibilityService() {
         fun current(): AgentAccessibilityService? = instanceRef.get()
 
         fun isConnected(): Boolean = instanceRef.get() != null
+
+        internal fun clampNodeBoundsToWindow(
+            nodeBounds: UiRect,
+            winBounds: UiRect,
+            winKind: UiWindowKind,
+        ): UiRect {
+            if (winKind == UiWindowKind.APPLICATION ||
+                winBounds.right <= winBounds.left ||
+                winBounds.bottom <= winBounds.top
+            ) {
+                return nodeBounds
+            }
+            val clampedLeft = nodeBounds.left.coerceIn(winBounds.left, winBounds.right)
+            val clampedTop = nodeBounds.top.coerceIn(winBounds.top, winBounds.bottom)
+            val clampedRight = nodeBounds.right.coerceIn(clampedLeft, winBounds.right)
+            val clampedBottom = nodeBounds.bottom.coerceIn(clampedTop, winBounds.bottom)
+            return UiRect(clampedLeft, clampedTop, clampedRight, clampedBottom)
+        }
     }
 }

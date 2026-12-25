@@ -749,3 +749,330 @@ fn early_tls_handshake_failure_clears_socket_and_tcp_refused_does_not_increment_
     assert_eq!(snap.http_replies_received, 1);
     assert_eq!(snap.last_error_code, "TCP_CONNECT_ERROR");
 }
+
+#[test]
+fn generate_content_payload_sets_low_thinking_only_for_default_model() {
+    use agentdroid_core::brain::gemini_http::build_generate_content_payload;
+    let base_req = |model: &str| BrainRequest {
+        model: model.to_string(),
+        api_key: "TEST_KEY".to_string(),
+        command: "Cari cuaca Jakarta".to_string(),
+        step_index: 1,
+        max_steps: 20,
+        snapshot_id: 1,
+        active_package: "com.android.launcher".to_string(),
+        display_width: 1080,
+        display_height: 2400,
+        encoded_width: 576,
+        encoded_height: 1280,
+        rotation_degrees: 0,
+        pruned_tree_text: "#1 Button text=\"Cari\"".to_string(),
+        jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        history: Vec::new(),
+        timeout: Duration::from_secs(10),
+    };
+
+    let default_payload = build_generate_content_payload(&base_req(DEFAULT_GEMINI_MODEL));
+    assert_eq!(
+        default_payload.pointer("/generationConfig/thinkingConfig/thinkingLevel"),
+        Some(&json!("LOW")),
+        "default gemini-3.8-flash payload must request LOW thinking"
+    );
+
+    let custom_payload = build_generate_content_payload(&base_req("gemini-2.5-flash"));
+    assert!(
+        custom_payload.pointer("/generationConfig/thinkingConfig").is_none(),
+        "custom model payload must omit thinkingConfig"
+    );
+}
+
+#[test]
+fn parse_type_text_submit_flag_strict() {
+    use agentdroid_core::brain::gemini_http::parse_strict_tool_call;
+    use agentdroid_core::brain::RawToolCall;
+
+    let args_default = json!({ "text": "halo" }).as_object().unwrap().clone();
+    assert_eq!(
+        parse_strict_tool_call("type_text", &args_default).unwrap(),
+        RawToolCall::TypeText {
+            text: "halo".to_string(),
+            node_id: None,
+            submit: false,
+        }
+    );
+
+    let args_true = json!({ "text": "jakarta", "node_id": "#3", "submit": true })
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        parse_strict_tool_call("type_text", &args_true).unwrap(),
+        RawToolCall::TypeText {
+            text: "jakarta".to_string(),
+            node_id: Some("#3".to_string()),
+            submit: true,
+        }
+    );
+
+    let args_bad = json!({ "text": "jakarta", "submit": "yes" })
+        .as_object()
+        .unwrap()
+        .clone();
+    assert!(matches!(
+        parse_strict_tool_call("type_text", &args_bad),
+        Err(BrainError::InvalidToolResponse(_))
+    ));
+}
+
+#[test]
+fn failed_action_report_flushes_immediately_without_skip_unchanged_stall() {
+    struct SeqBrain {
+        calls: Mutex<u32>,
+    }
+    impl BrainProvider for SeqBrain {
+        fn decide(
+            &self,
+            _req: &BrainRequest,
+            _cancel: &CancelSignal,
+            _epoch: u64,
+        ) -> Result<BrainDecision, BrainError> {
+            let mut c = self.calls.lock().unwrap();
+            *c += 1;
+            if *c == 1 {
+                Ok(BrainDecision {
+                    tool_call: agentdroid_core::brain::RawToolCall::OpenApp {
+                        package_name: "com.wrong.pkg".to_string(),
+                    },
+                    call_id: Some("call-1".to_string()),
+                    model_parts: vec![json!({
+                        "functionCall": { "id": "call-1", "name": "open_app", "args": { "package_name": "com.wrong.pkg" } }
+                    })],
+                    thought_signature: None,
+                })
+            } else {
+                Ok(BrainDecision {
+                    tool_call: agentdroid_core::brain::RawToolCall::Done {
+                        summary: "recovered".to_string(),
+                    },
+                    call_id: Some("call-2".to_string()),
+                    model_parts: vec![json!({
+                        "functionCall": { "id": "call-2", "name": "done", "args": { "summary": "recovered" } }
+                    })],
+                    thought_signature: None,
+                })
+            }
+        }
+    }
+
+    let brain = Arc::new(SeqBrain { calls: Mutex::new(0) });
+    let session = SessionCore::with_provider(
+        SessionConfig::default(),
+        "FAKE_FLUSH_KEY".to_string(),
+        brain.clone(),
+    )
+    .unwrap();
+    session.start("Buka aplikasi".to_string()).unwrap();
+
+    let rgba = make_non_black_rgba(320, 480, 42);
+    let nodes = vec![make_node(
+        1,
+        None,
+        "com.launcher",
+        "Home",
+        UiRect { left: 10, top: 80, right: 140, bottom: 160 },
+        true,
+    )];
+    let f1 = frame::ingest_rgba_for_session(
+        session.session_id(),
+        &rgba,
+        320,
+        480,
+        320 * 4,
+        4,
+        FrameMetadata::fullscreen(320, 480),
+    )
+    .unwrap();
+
+    let StepOutcome::ExecuteAction { action_id, .. } = session.step(f1, nodes.clone()).unwrap() else {
+        panic!("expected ExecuteAction");
+    };
+    session
+        .report(
+            action_id,
+            ActionExecutionResult {
+                success: false,
+                message: "package not found".to_string(),
+            },
+        )
+        .unwrap();
+
+    // Identical pixels and UI tree MUST flush immediately (zero SkipUnchanged stalls).
+    let f2 = frame::ingest_rgba_for_session(
+        session.session_id(),
+        &rgba,
+        320,
+        480,
+        320 * 4,
+        4,
+        FrameMetadata::fullscreen(320, 480),
+    )
+    .unwrap();
+    let outcome2 = session.step(f2, nodes).unwrap();
+    assert!(
+        matches!(outcome2, StepOutcome::Done { .. }),
+        "expected immediate flush to Done after failed report, got {outcome2:?}"
+    );
+    assert_eq!(*brain.calls.lock().unwrap(), 2);
+}
+
+#[test]
+fn live_prepare_frame_masks_sensitive_and_blocks_dark_screen() {
+    let session = SessionCore::new(SessionConfig::default(), "FAKE_LIVE_KEY".to_string()).unwrap();
+    session.start("Gemini Live session".to_string()).unwrap();
+
+    // 1. Dark/blank frame -> protected_reason set, zero JPEG bytes, zero tree text.
+    let black = vec![0u8; 320 * 480 * 4];
+    let f_dark = frame::ingest_rgba_for_session(
+        session.session_id(),
+        &black,
+        320,
+        480,
+        320 * 4,
+        4,
+        FrameMetadata::fullscreen(320, 480),
+    )
+    .unwrap();
+    let dark_snap = session
+        .prepare_live_frame(f_dark, vec![], agentdroid_core::tree::UiTreeMeta::default())
+        .unwrap();
+    assert!(dark_snap.protected_reason.is_some());
+    assert!(dark_snap.jpeg_bytes.is_empty());
+    assert!(dark_snap.pruned_tree_text.is_empty());
+
+    // 2. Visible frame with safe button -> encodes JPEG; repeated identical frame -> unchanged=true.
+    let rgba = make_non_black_rgba(320, 480, 64);
+    let nodes = vec![make_node(
+        1,
+        None,
+        "com.android.settings",
+        "Wi-Fi",
+        UiRect { left: 20, top: 100, right: 300, bottom: 180 },
+        true,
+    )];
+    let meta = agentdroid_core::tree::infer_verified_meta_for_test_nodes(&nodes, "dev.agentdroid");
+    let f1 = frame::ingest_rgba_for_session(
+        session.session_id(),
+        &rgba,
+        320,
+        480,
+        320 * 4,
+        4,
+        FrameMetadata::fullscreen(320, 480),
+    )
+    .unwrap();
+    let snap1 = session.prepare_live_frame(f1, nodes.clone(), meta.clone()).unwrap();
+    assert!(snap1.protected_reason.is_none());
+    assert!(!snap1.unchanged);
+    assert!(!snap1.jpeg_bytes.is_empty());
+    assert!(snap1.pruned_tree_text.contains("Wi-Fi"));
+
+    let f2 = frame::ingest_rgba_for_session(
+        session.session_id(),
+        &rgba,
+        320,
+        480,
+        320 * 4,
+        4,
+        FrameMetadata::fullscreen(320, 480),
+    )
+    .unwrap();
+    let snap2 = session.prepare_live_frame(f2, nodes, meta).unwrap();
+    assert!(snap2.protected_reason.is_none());
+    assert!(snap2.unchanged);
+    assert!(snap2.jpeg_bytes.is_empty());
+}
+
+#[test]
+fn live_evaluate_tool_call_enforces_confirmation_and_safety_blocks() {
+    let session = SessionCore::new(SessionConfig::default(), "FAKE_LIVE_KEY".to_string()).unwrap();
+    session.start("Gemini Live session".to_string()).unwrap();
+
+    let rgba = make_non_black_rgba(320, 480, 77);
+    let nodes = vec![
+        make_node(
+            1,
+            None,
+            "com.example.shop",
+            "Bayar Sekarang",
+            UiRect { left: 20, top: 120, right: 300, bottom: 200 },
+            true,
+        ),
+        make_node(
+            2,
+            None,
+            "com.example.shop",
+            "Lihat Detail",
+            UiRect { left: 20, top: 240, right: 300, bottom: 320 },
+            true,
+        ),
+    ];
+    let meta = agentdroid_core::tree::infer_verified_meta_for_test_nodes(&nodes, "dev.agentdroid");
+    let f1 = frame::ingest_rgba_for_session(
+        session.session_id(),
+        &rgba,
+        320,
+        480,
+        320 * 4,
+        4,
+        FrameMetadata::fullscreen(320, 480),
+    )
+    .unwrap();
+    let snap = session.prepare_live_frame(f1, nodes, meta).unwrap();
+    assert!(snap.protected_reason.is_none());
+
+    // Self-package open_app must be blocked fail-closed.
+    let blocked = session.evaluate_live_tool_call(
+        "c-block".to_string(),
+        "open_app".to_string(),
+        json!({ "package_name": "dev.agentdroid" }).to_string(),
+    );
+    assert!(matches!(blocked, Err(AgentError::SafetyBlocked { .. })));
+
+    // Risky payment button ("Bayar Sekarang") MUST require explicit user confirmation.
+    let pay_out = session
+        .evaluate_live_tool_call(
+            "c-pay".to_string(),
+            "tap_node".to_string(),
+            json!({ "node_id": "#1" }).to_string(),
+        )
+        .unwrap();
+    let StepOutcome::NeedsConfirmation { confirmation } = pay_out else {
+        panic!("expected NeedsConfirmation for Bayar Sekarang, got {pay_out:?}");
+    };
+    assert!(matches!(
+        session.resolve(confirmation.confirm_id, false).unwrap(),
+        agentdroid_core::ResolveOutcome::Denied
+    ));
+
+    // Safe button ("Lihat Detail") is allowed -> ExecuteAction, and report returns to Listening.
+    let safe_out = session
+        .evaluate_live_tool_call(
+            "c-safe".to_string(),
+            "tap_node".to_string(),
+            json!({ "node_id": "#2" }).to_string(),
+        )
+        .unwrap();
+    let StepOutcome::ExecuteAction { action_id, .. } = safe_out else {
+        panic!("expected ExecuteAction for Lihat Detail, got {safe_out:?}");
+    };
+    session
+        .report(
+            action_id,
+            ActionExecutionResult {
+                success: true,
+                message: "ok".to_string(),
+            },
+        )
+        .unwrap();
+    assert_eq!(session.state(), agentdroid_core::AgentState::Listening);
+}

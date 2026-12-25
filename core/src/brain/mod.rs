@@ -65,6 +65,7 @@ pub enum AgentAction {
         target_x: Option<i32>,
         target_y: Option<i32>,
         sensitive_target: bool,
+        submit: bool,
     },
     GlobalAction {
         action: GlobalNavAction,
@@ -111,6 +112,7 @@ pub enum RawToolCall {
     TypeText {
         text: String,
         node_id: Option<String>,
+        submit: bool,
     },
     GlobalAction {
         action: GlobalNavAction,

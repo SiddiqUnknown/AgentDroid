@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicLong
 class PostHideCaptureGate<T : PostHideCaptureGate.FrameBuffer>(
     private val captureLock: Any,
     private val driver: CaptureDriver<T>,
-    private val timeoutMs: Long = 260L,
+    private val timeoutMs: Long = 900L,
     private val waitSliceMs: Long = 25L,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {

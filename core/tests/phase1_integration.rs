@@ -466,6 +466,7 @@ fn test_safety_en_id_risk_coordinate_bypass_parent_child_self_hud_and_password()
             tool_call: RawToolCall::TypeText {
                 text: "123456".to_string(),
                 node_id: None,
+                submit: false,
             },
             call_id: None,
             model_parts: vec![json!({"functionCall": {"name": "type_text", "args": {"text": "123456"}}})],

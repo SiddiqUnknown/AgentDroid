@@ -116,7 +116,10 @@ object WindowClassifier {
                 val isNotificationOrLock = titleLow.contains("notification") ||
                     titleLow.contains("lock") ||
                     titleLow.contains("shade")
-                if (isFullScreenSystem && (isNotificationOrLock || w.rootChildCount > 0)) {
+                val isActiveSystemUiOverlay = w.rootPackage.equals("com.android.systemui", ignoreCase = true) &&
+                    w.rootChildCount > 0 &&
+                    (w.isActive || w.isFocused)
+                if (isFullScreenSystem && (isNotificationOrLock || isActiveSystemUiOverlay)) {
                     return result(DiagCode.PROT_SYS_SHADE)
                 }
             }

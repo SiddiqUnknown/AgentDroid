@@ -21,12 +21,21 @@ object KeyStoreVault {
     private const val KEY_CONSENT = "privacy_consent_v1"
     private const val KEY_LAST_PAUSE_DIAG = "last_pause_diag_v1"
     private const val KEY_LAST_END_DIAG = "last_end_diag_v1"
+    private const val KEY_VOICE_TTS_ENABLED = "voice_tts_enabled_v1"
+    private const val KEY_AGENT_MEMORY_BLOB = "enc_agent_memory_v1"
+    private const val KEY_LIVE_THINKING_LEVEL = "live_thinking_level_v1"
+    private const val KEY_LIVE_LEARNING_ENABLED = "live_learning_enabled_v1"
+    private const val KEY_LIVE_GAME_MODE_ENABLED = "live_game_mode_enabled_v1"
     private const val GCM_IV_BYTES = 12
     private const val GCM_TAG_BITS = 128
     const val DEFAULT_MODEL = "gemini-3.8-flash"
     const val DEFAULT_MAX_STEPS = 20
     const val MIN_MAX_STEPS = 1
     const val MAX_MAX_STEPS = 100
+    const val THINKING_MINIMAL = "MINIMAL"
+    const val THINKING_LOW = "LOW"
+    const val THINKING_MEDIUM = "MEDIUM"
+    const val DEFAULT_LIVE_THINKING_LEVEL = THINKING_LOW
 
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -51,24 +60,48 @@ object KeyStoreVault {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun saveApiKey(context: Context, apiKey: String) {
-        val trimmed = apiKey.trim()
-        require(trimmed.isNotEmpty()) { "API key must not be empty" }
+    private fun encryptString(plain: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val iv = cipher.iv
         require(iv.size == GCM_IV_BYTES) { "Unexpected GCM IV length" }
-        val plainBytes = trimmed.toByteArray(StandardCharsets.UTF_8)
-        try {
+        val plainBytes = plain.toByteArray(StandardCharsets.UTF_8)
+        return try {
             val ciphertext = cipher.doFinal(plainBytes)
             val combined = ByteArray(iv.size + ciphertext.size)
             System.arraycopy(iv, 0, combined, 0, iv.size)
             System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
-            val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
-            prefs(context).edit().putString(KEY_API_BLOB, encoded).apply()
+            Base64.encodeToString(combined, Base64.NO_WRAP)
         } finally {
             plainBytes.fill(0)
         }
+    }
+
+    private fun decryptString(encoded: String): String? = try {
+        val combined = Base64.decode(encoded, Base64.NO_WRAP)
+        if (combined.size <= GCM_IV_BYTES) {
+            null
+        } else {
+            val iv = combined.copyOfRange(0, GCM_IV_BYTES)
+            val ciphertext = combined.copyOfRange(GCM_IV_BYTES, combined.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            val plain = cipher.doFinal(ciphertext)
+            try {
+                String(plain, StandardCharsets.UTF_8)
+            } finally {
+                plain.fill(0)
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    fun saveApiKey(context: Context, apiKey: String) {
+        val trimmed = apiKey.trim()
+        require(trimmed.isNotEmpty()) { "API key must not be empty" }
+        val encoded = encryptString(trimmed)
+        prefs(context).edit().putString(KEY_API_BLOB, encoded).apply()
     }
 
     fun hasApiKey(context: Context): Boolean =
@@ -80,24 +113,7 @@ object KeyStoreVault {
      */
     fun loadApiKey(context: Context): String? {
         val encoded = prefs(context).getString(KEY_API_BLOB, null) ?: return null
-        return try {
-            val combined = Base64.decode(encoded, Base64.NO_WRAP)
-            if (combined.size <= GCM_IV_BYTES) {
-                return null
-            }
-            val iv = combined.copyOfRange(0, GCM_IV_BYTES)
-            val ciphertext = combined.copyOfRange(GCM_IV_BYTES, combined.size)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            val plain = cipher.doFinal(ciphertext)
-            try {
-                String(plain, StandardCharsets.UTF_8)
-            } finally {
-                plain.fill(0)
-            }
-        } catch (_: Exception) {
-            null
-        }
+        return decryptString(encoded)
     }
 
     fun clearApiKey(context: Context) {
@@ -142,4 +158,58 @@ object KeyStoreVault {
 
     fun loadLastEndDiag(context: Context): String =
         prefs(context).getString(KEY_LAST_END_DIAG, "None").orEmpty().ifEmpty { "None" }
+
+    fun saveVoiceTtsEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_VOICE_TTS_ENABLED, enabled).apply()
+    }
+
+    fun isVoiceTtsEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_VOICE_TTS_ENABLED, true)
+
+    fun saveEncryptedMemoryJson(context: Context, json: String): Boolean = try {
+        val encoded = encryptString(json)
+        prefs(context).edit().putString(KEY_AGENT_MEMORY_BLOB, encoded).apply()
+        true
+    } catch (_: Exception) {
+        // Fail-closed: never fall back to plaintext SharedPreferences.
+        false
+    }
+
+    fun loadEncryptedMemoryJson(context: Context): String? {
+        val encoded = prefs(context).getString(KEY_AGENT_MEMORY_BLOB, null) ?: return null
+        return decryptString(encoded)
+    }
+
+    fun clearEncryptedMemory(context: Context) {
+        prefs(context).edit().remove(KEY_AGENT_MEMORY_BLOB).apply()
+    }
+
+    fun normalizeLiveThinkingLevel(raw: String?): String = when (raw?.trim()?.uppercase()) {
+        THINKING_MINIMAL -> THINKING_MINIMAL
+        THINKING_LOW -> THINKING_LOW
+        THINKING_MEDIUM -> THINKING_MEDIUM
+        else -> DEFAULT_LIVE_THINKING_LEVEL
+    }
+
+    fun saveLiveThinkingLevel(context: Context, level: String) {
+        val clean = normalizeLiveThinkingLevel(level)
+        prefs(context).edit().putString(KEY_LIVE_THINKING_LEVEL, clean).apply()
+    }
+
+    fun loadLiveThinkingLevel(context: Context): String =
+        normalizeLiveThinkingLevel(prefs(context).getString(KEY_LIVE_THINKING_LEVEL, DEFAULT_LIVE_THINKING_LEVEL))
+
+    fun saveLiveLearningEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_LIVE_LEARNING_ENABLED, enabled).apply()
+    }
+
+    fun isLiveLearningEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_LIVE_LEARNING_ENABLED, true)
+
+    fun saveLiveGameModeEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_LIVE_GAME_MODE_ENABLED, enabled).apply()
+    }
+
+    fun isLiveGameModeEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_LIVE_GAME_MODE_ENABLED, false)
 }

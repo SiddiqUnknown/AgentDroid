@@ -38,6 +38,8 @@ open class MainActivity : Activity() {
 
     private lateinit var commandCard: LinearLayout
     private lateinit var inputCommand: EditText
+    private lateinit var btnVoiceCommand: ImageButton
+    private lateinit var voiceStatusText: TextView
     private lateinit var btnToggleExamples: Button
     private lateinit var examplesContainer: LinearLayout
     private lateinit var chipExample1: Button
@@ -101,6 +103,10 @@ open class MainActivity : Activity() {
     private var pendingCommand: String? = null
     private var pendingModel: String? = null
     private var pendingMaxSteps: Int = KeyStoreVault.DEFAULT_MAX_STEPS
+    private var pendingVoiceMode: Boolean = false
+    private var pendingVoiceStandby: Boolean = false
+    private var pendingLiveMode: Boolean = false
+    private var voiceController: VoiceController? = null
     private var suppressConsentListener: Boolean = false
     private var lastAppliedSnapshotVersion: Long = 0L
 
@@ -157,7 +163,14 @@ open class MainActivity : Activity() {
 
     override fun onPause() {
         SessionService.uiSnapshotListener = null
+        voiceController?.cancelListening()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        voiceController?.destroy()
+        voiceController = null
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -191,6 +204,8 @@ open class MainActivity : Activity() {
 
         commandCard = findViewById(R.id.commandCard)
         inputCommand = findViewById(R.id.inputCommand)
+        btnVoiceCommand = findViewById(R.id.btnVoiceCommand)
+        voiceStatusText = findViewById(R.id.voiceStatusText)
         btnToggleExamples = findViewById(R.id.btnToggleExamples)
         examplesContainer = findViewById(R.id.examplesContainer)
         chipExample1 = findViewById(R.id.chipExample1)
@@ -310,6 +325,7 @@ open class MainActivity : Activity() {
     private fun wireControls() {
         btnOpenSettings.setOnClickListener { openSettings() }
         btnOpenSettingsFromSetup.setOnClickListener { openSettings() }
+        btnVoiceCommand.setOnClickListener { toggleVoiceInput() }
 
         val fillExample = View.OnClickListener { v ->
             val text = (v as Button).text?.toString().orEmpty()
@@ -426,6 +442,9 @@ open class MainActivity : Activity() {
         pendingCommand = null
         pendingModel = null
         pendingMaxSteps = KeyStoreVault.DEFAULT_MAX_STEPS
+        pendingVoiceMode = false
+        pendingVoiceStandby = false
+        pendingLiveMode = false
         pendingStartOverrideForTest = false
         return hadPending
     }
@@ -916,7 +935,94 @@ open class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_POST_NOTIFICATIONS) {
             refreshReadiness()
+        } else if (requestCode == REQ_RECORD_AUDIO) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                toggleVoiceInput()
+            } else {
+                showVoiceStatus(getString(R.string.voice_permission_needed), isError = true)
+            }
         }
+    }
+
+    private fun toggleVoiceInput() {
+        val vc = voiceController
+        if (vc != null && vc.isListening) {
+            vc.stopListening()
+            return
+        }
+        if (!VoiceController.hasRecordAudioPermission(this)) {
+            showVoiceStatus(getString(R.string.voice_permission_needed), isError = false)
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+            return
+        }
+        if (!VoiceController.isSpeechRecognitionAvailable(this)) {
+            showVoiceStatus(getString(R.string.voice_unavailable), isError = true)
+            return
+        }
+        if (SessionService.isRunning()) {
+            moveTaskToBack(true)
+            return
+        }
+        if (inputCommand.text.isNullOrBlank()) {
+            beginStartFlow(voiceMode = true, voiceStandby = true, liveMode = true)
+            return
+        }
+        startVoiceListening()
+    }
+
+    private fun startVoiceListening() {
+        val vc = voiceController ?: VoiceController(this).also { voiceController = it }
+        showVoiceStatus(getString(R.string.voice_listening), isError = false)
+        vc.startListening(
+            onStateChanged = { listening ->
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    btnVoiceCommand.setBackgroundResource(
+                        if (listening) R.drawable.bg_btn_danger else R.drawable.bg_btn_primary,
+                    )
+                }
+            },
+            onPartialText = { partial ->
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    inputCommand.setText(partial)
+                    inputCommand.setSelection(partial.length)
+                }
+            },
+            onFinalText = { finalText ->
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    btnVoiceCommand.setBackgroundResource(R.drawable.bg_btn_primary)
+                    if (VoiceCommandParser.isStopCommand(finalText)) {
+                        voiceStatusText.visibility = View.GONE
+                        requestStop()
+                        return@runOnUiThread
+                    }
+                    inputCommand.setText(finalText)
+                    inputCommand.setSelection(finalText.length)
+                    voiceStatusText.visibility = View.GONE
+                    refreshReadiness()
+                    if (currentReadinessState?.startBlocker == null) {
+                        beginStartFlow(voiceMode = true)
+                    }
+                }
+            },
+            onError = { msg ->
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    btnVoiceCommand.setBackgroundResource(R.drawable.bg_btn_primary)
+                    showVoiceStatus(msg, isError = true)
+                }
+            },
+        )
+    }
+
+    private fun showVoiceStatus(message: String, isError: Boolean) {
+        voiceStatusText.text = message
+        voiceStatusText.setTextColor(
+            getColor(if (isError) R.color.status_warn_text else R.color.status_info_text),
+        )
+        voiceStatusText.visibility = View.VISIBLE
     }
 
     internal fun requestStop() {
@@ -936,10 +1042,11 @@ open class MainActivity : Activity() {
         applySessionSnapshot(currentUiSnapshot())
     }
 
-    private fun beginStartFlow() {
+    private fun beginStartFlow(voiceMode: Boolean = false, voiceStandby: Boolean = false, liveMode: Boolean = false) {
         refreshReadiness()
         val state = currentReadinessState ?: return
-        if (state.startBlocker != null) {
+        val allowEmpty = (voiceStandby || liveMode) && state.startBlocker == StartBlocker.EMPTY_COMMAND
+        if (state.startBlocker != null && !allowEmpty) {
             when (state.startBlocker) {
                 StartBlocker.ACCESSIBILITY, StartBlocker.ACCESSIBILITY_FLAGS -> {
                     scrollToSetupSection(rowAccessibility)
@@ -979,6 +1086,9 @@ open class MainActivity : Activity() {
         pendingCommand = command
         pendingModel = model
         pendingMaxSteps = maxSteps
+        pendingVoiceMode = voiceMode
+        pendingVoiceStandby = voiceStandby
+        pendingLiveMode = liveMode
         applySessionSnapshot(currentUiSnapshot())
 
         // Android 14+: request full default-display capture (avoid single-app partial share).
@@ -1012,10 +1122,16 @@ open class MainActivity : Activity() {
             val command = pendingCommand
             val model = pendingModel
             val maxSteps = pendingMaxSteps
+            val voiceMode = pendingVoiceMode
+            val voiceStandby = pendingVoiceStandby
+            val liveMode = pendingLiveMode
             pendingCommand = null
             pendingModel = null
             pendingMaxSteps = KeyStoreVault.DEFAULT_MAX_STEPS
-            if (resultCode != RESULT_OK || data == null || command.isNullOrEmpty() || attemptId <= 0L) {
+            pendingVoiceMode = false
+            pendingVoiceStandby = false
+            pendingLiveMode = false
+            if (resultCode != RESULT_OK || data == null || (!voiceStandby && !liveMode && command.isNullOrEmpty()) || attemptId <= 0L) {
                 if (attemptId > 0L) {
                     SessionService.cancelPendingStartAttempt(attemptId)
                 }
@@ -1041,9 +1157,12 @@ open class MainActivity : Activity() {
                 putExtra(SessionService.EXTRA_START_ATTEMPT_ID, attemptId)
                 putExtra(SessionService.EXTRA_RESULT_CODE, resultCode)
                 putExtra(SessionService.EXTRA_PROJECTION_DATA, data)
-                putExtra(SessionService.EXTRA_COMMAND, command)
+                putExtra(SessionService.EXTRA_COMMAND, command.orEmpty())
                 putExtra(SessionService.EXTRA_MODEL, model)
                 putExtra(SessionService.EXTRA_MAX_STEPS, maxSteps)
+                putExtra(SessionService.EXTRA_VOICE_MODE, voiceMode)
+                putExtra(SessionService.EXTRA_VOICE_STANDBY, voiceStandby)
+                putExtra(SessionService.EXTRA_LIVE_MODE, liveMode)
             }
             pendingBackgroundAttemptId = attemptId
             try {
@@ -1100,6 +1219,7 @@ open class MainActivity : Activity() {
     companion object {
         private const val REQ_MEDIA_PROJECTION = 1001
         private const val REQ_POST_NOTIFICATIONS = 1002
+        private const val REQ_RECORD_AUDIO = 1003
         internal const val KEY_DRAFT_COMMAND = "draft_command_non_secret"
         internal const val KEY_SETUP_EXPANDED_OVERRIDE = "setup_expanded_override"
         internal const val KEY_EXAMPLES_EXPANDED = "examples_expanded"

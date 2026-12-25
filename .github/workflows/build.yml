@@ -1,4 +1,4 @@
-name: Build AgentDroid Phase 1
+name: Build AgentDroid
 
 on:
   push:

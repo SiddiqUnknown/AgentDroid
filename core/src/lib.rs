@@ -12,8 +12,8 @@ use brain::gemini_http::{GeminiHttpBrain, DEFAULT_GEMINI_MODEL};
 pub use brain::{AgentAction, ApiTestResult, GlobalNavAction, ScrollDirection};
 pub use safety::{ActionTargetBinding, ConfirmationRequest};
 pub use session::{
-    ActionExecutionResult, AgentError, AgentState, ResolveOutcome, SessionConfig, SessionCore,
-    SessionDiagnosticsSnapshot, StepFrameStatus, StepOutcome,
+    ActionExecutionResult, AgentError, AgentState, LiveFrameSnapshot, ResolveOutcome,
+    SessionConfig, SessionCore, SessionDiagnosticsSnapshot, StepFrameStatus, StepOutcome,
 };
 pub use tree::{RawUiNode, UiRect, UiTreeMeta, UiWindowKind};
 
@@ -121,6 +121,25 @@ impl Session {
         result: ActionExecutionResult,
     ) -> Result<AgentState, AgentError> {
         self.core.report(action_id, result)
+    }
+
+    pub fn prepare_live_frame(
+        &self,
+        frame_id: u64,
+        nodes: Vec<RawUiNode>,
+        meta: UiTreeMeta,
+    ) -> Result<LiveFrameSnapshot, AgentError> {
+        self.core.prepare_live_frame(frame_id, nodes, meta)
+    }
+
+    pub fn evaluate_live_tool_call(
+        &self,
+        call_id: String,
+        tool_name: String,
+        args_json: String,
+    ) -> Result<StepOutcome, AgentError> {
+        self.core
+            .evaluate_live_tool_call(call_id, tool_name, args_json)
     }
 
     pub fn stop(&self) -> AgentState {

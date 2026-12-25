@@ -969,6 +969,7 @@ fn r1_p1_6_scroll_trajectory_and_typetext_strict_editable() {
         target_x: Some(100),
         target_y: Some(330),
         sensitive_target: false,
+        submit: false,
     };
     assert!(matches!(
         evaluate_action(&type_non_edit, &snap),
@@ -982,6 +983,7 @@ fn r1_p1_6_scroll_trajectory_and_typetext_strict_editable() {
         target_x: None,
         target_y: None,
         sensitive_target: false,
+        submit: false,
     };
     assert!(matches!(
         evaluate_action(&type_no_focus, &snap),

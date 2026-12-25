@@ -52,18 +52,23 @@ open class SessionService : Service() {
         override val generation: Long,
         override val attemptId: Long,
         override val consentEpochAtStart: Long,
-        val sessionId: Long,
-        val session: Session,
+        @Volatile var sessionId: Long,
+        @Volatile var session: Session,
         val hud: Hud,
         val screenCapture: ScreenCapture,
         val worker: ExecutorService,
         val timer: ScheduledExecutorService,
+        val model: String,
+        val maxSteps: Int,
+        @Volatile var voiceMode: Boolean,
+        val voiceController: VoiceController?,
+        @Volatile var liveController: GeminiLiveController? = null,
     ) : SessionLifecycleStore.SessionHandle {
         val stopped = AtomicBoolean(false)
         private val pendingStopDiagRef = AtomicReference<LocalDiagnostic?>(null)
         // Volatile RAM-only Done summary from provider; never logged, persisted, or shown on HUD.
         private val pendingDoneSummaryRef = AtomicReference<String?>(null)
-        val startedAtElapsedMs: Long = SystemClock.elapsedRealtime()
+        @Volatile var startedAtElapsedMs: Long = SystemClock.elapsedRealtime()
         lateinit var coordinator: SessionLoopCoordinator
 
         fun isStopped(): Boolean = stopped.get()
@@ -96,8 +101,18 @@ open class SessionService : Service() {
             } catch (_: Exception) {
             }
             screenCapture.markStopping()
+            liveController?.stop()
             hud.hideConfirmation()
             hud.dismiss()
+            if (voiceController != null) {
+                val spokenNotice = endDiag?.code?.let(::spokenNoticeForTerminalDiag)
+                val doneSummary = if (endDiag?.code == DiagCode.DONE) pendingDoneSummary() else null
+                when {
+                    spokenNotice != null -> voiceController.speakThenDestroy(spokenNotice)
+                    !doneSummary.isNullOrBlank() -> voiceController.speakThenDestroy(doneSummary)
+                    else -> voiceController.destroy()
+                }
+            }
             worker.shutdownNow()
             timer.shutdownNow()
 
@@ -181,8 +196,11 @@ open class SessionService : Service() {
                 val model = intent.getStringExtra(EXTRA_MODEL)?.trim().orEmpty()
                     .ifEmpty { KeyStoreVault.loadModel(this) }
                 val maxSteps = intent.getIntExtra(EXTRA_MAX_STEPS, KeyStoreVault.loadMaxSteps(this))
+                val voiceMode = intent.getBooleanExtra(EXTRA_VOICE_MODE, false)
+                val voiceStandby = intent.getBooleanExtra(EXTRA_VOICE_STANDBY, false)
+                val liveMode = intent.getBooleanExtra(EXTRA_LIVE_MODE, false)
 
-                if (resultCode != Activity.RESULT_OK || projectionData == null || command.isEmpty()) {
+                if (resultCode != Activity.RESULT_OK || projectionData == null || (!voiceStandby && !liveMode && command.isEmpty())) {
                     failStarting(
                         claim.sessionGen,
                         DiagCode.START_FAILED,
@@ -203,11 +221,21 @@ open class SessionService : Service() {
 
                 // Android 14 STRICT requirement: call startForeground(MEDIA_PROJECTION) BEFORE getMediaProjection().
                 try {
-                    val notif = buildNotification("Starting session...")
+                    val notif = buildNotification(if (liveMode) "Menghubungkan Gemini Live..." else "Starting session...")
+                    val fgsType = if (
+                        liveMode &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                        VoiceController.hasRecordAudioPermission(this)
+                    ) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    } else {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    }
                     startForeground(
                         NOTIFICATION_ID,
                         notif,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                        fgsType,
                     )
                     isForegroundOnMain = true
                 } catch (_: Exception) {
@@ -224,6 +252,9 @@ open class SessionService : Service() {
                     command = command,
                     model = model,
                     maxSteps = maxSteps,
+                    voiceMode = voiceMode,
+                    voiceStandby = voiceStandby,
+                    liveMode = liveMode,
                     startId = startId,
                 )
                 return START_NOT_STICKY
@@ -247,6 +278,9 @@ open class SessionService : Service() {
         command: String,
         model: String,
         maxSteps: Int,
+        voiceMode: Boolean,
+        voiceStandby: Boolean = false,
+        liveMode: Boolean = false,
         startId: Int,
     ) {
         if (!lifecycle.isStartingCurrent(sessionGen)) {
@@ -313,7 +347,7 @@ open class SessionService : Service() {
                 config = SessionConfig(
                     model = model,
                     maxSteps = maxSteps.toUInt(),
-                    stepTimeoutMs = 25_000uL,
+                    stepTimeoutMs = 40_000uL,
                     appPackage = packageName,
                     consentGranted = true,
                     confirmTtlMs = CONFIRM_TTL_MS.toULong(),
@@ -330,20 +364,38 @@ open class SessionService : Service() {
             return
         }
 
-        try {
-            rustSession.start(command)
-        } catch (_: Exception) {
+        if (liveMode) {
             try {
-                rustSession.stop()
-                rustSession.close()
+                rustSession.start("Gemini Live voice session")
             } catch (_: Exception) {
+                try {
+                    rustSession.stop()
+                    rustSession.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    projection.stop()
+                } catch (_: Exception) {
+                }
+                failStarting(sessionGen, DiagCode.START_FAILED, "Failed to start Live session.", startId)
+                return
             }
+        } else if (!voiceStandby) {
             try {
-                projection.stop()
+                rustSession.start(command)
             } catch (_: Exception) {
+                try {
+                    rustSession.stop()
+                    rustSession.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    projection.stop()
+                } catch (_: Exception) {
+                }
+                failStarting(sessionGen, DiagCode.START_FAILED, "Failed to start session.", startId)
+                return
             }
-            failStarting(sessionGen, DiagCode.START_FAILED, "Failed to start session.", startId)
-            return
         }
 
         val controllerHolder = AtomicReference<SessionController?>(null)
@@ -362,7 +414,14 @@ open class SessionService : Service() {
             },
             onConfirmationDecision = { confirmId, approved ->
                 controllerHolder.get()?.let { c ->
-                    if (isCurrent(c)) c.coordinator.onConfirmationDecision(confirmId, approved)
+                    if (isCurrent(c)) {
+                        val live = c.liveController
+                        if (live != null) {
+                            live.onConfirmationDecision(confirmId, approved)
+                        } else {
+                            c.coordinator.onConfirmationDecision(confirmId, approved)
+                        }
+                    }
                 }
             },
             onBoundsChanged = { rect ->
@@ -371,6 +430,18 @@ open class SessionService : Service() {
                     try {
                         c.session.setHudBounds(rect)
                     } catch (_: Exception) {
+                    }
+                }
+            },
+            onMicRequested = {
+                controllerHolder.get()?.let { c ->
+                    if (isCurrent(c)) {
+                        val live = c.liveController
+                        if (live != null) {
+                            live.toggleMute()
+                        } else {
+                            onHudMicPressed(c)
+                        }
                     }
                 }
             },
@@ -438,6 +509,14 @@ open class SessionService : Service() {
             0L
         }
 
+        val canUseVoice = VoiceController.hasRecordAudioPermission(this) &&
+            VoiceController.isSpeechRecognitionAvailable(this)
+        val vc = if (!liveMode && (voiceStandby || voiceMode || (canUseVoice && KeyStoreVault.isVoiceTtsEnabled(this)))) {
+            VoiceController(this)
+        } else {
+            null
+        }
+
         val controller = SessionController(
             generation = sessionGen,
             attemptId = attemptId,
@@ -448,8 +527,30 @@ open class SessionService : Service() {
             screenCapture = capture,
             worker = exec,
             timer = timer,
+            model = model,
+            maxSteps = maxSteps,
+            voiceMode = voiceMode,
+            voiceController = vc,
         )
         controller.coordinator = buildCoordinator(controller)
+        if (liveMode) {
+            val liveModel = GeminiLiveProtocol.resolveLiveModel(model)
+            controller.liveController = GeminiLiveController(
+                context = this,
+                apiKey = apiKey,
+                model = liveModel,
+                session = rustSession,
+                hud = overlay,
+                screenCapture = capture,
+                isStillCurrent = { isCurrent(controller) },
+                onUpdateNotification = { text -> updateNotification(controller, text) },
+                onFatalError = { code, _ ->
+                    if (isCurrent(controller)) {
+                        stopController(controller, LocalDiagnostic(DiagPhase.STOP, code))
+                    }
+                },
+            )
+        }
         controllerHolder.set(controller)
 
         val attached = lifecycle.attachActiveHandle(
@@ -466,8 +567,158 @@ open class SessionService : Service() {
         recordPauseDiag(this, "None$sidSuffix")
         recordEndDiag(this, "Running$sidSuffix")
         dispatchSnapshot(attached.snapshotToNotify)
-        updateNotification(controller, "Listening · Tap Stop or Volume key to abort")
-        controller.coordinator.startInitialLoop(delayMs = 300L)
+        if (liveMode) {
+            updateNotification(controller, "Live · Menghubungkan...")
+            controller.liveController?.start()
+        } else if (voiceStandby) {
+            updateNotification(controller, "Siaga suara · Ketuk Mic di HUD atau Stop")
+            controller.coordinator.enterVoiceStandbyImmediate()
+            mainHandler.postDelayed(
+                {
+                    if (isCurrent(controller) && controller.voiceController?.isListening != true) {
+                        onHudMicPressed(controller)
+                    }
+                },
+                450L,
+            )
+        } else {
+            updateNotification(controller, "Listening · Tap Stop or Volume key to abort")
+            if (controller.voiceMode) {
+                controller.voiceController?.speak("Siap.")
+            }
+            controller.coordinator.startInitialLoop(delayMs = 300L)
+        }
+    }
+
+    private fun canShowHudMic(controller: SessionController): Boolean =
+        controller.voiceController != null &&
+            VoiceController.hasRecordAudioPermission(this) &&
+            VoiceController.isSpeechRecognitionAvailable(this)
+
+    private fun onHudMicPressed(controller: SessionController) {
+        val vc = controller.voiceController ?: return
+        if (vc.isListening) {
+            vc.stopListening()
+            return
+        }
+        if (!VoiceController.hasRecordAudioPermission(this)) {
+            controller.hud.updateStatus("Izin mikrofon diperlukan", showMic = false)
+            return
+        }
+        controller.coordinator.onVoiceCommandRequested()
+        controller.hud.updateStatus("Mendengarkan...", showMic = true, micListening = true)
+        vc.startListening(
+            onStateChanged = { listening ->
+                if (isCurrent(controller)) {
+                    controller.hud.updateStatus(
+                        status = if (listening) "Mendengarkan..." else "Memproses suara...",
+                        showMic = true,
+                        micListening = listening,
+                    )
+                }
+            },
+            onPartialText = { _ ->
+                // Never log or persist partial transcripts; keep concise status indicator.
+                if (isCurrent(controller)) {
+                    controller.hud.updateStatus("Mendengarkan...", showMic = true, micListening = true)
+                }
+            },
+            onFinalText = { spokenText ->
+                if (isCurrent(controller)) {
+                    handleNewVoiceCommandOnActiveSession(controller, spokenText)
+                }
+            },
+            onError = { msg ->
+                if (isCurrent(controller)) {
+                    controller.coordinator.onVoiceCommandCancelled(msg)
+                    controller.hud.updateStatus(msg, showMic = canShowHudMic(controller), micListening = false)
+                }
+            },
+        )
+    }
+
+    private fun handleNewVoiceCommandOnActiveSession(controller: SessionController, spokenText: String) {
+        if (!isCurrent(controller)) return
+        if (!KeyStoreVault.isConsentGranted(this)) {
+            stopController(controller, LocalDiagnostic(DiagPhase.STOP, DiagCode.CONSENT_REVOKED))
+            return
+        }
+        if (VoiceCommandParser.isStopCommand(spokenText)) {
+            stopController(controller, LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_HUD))
+            return
+        }
+        controller.worker.execute {
+            if (!isCurrent(controller)) return@execute
+            val apiKey = if (SessionFactory.IS_OFFLINE_TEST_VARIANT) {
+                ""
+            } else {
+                val loaded = KeyStoreVault.loadApiKey(this)
+                if (loaded.isNullOrBlank()) {
+                    stopController(controller, LocalDiagnostic(DiagPhase.STOP, DiagCode.START_FAILED))
+                    return@execute
+                }
+                loaded
+            }
+            val oldSession = controller.session
+            val newSession = try {
+                SessionFactory.createSession(
+                    config = SessionConfig(
+                        model = controller.model,
+                        maxSteps = controller.maxSteps.toUInt(),
+                        stepTimeoutMs = 40_000uL,
+                        appPackage = packageName,
+                        consentGranted = true,
+                        confirmTtlMs = CONFIRM_TTL_MS.toULong(),
+                        maxSessionDurationMs = MAX_SESSION_DURATION_MS.toULong(),
+                    ),
+                    apiKey = apiKey,
+                )
+            } catch (_: Exception) {
+                controller.coordinator.onVoiceCommandCancelled("Gagal memulai perintah baru")
+                return@execute
+            }
+            try {
+                newSession.start(spokenText.trim())
+            } catch (_: Exception) {
+                try {
+                    newSession.stop()
+                    newSession.close()
+                } catch (_: Exception) {
+                }
+                controller.coordinator.onVoiceCommandCancelled("Gagal memulai perintah baru")
+                return@execute
+            }
+            if (!isCurrent(controller)) {
+                try {
+                    newSession.stop()
+                    newSession.close()
+                } catch (_: Exception) {
+                }
+                return@execute
+            }
+            controller.session = newSession
+            controller.startedAtElapsedMs = SystemClock.elapsedRealtime()
+            controller.sessionId = try {
+                newSession.sessionId().toLong()
+            } catch (_: Exception) {
+                0L
+            }
+            controller.voiceMode = true
+            try {
+                oldSession.stop()
+                oldSession.close()
+            } catch (_: Exception) {
+            }
+            try {
+                newSession.setHudBounds(controller.hud.refreshBoundsSync())
+            } catch (_: Exception) {
+            }
+            val sidSuffix = if (controller.sessionId > 0L) " (sid=${controller.sessionId})" else ""
+            recordPauseDiag(this, "None$sidSuffix")
+            recordEndDiag(this, "Running$sidSuffix")
+            controller.voiceController?.speak("Siap.")
+            controller.coordinator.resetForNewVoiceCommand(initialDelayMs = 250L)
+        }
     }
 
     private fun buildCoordinator(controller: SessionController): SessionLoopCoordinator {
@@ -600,11 +851,34 @@ open class SessionService : Service() {
                     showActionButton: Boolean,
                     actionButtonLabel: String,
                 ) {
+                    val showMic = !showActionButton && canShowHudMic(controller)
                     controller.hud.updateStatus(
                         status = status,
                         showResume = showActionButton,
                         resumeButtonLabel = actionButtonLabel,
+                        showMic = showMic,
+                        micListening = controller.voiceController?.isListening == true,
                     )
+                }
+
+                override fun keepAliveOnDone(): Boolean =
+                    (controller.voiceMode || KeyStoreVault.isVoiceTtsEnabled(this@SessionService)) &&
+                        canShowHudMic(controller)
+
+                override fun onVoiceStandbyEntered(summary: String) {
+                    controller.hud.updateStatus(
+                        status = getString(R.string.voice_standby_hint),
+                        showResume = false,
+                        showMic = true,
+                        micListening = false,
+                    )
+                    controller.voiceController?.speak(summary)
+                }
+
+                override fun onVoiceEventSpeak(text: String) {
+                    if (controller.voiceMode || KeyStoreVault.isVoiceTtsEnabled(this@SessionService)) {
+                        controller.voiceController?.speak(text)
+                    }
                 }
 
                 override fun updateNotification(text: String) {
@@ -650,6 +924,7 @@ open class SessionService : Service() {
             confirmTtlMs = CONFIRM_TTL_MS,
             visibilityRecoveryTimeoutMs = VISIBILITY_RECOVERY_TIMEOUT_MS,
             maxEmptyFrameRetries = MAX_EMPTY_FRAME_RETRIES,
+            voiceStandbyTimeoutMs = VOICE_STANDBY_TIMEOUT_MS,
         )
     }
 
@@ -891,8 +1166,8 @@ open class SessionService : Service() {
         )
 
         // Log ONLY status and frame generation (never screen content or UI text).
-        controller.hud.updateStatus("Thinking (gen ${captured.frameGeneration})...")
-        updateNotification(controller, "Thinking · gen=${captured.frameGeneration}")
+        controller.hud.updateStatus("Berpikir (langkah ${captured.frameGeneration})...", showMic = canShowHudMic(controller))
+        updateNotification(controller, "Berpikir · gen=${captured.frameGeneration}")
 
         val outcome = try {
             controller.session.step(captured.frameId.toULong(), capturedTree.nodes, correlatedMeta)
@@ -1111,8 +1386,9 @@ open class SessionService : Service() {
                     message = "Dispatch guard rejected action",
                 )
             } else {
-                controller.hud.updateStatus("Acting...")
-                updateNotification(controller, "Acting...")
+                val hudLabel = describeActionForHud(action, target)
+                controller.hud.updateStatus(hudLabel, showMic = canShowHudMic(controller))
+                updateNotification(controller, hudLabel)
                 a11y.executeAction(
                     action = action,
                     target = target,
@@ -1190,6 +1466,45 @@ open class SessionService : Service() {
                 SessionLoopCoordinator.StepResult.RetryableStepError("STEP:DISP_GUARD · Safety blocked action", 500L)
             is AgentException.InvalidToolResponse ->
                 SessionLoopCoordinator.StepResult.RetryableStepError("STEP:TOOL_RESP_ERR · Model returned invalid action", 400L)
+            is AgentException.ApiException -> {
+                val status = e.status.toInt()
+                if (status in setOf(429, 500, 502, 503, 504)) {
+                    val diag = LocalDiagnostic(DiagPhase.STEP, mappedCode, telemetry = telemetry)
+                    val hudLabel = when (status) {
+                        429 -> "Batas API (429) · Ulangi"
+                        503 -> "Server sibuk (503) · Ulangi"
+                        else -> "Server error ($status) · Ulangi"
+                    }
+                    val spokenRetry = if (status == 429) {
+                        "Batas kuota API tercapai, mencoba lagi."
+                    } else {
+                        "Server Gemini sedang sibuk, mencoba lagi."
+                    }
+                    val spokenExhausted = if (status == 429) {
+                        "Kuota API habis. Ganti model ke gemini-3.1-flash-lite atau pakai mode Live."
+                    } else {
+                        "Server Gemini masih sibuk. Ketuk coba lagi di layar atau hentikan."
+                    }
+                    return SessionLoopCoordinator.StepResult.TransientProviderRetry(
+                        diagnostic = diag,
+                        hudLabel = hudLabel,
+                        spokenRetryNotice = spokenRetry,
+                        spokenExhaustedNotice = spokenExhausted,
+                    )
+                }
+                val diag = LocalDiagnostic(DiagPhase.STOP, mappedCode, telemetry = telemetry)
+                controller.setPendingStopDiag(diag)
+                SessionLoopCoordinator.StepResult.FatalError(diag.formatNotification(), diag)
+            }
+            is AgentException.NetworkException -> {
+                val diag = LocalDiagnostic(DiagPhase.STEP, mappedCode, telemetry = telemetry)
+                SessionLoopCoordinator.StepResult.TransientProviderRetry(
+                    diagnostic = diag,
+                    hudLabel = "Jaringan bermasalah · Ulangi",
+                    spokenRetryNotice = "Koneksi jaringan bermasalah, mencoba lagi.",
+                    spokenExhaustedNotice = "Koneksi jaringan gagal. Ketuk coba lagi di layar atau hentikan.",
+                )
+            }
             else -> {
                 val diag = LocalDiagnostic(DiagPhase.STOP, mappedCode, telemetry = telemetry)
                 controller.setPendingStopDiag(diag)
@@ -1403,6 +1718,9 @@ open class SessionService : Service() {
         const val EXTRA_COMMAND = "command"
         const val EXTRA_MODEL = "model"
         const val EXTRA_MAX_STEPS = "max_steps"
+        const val EXTRA_VOICE_MODE = "voice_mode"
+        const val EXTRA_VOICE_STANDBY = "voice_standby"
+        const val EXTRA_LIVE_MODE = "live_mode"
         const val EXTRA_STOP_CODE = "stop_code"
         const val EXTRA_START_ATTEMPT_ID = "start_attempt_id"
 
@@ -1410,8 +1728,35 @@ open class SessionService : Service() {
         private const val NOTIFICATION_ID = 4101
         private const val CONFIRM_TTL_MS = 30_000L
         private const val VISIBILITY_RECOVERY_TIMEOUT_MS = 10_000L
-        private const val MAX_SESSION_DURATION_MS = 180_000L
+        private const val MAX_SESSION_DURATION_MS = 600_000L
+        private const val VOICE_STANDBY_TIMEOUT_MS = 600_000L
         private const val MAX_EMPTY_FRAME_RETRIES = 20
+
+        internal fun describeActionForHud(action: AgentAction, target: ActionTargetBinding): String = when (action) {
+            is AgentAction.OpenApp -> "Membuka ${shortAppLabel(action.packageName)}..."
+            is AgentAction.TapNode -> {
+                val safeLabel = if (!target.requireEditable) target.label.trim().take(18) else ""
+                if (safeLabel.isNotEmpty()) "Mengetuk $safeLabel..." else "Mengetuk elemen..."
+            }
+            is AgentAction.Tap -> "Mengetuk layar..."
+            is AgentAction.LongPress -> "Menahan tekan..."
+            is AgentAction.TypeText -> "Mengetik teks..."
+            is AgentAction.Scroll -> "Menggulir layar..."
+            is AgentAction.Swipe -> "Menggeser layar..."
+            is AgentAction.GlobalAction -> when (action.action) {
+                dev.agentdroid.uniffi.GlobalNavAction.BACK -> "Tombol Kembali..."
+                dev.agentdroid.uniffi.GlobalNavAction.HOME -> "Ke Beranda..."
+                dev.agentdroid.uniffi.GlobalNavAction.RECENTS -> "Aplikasi Terbaru..."
+                dev.agentdroid.uniffi.GlobalNavAction.NOTIFICATIONS -> "Panel Notifikasi..."
+            }
+            is AgentAction.Wait -> "Menunggu layar..."
+            is AgentAction.Done -> "Selesai"
+        }
+
+        private fun shortAppLabel(packageName: String): String {
+            val raw = packageName.trim().substringAfterLast('.').ifEmpty { "aplikasi" }
+            return raw.replaceFirstChar { it.uppercaseChar() }.take(18)
+        }
 
         internal val lifecycle = SessionLifecycleStore()
         private val activeServiceRef = AtomicReference<SessionService?>(null)
@@ -1506,6 +1851,19 @@ open class SessionService : Service() {
 
         fun requestEmergencyStop(reason: String = "Emergency stop triggered") {
             requestEmergencyStop(LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_APP))
+        }
+
+        private fun spokenNoticeForTerminalDiag(code: DiagCode): String? = when (code) {
+            DiagCode.API_HTTP_400_KEY -> "Kunci API tidak valid."
+            DiagCode.API_HTTP_401, DiagCode.API_HTTP_403 -> "Akses kunci API ditolak."
+            DiagCode.API_HTTP_404 -> "Model Gemini tidak ditemukan."
+            DiagCode.API_HTTP_429 -> "Batas kuota API tercapai."
+            DiagCode.API_HTTP_503, DiagCode.API_HTTP_5XX -> "Server Gemini sedang tidak tersedia."
+            DiagCode.NET_DNS, DiagCode.NET_TCP, DiagCode.NET_TLS, DiagCode.NET_ERR -> "Koneksi jaringan terputus."
+            DiagCode.BUDGET_STEPS -> "Batas langkah tercapai."
+            DiagCode.BUDGET_DURATION -> "Batas waktu sesi tercapai."
+            DiagCode.A11Y_DISCONNECTED -> "Layanan aksesibilitas terputus."
+            else -> null
         }
 
         private fun recordPauseDiag(context: Context, line: String) {

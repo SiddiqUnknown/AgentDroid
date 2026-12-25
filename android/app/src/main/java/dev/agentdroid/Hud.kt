@@ -16,6 +16,7 @@ import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.agentdroid.uniffi.ConfirmationRequest
@@ -25,6 +26,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 
 data class HudCaptureHandoff(
     val verified: Boolean,
@@ -37,15 +39,18 @@ class Hud(
     private val onResumeRequested: () -> Unit,
     private val onConfirmationDecision: (confirmId: String, approved: Boolean) -> Unit,
     private val onBoundsChanged: (UiRect?) -> Unit,
+    private val onMicRequested: (() -> Unit)? = null,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
     private var rootView: View? = null
     private var pillView: LinearLayout? = null
+    private var statusDot: ImageView? = null
     private var statusText: TextView? = null
     private var stopBtn: Button? = null
     private var resumeBtn: Button? = null
+    private var micBtn: Button? = null
     private var confirmCard: LinearLayout? = null
     private var confirmHeader: View? = null
     private var confirmDetailsScroll: MaxHeightScrollView? = null
@@ -55,6 +60,8 @@ class Hud(
     private var confirmBtn: Button? = null
     private var cancelBtn: Button? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var pillUserX: Int = 0
+    private var pillUserY: Int = 0
 
     @Volatile
     private var dismissed = false
@@ -94,9 +101,11 @@ class Hud(
             view.filterTouchesWhenObscured = true
 
             val pView = view.findViewById<LinearLayout>(R.id.hudPill)
+            val sDot = view.findViewById<ImageView>(R.id.hudStatusDot)
             val sText = view.findViewById<TextView>(R.id.hudStatusText)
             val sBtn = view.findViewById<Button>(R.id.hudStopBtn)
             val rBtn = view.findViewById<Button>(R.id.hudResumeBtn)
+            val mBtn = view.findViewById<Button>(R.id.hudMicBtn)
             val cCard = view.findViewById<LinearLayout>(R.id.hudConfirmCard)
             val cHead = view.findViewById<View>(R.id.hudConfirmHeader)
             val cScroll = view.findViewById<MaxHeightScrollView>(R.id.hudConfirmDetailsScroll)
@@ -107,10 +116,66 @@ class Hud(
             val xBtn = view.findViewById<Button>(R.id.hudCancelBtn)
 
             val secureTouchGuard = View.OnTouchListener { _, event -> isTouchObscured(event) }
-            listOf<View>(view, pView, sBtn, rBtn, cCard, cScroll, cBtn, xBtn).forEach { target ->
+            listOf<View>(view, sBtn, rBtn, mBtn, cCard, cScroll, cBtn, xBtn).forEach { target ->
                 target.filterTouchesWhenObscured = true
                 target.setOnTouchListener(secureTouchGuard)
             }
+            pView.filterTouchesWhenObscured = true
+            sText.filterTouchesWhenObscured = true
+
+            val density = context.resources.displayMetrics.density
+            val dragSlopPx = (8f * density).toInt()
+            var downRawX = 0f
+            var downRawY = 0f
+            var downParamX = 0
+            var downParamY = 0
+            var dragging = false
+            val dragListener = View.OnTouchListener { _, event ->
+                if (isTouchObscured(event)) return@OnTouchListener true
+                if (activeConfirmId != null) return@OnTouchListener false
+                val lp = layoutParams ?: return@OnTouchListener false
+                val rView = rootView ?: return@OnTouchListener false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        downParamX = lp.x
+                        downParamY = lp.y
+                        dragging = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - downRawX).toInt()
+                        val dy = (downRawY - event.rawY).toInt()
+                        if (!dragging && (abs(dx) > dragSlopPx || abs(dy) > dragSlopPx)) {
+                            dragging = true
+                        }
+                        if (dragging) {
+                            val (safeW, safeH, topInset, bottomInset) = readSafeViewportInsets()
+                            val edgePad = (8f * density).toInt()
+                            val halfMaxX = ((safeW - rView.width) / 2 - edgePad).coerceAtLeast(0)
+                            val maxY = (safeH - rView.height - topInset - edgePad).coerceAtLeast(bottomInset + edgePad)
+                            lp.x = (downParamX + dx).coerceIn(-halfMaxX, halfMaxX)
+                            lp.y = (downParamY + dy).coerceIn(bottomInset + edgePad, maxY)
+                            pillUserX = lp.x
+                            pillUserY = lp.y
+                            try {
+                                windowManager.updateViewLayout(rView, lp)
+                            } catch (_: Exception) {
+                            }
+                            updateBoundsLocked()
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        dragging = false
+                        true
+                    }
+                    else -> false
+                }
+            }
+            pView.setOnTouchListener(dragListener)
+            sText.setOnTouchListener(dragListener)
 
             sText.text = initialStatus
             sBtn.setOnClickListener {
@@ -119,6 +184,9 @@ class Hud(
             rBtn.setOnClickListener {
                 rBtn.visibility = View.GONE
                 onResumeRequested()
+            }
+            mBtn.setOnClickListener {
+                onMicRequested?.invoke()
             }
             cBtn.setOnClickListener {
                 val cid = activeConfirmId ?: return@setOnClickListener
@@ -135,6 +203,11 @@ class Hud(
                 onConfirmationDecision(cid, false)
             }
 
+            val (_, _, _, bottomInset) = readSafeViewportInsets()
+            val defaultBottomOffset = bottomInset + (72f * density).toInt()
+            pillUserX = 0
+            pillUserY = defaultBottomOffset
+
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -143,9 +216,9 @@ class Hud(
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT,
             ).apply {
-                gravity = Gravity.TOP or Gravity.END
-                x = 16
-                y = 64
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                x = pillUserX
+                y = pillUserY
             }
 
             view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -161,9 +234,11 @@ class Hud(
 
             rootView = view
             pillView = pView
+            statusDot = sDot
             statusText = sText
             stopBtn = sBtn
             resumeBtn = rBtn
+            micBtn = mBtn
             confirmCard = cCard
             confirmHeader = cHead
             confirmDetailsScroll = cScroll
@@ -183,6 +258,8 @@ class Hud(
         status: String,
         showResume: Boolean = false,
         resumeButtonLabel: String = "Resume",
+        showMic: Boolean = false,
+        micListening: Boolean = false,
     ) {
         runOnMain {
             if (dismissed) return@runOnMain
@@ -194,6 +271,22 @@ class Hud(
             }
             resumeBtn?.text = localizedLabel
             resumeBtn?.visibility = if (showResume) View.VISIBLE else View.GONE
+            // Keep at most 2 buttons side-by-side in the pill row so narrow 320dp + 2.0x font never crushes.
+            val displayMic = !showResume && showMic
+            micBtn?.text = context.getString(
+                if (micListening) R.string.hud_action_mic_stop else R.string.hud_action_mic,
+            )
+            micBtn?.setBackgroundResource(
+                if (micListening) R.drawable.bg_hud_btn_mic_active else R.drawable.bg_hud_btn_mic,
+            )
+            micBtn?.setTextColor(
+                context.getColor(if (micListening) R.color.status_info_text else R.color.text_primary),
+            )
+            micBtn?.visibility = if (displayMic) View.VISIBLE else View.GONE
+            val warnState = showResume || (displayMic && !micListening)
+            statusDot?.setImageResource(
+                if (warnState) R.drawable.ic_status_dot_warn else R.drawable.ic_status_dot_live,
+            )
             updateBoundsLocked()
         }
     }
@@ -255,7 +348,9 @@ class Hud(
             activeConfirmId = request.confirmId
             root.visibility = View.VISIBLE
             statusText?.text = context.getString(R.string.hud_waiting_confirm)
+            statusDot?.setImageResource(R.drawable.ic_status_dot_warn)
             resumeBtn?.visibility = View.GONE
+            micBtn?.visibility = View.GONE
             confirmSummary?.text = request.summary
             confirmReason?.text = RiskCategoryLocalizer.formatForHud(request.riskCategory, request.reason)
             card.visibility = View.VISIBLE
@@ -281,6 +376,8 @@ class Hud(
                 bottomMarginPx = bottomMarginPx,
             )
 
+            lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            lp.x = 0
             lp.y = safeTopOffset
             try {
                 windowManager.updateViewLayout(root, lp)
@@ -396,7 +493,14 @@ class Hud(
         return verifyOk && verified.get()
     }
 
-    private fun readSafeViewport(): Triple<Int, Int, Int> {
+    private data class SafeViewportInsets(
+        val safeWidth: Int,
+        val safeHeight: Int,
+        val topInset: Int,
+        val bottomInset: Int,
+    )
+
+    private fun readSafeViewportInsets(): SafeViewportInsets {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val metrics = windowManager.currentWindowMetrics
             val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
@@ -406,18 +510,43 @@ class Hud(
             val bottom = maxOf(insets.bottom, ime.bottom)
             val safeW = (metrics.bounds.width() - insets.left - insets.right).coerceAtLeast(1)
             val safeH = (metrics.bounds.height() - insets.top - bottom).coerceAtLeast(1)
-            Triple(safeW, safeH, insets.top)
+            SafeViewportInsets(safeW, safeH, insets.top, bottom)
         } else {
             val dm = context.resources.displayMetrics
             val fallbackTop = (24f * dm.density).toInt()
-            Triple(dm.widthPixels.coerceAtLeast(1), (dm.heightPixels - fallbackTop).coerceAtLeast(1), fallbackTop)
+            val fallbackBottom = (48f * dm.density).toInt()
+            SafeViewportInsets(
+                dm.widthPixels.coerceAtLeast(1),
+                (dm.heightPixels - fallbackTop).coerceAtLeast(1),
+                fallbackTop,
+                fallbackBottom,
+            )
         }
+    }
+
+    private fun readSafeViewport(): Triple<Int, Int, Int> {
+        val v = readSafeViewportInsets()
+        return Triple(v.safeWidth, v.safeHeight, v.topInset)
     }
 
     fun hideConfirmation() {
         runOnMain {
             activeConfirmId = null
             confirmCard?.visibility = View.GONE
+            val root = rootView
+            val pill = pillView
+            val lp = layoutParams
+            if (root != null && lp != null && root.isAttachedToWindow) {
+                val pillW = context.resources.getDimensionPixelSize(R.dimen.hud_pill_width)
+                pill?.layoutParams = pill?.layoutParams?.apply { width = pillW }
+                lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                lp.x = pillUserX
+                lp.y = pillUserY
+                try {
+                    windowManager.updateViewLayout(root, lp)
+                } catch (_: Exception) {
+                }
+            }
             rootView?.post { updateBoundsLocked() }
         }
     }
@@ -490,7 +619,7 @@ class Hud(
             return HudCaptureHandoff(verified = false, commitTimestampNs = 0L)
         }
         val awaited = try {
-            frameLatch.await(300L, TimeUnit.MILLISECONDS)
+            frameLatch.await(600L, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             false
@@ -517,9 +646,11 @@ class Hud(
             }
             rootView = null
             pillView = null
+            statusDot = null
             statusText = null
             stopBtn = null
             resumeBtn = null
+            micBtn = null
             confirmCard = null
             confirmHeader = null
             confirmDetailsScroll = null

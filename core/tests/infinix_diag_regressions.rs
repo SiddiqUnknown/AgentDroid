@@ -547,6 +547,7 @@ fn infinix_diag_all_safety_pause_branches_and_frame_status_emit_allowlisted_step
             target_x: None,
             target_y: None,
             sensitive_target: true,
+            submit: false,
         },
         "STEP:SENSITIVE_INPUT",
     );
@@ -557,6 +558,7 @@ fn infinix_diag_all_safety_pause_branches_and_frame_status_emit_allowlisted_step
             target_x: None,
             target_y: None,
             sensitive_target: false,
+            submit: false,
         },
         "STEP:SENSITIVE_TEXT",
     );
@@ -567,6 +569,7 @@ fn infinix_diag_all_safety_pause_branches_and_frame_status_emit_allowlisted_step
             target_x: None,
             target_y: None,
             sensitive_target: false,
+            submit: false,
         },
         "STEP:SENSITIVE_INPUT",
     );

@@ -824,13 +824,16 @@ pub fn build_generate_content_payload(req: &BrainRequest) -> Value {
         }
     }
 
-    json!({
+    let mut payload = json!({
         "systemInstruction": {
             "parts": [{
                 "text": "You are AgentDroid, a careful Android UI automation assistant. \
                          Always return EXACTLY ONE function call from the declared tools. \
                          Never invent undeclared tools, never emit multiple tool calls in one turn, \
                          never attempt to interact with AgentDroid's own overlay/HUD, and never ask for or type passwords, PINs, or OTPs. \
+                         Prefer `tap_node` when a matching #id exists in the UI tree. \
+                         Since the soft keyboard is masked, set `submit: true` on `type_text` when you want to press Enter/Search immediately. \
+                         If `open_app` fails, use a suggested package name from the tool response or go Home/search. \
                          Call `done` as soon as the user's goal is achieved or clearly blocked."
             }]
         },
@@ -843,7 +846,15 @@ pub fn build_generate_content_payload(req: &BrainRequest) -> Value {
                 "mode": "ANY"
             }
         }
-    })
+    });
+    if req.model.trim() == DEFAULT_GEMINI_MODEL {
+        payload["generationConfig"] = json!({
+            "thinkingConfig": {
+                "thinkingLevel": "LOW"
+            }
+        });
+    }
+    payload
 }
 
 /// Exact 10 typed Phase 1 tools. `resolve` is intentionally NEVER declared.
@@ -921,7 +932,8 @@ pub fn tool_declarations() -> Vec<Value> {
                 "type": "OBJECT",
                 "properties": {
                     "text": { "type": "STRING" },
-                    "node_id": { "type": "STRING" }
+                    "node_id": { "type": "STRING" },
+                    "submit": { "type": "BOOLEAN", "description": "If true, press IME Enter/Search immediately after setting text." }
                 },
                 "required": ["text"]
             }
@@ -1277,7 +1289,7 @@ pub fn parse_strict_tool_call(
             })
         }
         "type_text" => {
-            reject_unknown_args(name, args, &["text", "node_id"])?;
+            reject_unknown_args(name, args, &["text", "node_id", "submit"])?;
             let text = parse_string_field(args, "text", MAX_TYPE_TEXT_BYTES)?;
             if text.is_empty() {
                 return Err(BrainError::InvalidToolResponse(
@@ -1285,7 +1297,16 @@ pub fn parse_strict_tool_call(
                 ));
             }
             let node_id = parse_opt_node_id(args, "type_text")?;
-            Ok(RawToolCall::TypeText { text, node_id })
+            let submit = match args.get("submit") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(BrainError::InvalidToolResponse(
+                        "type_text `submit` must be a boolean".to_string(),
+                    ));
+                }
+            };
+            Ok(RawToolCall::TypeText { text, node_id, submit })
         }
         "global_action" => {
             reject_unknown_args(name, args, &["action"])?;

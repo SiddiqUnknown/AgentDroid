@@ -10,7 +10,7 @@ use crate::tree::{
 };
 
 pub const DEFAULT_CONFIRM_TTL_MS: u64 = 30_000;
-const MAX_TARGET_BOUNDS_DRIFT_PX: i32 = 12;
+const MAX_TARGET_BOUNDS_DRIFT_PX: i32 = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ConfirmationRequest {
@@ -974,6 +974,7 @@ pub fn evaluate_action_with_geometry(
             target_x,
             target_y,
             sensitive_target,
+            ..
         } => {
             if *sensitive_target {
                 return SafetyDecision::PauseForManualInput {

@@ -26,9 +26,12 @@ class SessionLoopCoordinator(
     private val confirmTtlMs: Long = 30_000L,
     private val visibilityRecoveryTimeoutMs: Long = 10_000L,
     private val maxEmptyFrameRetries: Int = 20,
-    private val maxFocusTransitionRetries: Int = 6,
-    private val focusTransitionRetryDelayMs: Long = 250L,
-    private val maxFocusTransitionWindowMs: Long = 2_500L,
+    private val maxFocusTransitionRetries: Int = 10,
+    private val focusTransitionRetryDelayMs: Long = 300L,
+    private val maxFocusTransitionWindowMs: Long = 4_500L,
+    private val voiceStandbyTimeoutMs: Long = 600_000L,
+    private val maxTransientProviderRetries: Int = 4,
+    private val transientRetryDelaysMs: List<Long> = listOf(1_500L, 3_000L, 5_000L, 8_000L),
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     enum class PauseOrigin {
@@ -36,6 +39,7 @@ class SessionLoopCoordinator(
         LOCAL_HUD_RETRY,
         LOCAL_OBSERVATION_PAUSED,
         RUST_CORE_PAUSED,
+        VOICE_STANDBY,
     }
 
     enum class CoreState {
@@ -77,6 +81,12 @@ class SessionLoopCoordinator(
         ) : StepResult()
         object Stopped : StepResult()
         data class RetryableStepError(val message: String, val delayMs: Long) : StepResult()
+        data class TransientProviderRetry(
+            val diagnostic: LocalDiagnostic,
+            val hudLabel: String,
+            val spokenRetryNotice: String,
+            val spokenExhaustedNotice: String,
+        ) : StepResult()
         data class FatalError(
             val message: String,
             val diagnostic: LocalDiagnostic? = null,
@@ -126,6 +136,9 @@ class SessionLoopCoordinator(
         fun onSessionDoneSummary(summary: String) = Unit
         fun recordPauseDiagnostic(diagnostic: LocalDiagnostic) = Unit
         fun recordEndDiagnostic(diagnostic: LocalDiagnostic) = Unit
+        fun keepAliveOnDone(): Boolean = false
+        fun onVoiceStandbyEntered(summary: String) = Unit
+        fun onVoiceEventSpeak(text: String) = Unit
     }
 
     private val stopped = AtomicBoolean(false)
@@ -136,6 +149,13 @@ class SessionLoopCoordinator(
     private val confirmTimer = AtomicReference<Cancellable?>(null)
     private val visibilityTimer = AtomicReference<Cancellable?>(null)
     private val stepDelayTimer = AtomicReference<Cancellable?>(null)
+    private val voiceStandbyTimer = AtomicReference<Cancellable?>(null)
+
+    @Volatile
+    private var voiceListeningActive: Boolean = false
+
+    @Volatile
+    private var pauseOriginBeforeVoice: PauseOrigin = PauseOrigin.NONE
 
     // Worker-owned state (only mutated on the serialized worker or during terminal stop).
     @Volatile
@@ -167,6 +187,7 @@ class SessionLoopCoordinator(
     private var emptyFrameRetries: Int = 0
     private var focusRetryCount: Int = 0
     private var focusRetryWindowStartMs: Long = -1L
+    private var transientProviderRetries: Int = 0
 
     fun isStopped(): Boolean = stopped.get()
 
@@ -299,6 +320,7 @@ class SessionLoopCoordinator(
                 PauseOrigin.LOCAL_OBSERVATION_PAUSED,
                 -> {
                     pauseOrigin = PauseOrigin.NONE
+                    transientProviderRetries = 0
                     resetFocusRetryBudget()
                     port.updateHud("Listening", showActionButton = false)
                     port.updateNotification("Listening · Retrying observation")
@@ -311,6 +333,7 @@ class SessionLoopCoordinator(
                     if (stopped.get()) return@submitWorker
                     if (ok) {
                         pauseOrigin = PauseOrigin.NONE
+                        transientProviderRetries = 0
                         resetFocusRetryBudget()
                         port.updateHud("Listening", showActionButton = false)
                         port.updateNotification("Listening · Resumed")
@@ -324,8 +347,93 @@ class SessionLoopCoordinator(
                         )
                     }
                 }
-                PauseOrigin.NONE -> Unit
+                PauseOrigin.NONE,
+                PauseOrigin.VOICE_STANDBY,
+                -> Unit
             }
+        }
+    }
+
+    fun onVoiceCommandRequested() {
+        if (stopped.get()) return
+        port.submitWorker {
+            if (stopped.get()) return@submitWorker
+            cancelStepDelayTimerAndClearSlot()
+            cancelVoiceStandbyTimer()
+            if (!voiceListeningActive) {
+                pauseOriginBeforeVoice = pauseOrigin
+                voiceListeningActive = true
+            }
+            if (waitingForConfirm) {
+                waitingForConfirm = false
+                workerConfirmId = null
+                activeConfirmGeomSeq = -1L
+                activeConfirmId.set(null)
+                cancelConfirmTimer()
+                port.hideConfirmationCard()
+            }
+        }
+    }
+
+    fun onVoiceCommandCancelled(message: String) {
+        if (stopped.get()) return
+        port.submitWorker {
+            if (stopped.get()) return@submitWorker
+            voiceListeningActive = false
+            val restore = pauseOriginBeforeVoice
+            pauseOriginBeforeVoice = PauseOrigin.NONE
+            if (restore == PauseOrigin.VOICE_STANDBY || pauseOrigin == PauseOrigin.VOICE_STANDBY) {
+                pauseOrigin = PauseOrigin.VOICE_STANDBY
+                port.updateHud(message, showActionButton = false)
+                scheduleVoiceStandbyTimeoutOnWorker()
+            } else if (restore == PauseOrigin.NONE) {
+                port.updateHud(message, showActionButton = false)
+                scheduleNextStepOnWorker(600L)
+            } else {
+                port.updateHud(message, showActionButton = true, actionButtonLabel = if (restore == PauseOrigin.RUST_CORE_PAUSED) "Resume" else "Retry")
+            }
+        }
+    }
+
+    fun enterVoiceStandbyImmediate() {
+        if (stopped.get()) return
+        port.submitWorker {
+            if (stopped.get()) return@submitWorker
+            cancelStepDelayTimerAndClearSlot()
+            emptyFrameRetries = 0
+            transientProviderRetries = 0
+            resetFocusRetryBudget()
+            pauseOrigin = PauseOrigin.VOICE_STANDBY
+            port.updateHud("Siap · Ketuk Mic untuk bicara", showActionButton = false)
+            port.updateNotification("Siaga suara · Ketuk Mic di HUD atau Stop")
+            port.emitStatus("Siaga suara · Ketuk Mic di HUD")
+            port.onSessionPhaseChanged(SessionUiPhase.PAUSED, "Siaga suara · Ketuk Mic di HUD")
+            scheduleVoiceStandbyTimeoutOnWorker()
+        }
+    }
+
+    fun resetForNewVoiceCommand(initialDelayMs: Long = 250L) {
+        if (stopped.get()) return
+        port.submitWorker {
+            if (stopped.get()) return@submitWorker
+            cancelStepDelayTimerAndClearSlot()
+            cancelVoiceStandbyTimer()
+            cancelConfirmTimer()
+            voiceListeningActive = false
+            pauseOriginBeforeVoice = PauseOrigin.NONE
+            pauseOrigin = PauseOrigin.NONE
+            waitingForConfirm = false
+            waitingForVisibility = false
+            workerConfirmId = null
+            activeConfirmGeomSeq = -1L
+            activeConfirmId.set(null)
+            emptyFrameRetries = 0
+            transientProviderRetries = 0
+            resetFocusRetryBudget()
+            port.hideConfirmationCard()
+            port.updateHud("Mendengarkan...", showActionButton = false)
+            port.onSessionPhaseChanged(SessionUiPhase.ACTIVE, "Aktif · Menjalankan perintah suara")
+            scheduleNextStepOnWorker(initialDelayMs)
         }
     }
 
@@ -340,6 +448,7 @@ class SessionLoopCoordinator(
         waitingForVisibility = false
         pauseOrigin = PauseOrigin.NONE
         resetFocusRetryBudget()
+        transientProviderRetries = 0
         if (endDiag != null) {
             lastEndDiagnostic = endDiag
             port.recordEndDiagnostic(endDiag)
@@ -360,6 +469,7 @@ class SessionLoopCoordinator(
 
     private fun pauseLocallyOnWorker(origin: PauseOrigin, diag: LocalDiagnostic) {
         emptyFrameRetries = 0
+        transientProviderRetries = 0
         resetFocusRetryBudget()
         pauseOrigin = origin
         lastPauseDiagnostic = diag
@@ -423,6 +533,7 @@ class SessionLoopCoordinator(
 
     private fun scheduleNextStepOnWorker(delayMs: Long) {
         if (stopped.get() ||
+            voiceListeningActive ||
             pauseOrigin != PauseOrigin.NONE ||
             waitingForConfirm ||
             waitingForVisibility
@@ -469,6 +580,7 @@ class SessionLoopCoordinator(
 
     private fun runOneStepOnWorker() {
         if (stopped.get() ||
+            voiceListeningActive ||
             pauseOrigin != PauseOrigin.NONE ||
             waitingForConfirm ||
             waitingForVisibility
@@ -515,6 +627,7 @@ class SessionLoopCoordinator(
         when (result) {
             is StepResult.ReadyToExecute -> {
                 emptyFrameRetries = 0
+                transientProviderRetries = 0
                 resetFocusRetryBudget()
                 val exec = port.executeAndReportAction(
                     result.actionId,
@@ -537,6 +650,7 @@ class SessionLoopCoordinator(
             }
             is StepResult.SkipUnchanged -> {
                 emptyFrameRetries = 0
+                transientProviderRetries = 0
                 resetFocusRetryBudget()
                 port.updateHud("Listening", showActionButton = false)
                 scheduleNextStepOnWorker(350L)
@@ -623,6 +737,7 @@ class SessionLoopCoordinator(
                 port.updateNotification(confirmMsg)
                 port.emitStatus(confirmMsg)
                 port.onSessionPhaseChanged(SessionUiPhase.WAITING_CONFIRM, "Menunggu konfirmasi tindakan berisiko")
+                port.onVoiceEventSpeak("Perlu konfirmasi: ${result.summary}")
             }
             is StepResult.PausedByCore -> {
                 emptyFrameRetries = 0
@@ -640,15 +755,29 @@ class SessionLoopCoordinator(
                 val summary = diag.formatSummaryLine()
                 port.emitStatus(summary)
                 port.onSessionPhaseChanged(SessionUiPhase.PAUSED, summary)
+                port.onVoiceEventSpeak("Agen dijeda.")
             }
             is StepResult.Done -> {
                 emptyFrameRetries = 0
+                transientProviderRetries = 0
                 resetFocusRetryBudget()
                 // Store Done summary strictly via volatile callback (never logged or persisted).
                 port.onSessionDoneSummary(result.summary)
-                val diag = result.diagnostic ?: LocalDiagnostic(DiagPhase.STOP, DiagCode.DONE)
-                port.emitStatus(diag.formatSummaryLine())
-                terminateOnWorker(diag.formatNotification(), diag)
+                if (port.keepAliveOnDone()) {
+                    pauseOrigin = PauseOrigin.VOICE_STANDBY
+                    cancelStepDelayTimerAndClearSlot()
+                    port.updateHud("Selesai · Ketuk Mic untuk lanjut", showActionButton = false)
+                    port.updateNotification("Selesai · Siaga suara (ketuk Mic atau Stop)")
+                    port.emitStatus("Selesai · Siaga perintah suara")
+                    port.onSessionPhaseChanged(SessionUiPhase.PAUSED, "Selesai · Siaga perintah suara")
+                    port.onVoiceStandbyEntered(result.summary)
+                    scheduleVoiceStandbyTimeoutOnWorker()
+                } else {
+                    val diag = result.diagnostic ?: LocalDiagnostic(DiagPhase.STOP, DiagCode.DONE)
+                    port.emitStatus(diag.formatSummaryLine())
+                    port.onVoiceEventSpeak(result.summary)
+                    terminateOnWorker(diag.formatNotification(), diag)
+                }
             }
             is StepResult.Stopped -> {
                 terminateOnWorker("Stopped")
@@ -659,6 +788,27 @@ class SessionLoopCoordinator(
                 port.updateHud("Listening", showActionButton = false)
                 port.emitStatus(result.message)
                 scheduleNextStepOnWorker(result.delayMs)
+            }
+            is StepResult.TransientProviderRetry -> {
+                emptyFrameRetries = 0
+                resetFocusRetryBudget()
+                transientProviderRetries += 1
+                if (transientProviderRetries <= maxTransientProviderRetries) {
+                    val delayMs = transientRetryDelaysMs.getOrElse(transientProviderRetries - 1) {
+                        transientRetryDelaysMs.lastOrNull() ?: 5_000L
+                    }
+                    val statusText = "${result.hudLabel} ($transientProviderRetries/$maxTransientProviderRetries)"
+                    port.updateHud(statusText, showActionButton = false)
+                    port.updateNotification("${result.diagnostic.formatCompact()} · Coba lagi ($transientProviderRetries/$maxTransientProviderRetries)")
+                    port.emitStatus(statusText)
+                    if (transientProviderRetries == 1) {
+                        port.onVoiceEventSpeak(result.spokenRetryNotice)
+                    }
+                    scheduleNextStepOnWorker(delayMs)
+                } else {
+                    pauseLocallyOnWorker(PauseOrigin.LOCAL_OBSERVATION_PAUSED, result.diagnostic)
+                    port.onVoiceEventSpeak(result.spokenExhaustedNotice)
+                }
             }
             is StepResult.FatalError -> {
                 resetFocusRetryBudget()
@@ -706,9 +856,29 @@ class SessionLoopCoordinator(
         activeScheduleToken.set(0L)
     }
 
+    private fun scheduleVoiceStandbyTimeoutOnWorker() {
+        cancelVoiceStandbyTimer()
+        val handle = port.scheduleTimer(voiceStandbyTimeoutMs) {
+            if (!stopped.get()) {
+                port.submitWorker {
+                    if (!stopped.get() && pauseOrigin == PauseOrigin.VOICE_STANDBY && !voiceListeningActive) {
+                        val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.DONE)
+                        terminateOnWorker(diag.formatNotification(), diag)
+                    }
+                }
+            }
+        }
+        voiceStandbyTimer.set(handle)
+    }
+
+    private fun cancelVoiceStandbyTimer() {
+        voiceStandbyTimer.getAndSet(null)?.cancel()
+    }
+
     private fun cancelAllTimers() {
         cancelConfirmTimer()
         cancelVisibilityTimer()
+        cancelVoiceStandbyTimer()
         stepDelayTimer.getAndSet(null)?.cancel()
     }
 }
