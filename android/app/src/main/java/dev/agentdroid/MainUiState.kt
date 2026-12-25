@@ -60,6 +60,7 @@ data class SessionUiSnapshot(
     // Volatile RAM-only provider Done summary; never persisted, logged, or placed on HUD.
     val transientDoneSummary: String? = null,
     val version: Long = 0L,
+    val activeAttemptId: Long = 0L,
 ) {
     val isActiveSession: Boolean
         get() = phase != SessionUiPhase.IDLE

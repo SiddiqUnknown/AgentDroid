@@ -11,7 +11,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import dev.agentdroid.uniffi.ActionExecutionResult
 import dev.agentdroid.uniffi.ActionTargetBinding
@@ -32,7 +34,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
-class SessionService : Service() {
+open class SessionService : Service() {
+
+    // Main-thread-owned Android service lifecycle state (never mutated off the main thread).
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var destroyedOnMain: Boolean = false
+    private var isForegroundOnMain: Boolean = false
+    private var latestReceivedStartId: Int = 0
+    private var latestAcceptedGenOnMain: Long = 0L
 
     /**
      * Per-session isolated controller with monotonic generation. Fast Stop -> Start creates a new
@@ -122,6 +131,7 @@ class SessionService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestReceivedStartId = startId
         when (intent?.action) {
             ACTION_STOP -> {
                 val rawCode = intent.getStringExtra(EXTRA_STOP_CODE).orEmpty()
@@ -135,7 +145,12 @@ class SessionService : Service() {
                         preferPendingDiag = false,
                     )
                 }
-                applyTransition(res, callStopService = true, startId = startId)
+                applyTransition(
+                    res,
+                    callStopService = true,
+                    expectedGen = res.sessionGen.takeIf { it > 0L },
+                    requestedStartId = startId,
+                )
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -144,14 +159,13 @@ class SessionService : Service() {
                     attemptId = attemptId,
                     consentGrantedNow = KeyStoreVault.isConsentGranted(this),
                 )
-                // Reject cancelled, late, duplicate, or redelivered start intents BEFORE
-                // startForeground, getMediaProjection, or touching any session/data.
+                // Reject un-dispatched, cancelled, late, duplicate, or redelivered start intents
+                // BEFORE startForeground, getMediaProjection, or touching any session/data.
                 if (!claim.accepted) {
-                    if (!lifecycle.isActiveOrStarting()) {
-                        stopSelf(startId)
-                    }
+                    scheduleServiceCleanupOnMain(expectedGen = null, requestedStartId = startId)
                     return START_NOT_STICKY
                 }
+                latestAcceptedGenOnMain = claim.sessionGen
                 dispatchSnapshot(claim.snapshotToNotify)
 
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -193,6 +207,7 @@ class SessionService : Service() {
                         notif,
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
                     )
+                    isForegroundOnMain = true
                 } catch (_: Exception) {
                     failStarting(claim.sessionGen, DiagCode.START_FAILED, "startForeground failed.", startId)
                     return START_NOT_STICKY
@@ -212,9 +227,7 @@ class SessionService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
-                if (!lifecycle.isActiveOrStarting()) {
-                    stopSelf(startId)
-                }
+                scheduleServiceCleanupOnMain(expectedGen = null, requestedStartId = startId)
                 return START_NOT_STICKY
             }
         }
@@ -235,7 +248,7 @@ class SessionService : Service() {
         startId: Int,
     ) {
         if (!lifecycle.isStartingCurrent(sessionGen)) {
-            stopServiceCleanly(startId)
+            scheduleServiceCleanupOnMain(expectedGen = sessionGen, requestedStartId = startId)
             return
         }
 
@@ -276,7 +289,7 @@ class SessionService : Service() {
         }
 
         if (!lifecycle.isStartingCurrent(sessionGen)) {
-            stopServiceCleanly(startId)
+            scheduleServiceCleanupOnMain(expectedGen = sessionGen, requestedStartId = startId)
             return
         }
 
@@ -436,7 +449,7 @@ class SessionService : Service() {
         )
         if (!attached.accepted) {
             controller.stopAndTeardown()
-            stopServiceCleanly(startId)
+            scheduleServiceCleanupOnMain(expectedGen = sessionGen, requestedStartId = startId)
             return
         }
 
@@ -629,7 +642,12 @@ class SessionService : Service() {
             endDiag = diag,
             statusText = "${diag.formatCompact()} · $fallbackMessage",
         )
-        applyTransition(res, callStopService = true, startId = startId)
+        applyTransition(
+            res,
+            callStopService = res.accepted,
+            expectedGen = sessionGen,
+            requestedStartId = startId,
+        )
     }
 
     private fun mapFrameStatus(status: StepFrameStatus): DiagFrameStatus = when (status) {
@@ -1112,7 +1130,8 @@ class SessionService : Service() {
     private fun applyTransition(
         result: SessionLifecycleStore.TransitionResult,
         callStopService: Boolean = false,
-        startId: Int? = null,
+        expectedGen: Long? = null,
+        requestedStartId: Int? = null,
     ) {
         result.endDiagToRecord?.let { recordEndDiag(this, it.formatSummaryLine()) }
         result.handleToTeardown?.let { handle ->
@@ -1122,22 +1141,36 @@ class SessionService : Service() {
             handle.stopAndTeardown(result.endDiagToRecord)
         }
         dispatchSnapshot(result.snapshotToNotify)
-        if (callStopService && !lifecycle.isActiveOrStarting()) {
-            stopServiceCleanly(startId)
+        if (callStopService) {
+            val genGuard = expectedGen ?: result.sessionGen.takeIf { it > 0L }
+            scheduleServiceCleanupOnMain(expectedGen = genGuard, requestedStartId = requestedStartId)
         }
+    }
+
+    internal fun terminateHandleOnService(
+        handle: SessionLifecycleStore.SessionHandle,
+        endDiag: LocalDiagnostic,
+    ) {
+        val res = lifecycle.terminateHandle(
+            handle = handle,
+            endDiag = endDiag,
+            doneSummary = handle.pendingDoneSummary(),
+            consentGrantedNow = KeyStoreVault.isConsentGranted(this),
+        )
+        applyTransition(res, callStopService = res.accepted, expectedGen = handle.generation)
+    }
+
+    internal fun markMainStartForTest(sessionGen: Long, startId: Int, inForeground: Boolean = true) {
+        latestAcceptedGenOnMain = sessionGen
+        latestReceivedStartId = startId
+        isForegroundOnMain = inForeground
     }
 
     private fun stopController(
         controller: SessionController,
         endDiag: LocalDiagnostic,
     ) {
-        val res = lifecycle.terminateHandle(
-            handle = controller,
-            endDiag = endDiag,
-            doneSummary = controller.pendingDoneSummary(),
-            consentGrantedNow = KeyStoreVault.isConsentGranted(this),
-        )
-        applyTransition(res, callStopService = res.accepted)
+        terminateHandleOnService(controller, endDiag)
     }
 
     fun stopActiveSession(endDiag: LocalDiagnostic) {
@@ -1150,20 +1183,56 @@ class SessionService : Service() {
                 preferPendingDiag = false,
             )
         }
-        applyTransition(res, callStopService = true)
+        applyTransition(
+            res,
+            callStopService = true,
+            expectedGen = res.sessionGen.takeIf { it > 0L },
+        )
     }
 
     fun stopActiveSession(reason: String) {
         stopActiveSession(LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_APP))
     }
 
-    private fun stopServiceCleanly(startId: Int? = null) {
-        try {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } catch (_: Exception) {
+    /**
+     * Serializes `stopForeground` and `stopSelfResult` strictly on the main thread and re-checks
+     * instance ownership, session generation, active state, and `startId` right before execution
+     * so a delayed worker cleanup can never tear down a newer session start.
+     */
+    private fun scheduleServiceCleanupOnMain(expectedGen: Long?, requestedStartId: Int?) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            performServiceCleanupOnMain(expectedGen, requestedStartId)
+        } else {
+            mainHandler.post {
+                performServiceCleanupOnMain(expectedGen, requestedStartId)
+            }
         }
-        if (startId != null) {
-            stopSelf(startId)
+    }
+
+    private fun performServiceCleanupOnMain(expectedGen: Long?, requestedStartId: Int?) {
+        if (destroyedOnMain || activeServiceRef.get() !== this) return
+        if (lifecycle.isActiveOrStarting()) return
+        if (expectedGen != null && expectedGen > 0L && latestAcceptedGenOnMain != expectedGen) return
+
+        val targetStartId: Int? = if (expectedGen != null && expectedGen > 0L) {
+            // Advance past any rejected duplicate ACTION_START IDs so the service actually stops.
+            if (latestReceivedStartId > 0) latestReceivedStartId else requestedStartId
+        } else {
+            if (requestedStartId != null && latestReceivedStartId > 0 && requestedStartId != latestReceivedStartId) {
+                return
+            }
+            requestedStartId ?: latestReceivedStartId.takeIf { it > 0 }
+        }
+
+        if (isForegroundOnMain) {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
+            }
+            isForegroundOnMain = false
+        }
+        if (targetStartId != null && targetStartId > 0) {
+            stopSelfResult(targetStartId)
         } else {
             stopSelf()
         }
@@ -1175,11 +1244,17 @@ class SessionService : Service() {
             cancelPendingToo = true,
             preferPendingDiag = false,
         )
-        applyTransition(res, callStopService = res.accepted)
+        applyTransition(
+            res,
+            callStopService = res.accepted,
+            expectedGen = res.sessionGen.takeIf { it > 0L },
+        )
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        destroyedOnMain = true
+        isForegroundOnMain = false
         val res = lifecycle.terminateAnyActiveOrStarting(
             endDiag = LocalDiagnostic(DiagPhase.STOP, DiagCode.SERVICE_DESTROYED),
             cancelPendingToo = false,

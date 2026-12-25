@@ -29,7 +29,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
-class MainActivity : Activity() {
+open class MainActivity : Activity() {
 
     private lateinit var mainScrollView: ScrollView
     private lateinit var mainContentRoot: LinearLayout
@@ -96,6 +96,7 @@ class MainActivity : Activity() {
     private lateinit var diagLastEndText: TextView
 
     private var pendingAttemptId: Long = -1L
+    private var pendingBackgroundAttemptId: Long = -1L
     private var pendingCommand: String? = null
     private var pendingModel: String? = null
     private var pendingMaxSteps: Int = KeyStoreVault.DEFAULT_MAX_STEPS
@@ -171,6 +172,12 @@ class MainActivity : Activity() {
             pendingCommand?.let { outState.putString(KEY_PENDING_COMMAND, it) }
             pendingModel?.let { outState.putString(KEY_PENDING_MODEL, it) }
             outState.putInt(KEY_PENDING_MAX_STEPS, pendingMaxSteps)
+        }
+        if (pendingBackgroundAttemptId > 0L &&
+            (SessionService.isPendingStartAttempt(pendingBackgroundAttemptId) ||
+                SessionService.lifecycle.isStartingAttempt(pendingBackgroundAttemptId))
+        ) {
+            outState.putLong(KEY_PENDING_BACKGROUND_ATTEMPT_ID, pendingBackgroundAttemptId)
         }
         super.onSaveInstanceState(outState)
     }
@@ -263,6 +270,15 @@ class MainActivity : Activity() {
                 pendingCommand = null
                 pendingModel = null
                 pendingMaxSteps = KeyStoreVault.DEFAULT_MAX_STEPS
+            }
+            val savedBgAttemptId = savedInstanceState.getLong(KEY_PENDING_BACKGROUND_ATTEMPT_ID, -1L)
+            pendingBackgroundAttemptId = if (savedBgAttemptId > 0L &&
+                (SessionService.isPendingStartAttempt(savedBgAttemptId) ||
+                    SessionService.lifecycle.isStartingAttempt(savedBgAttemptId))
+            ) {
+                savedBgAttemptId
+            } else {
+                -1L
             }
         }
         applyExamplesExpandedUi()
@@ -401,8 +417,10 @@ class MainActivity : Activity() {
             (pendingAttemptId > 0L && SessionService.isPendingStartAttempt(pendingAttemptId))
 
     private fun cancelLocalPendingStart(): Boolean {
-        val hadPending = pendingAttemptId > 0L || pendingCommand != null || pendingStartOverrideForTest
+        val hadPending = pendingAttemptId > 0L || pendingBackgroundAttemptId > 0L ||
+            pendingCommand != null || pendingStartOverrideForTest
         pendingAttemptId = -1L
+        pendingBackgroundAttemptId = -1L
         pendingCommand = null
         pendingModel = null
         pendingMaxSteps = KeyStoreVault.DEFAULT_MAX_STEPS
@@ -759,6 +777,21 @@ class MainActivity : Activity() {
 
         refreshReadiness()
         refreshDiagnostics()
+
+        // Background MainActivity strictly once AFTER this attempt enters foreground ACTIVE state
+        // so startService -> startForeground(MEDIA_PROJECTION) completes while MainActivity is TOP.
+        if (pendingBackgroundAttemptId > 0L) {
+            if (snapshot.phase == SessionUiPhase.ACTIVE &&
+                snapshot.activeAttemptId == pendingBackgroundAttemptId
+            ) {
+                pendingBackgroundAttemptId = -1L
+                moveTaskToBack(true)
+            } else if (!SessionService.isPendingStartAttempt(pendingBackgroundAttemptId) &&
+                !SessionService.lifecycle.isStartingAttempt(pendingBackgroundAttemptId)
+            ) {
+                pendingBackgroundAttemptId = -1L
+            }
+        }
     }
 
     internal fun computeOffsetTopWithin(container: ViewGroup, descendant: View): Int {
@@ -979,6 +1012,7 @@ class MainActivity : Activity() {
                     SessionService.cancelPendingStartAttempt(attemptId)
                 }
                 pendingAttemptId = -1L
+                pendingBackgroundAttemptId = -1L
                 showPermissionNotice(getString(R.string.msg_capture_cancelled))
                 applySessionSnapshot(currentUiSnapshot())
                 return
@@ -986,6 +1020,7 @@ class MainActivity : Activity() {
             val consentNow = KeyStoreVault.isConsentGranted(this)
             if (!SessionService.markStartDispatched(attemptId, consentGrantedNow = consentNow)) {
                 pendingAttemptId = -1L
+                pendingBackgroundAttemptId = -1L
                 showPermissionNotice(
                     getString(if (!consentNow) R.string.msg_consent_revoked else R.string.msg_pending_start_cancelled),
                 )
@@ -1002,24 +1037,28 @@ class MainActivity : Activity() {
                 putExtra(SessionService.EXTRA_MODEL, model)
                 putExtra(SessionService.EXTRA_MAX_STEPS, maxSteps)
             }
+            pendingBackgroundAttemptId = attemptId
             try {
                 val starter = serviceStarterOverride
                 if (starter != null) {
                     starter(svcIntent)
                 } else {
-                    startForegroundService(svcIntent)
+                    // Legal on API 29–35 while MainActivity is foreground (PROCESS_STATE_TOP):
+                    // avoids fgRequired crash on rejected/cancelled/early-failed starts while still
+                    // letting SessionService promote to FGS (MEDIA_PROJECTION) before projection.
+                    startService(svcIntent)
                 }
             } catch (_: Exception) {
                 SessionService.cancelPendingStartAttempt(attemptId)
                 pendingAttemptId = -1L
+                pendingBackgroundAttemptId = -1L
                 showPermissionNotice(getString(R.string.msg_start_dispatch_failed))
                 applySessionSnapshot(currentUiSnapshot())
                 return
             }
-            // Keep pendingAttemptId reserved in SessionLifecycleStore until SessionService claims it.
+            // Keep pendingAttemptId reserved in SessionLifecycleStore until SessionService claims it,
+            // and keep MainActivity foreground until ACTIVE(activeAttemptId) confirms FGS promotion.
             applySessionSnapshot(currentUiSnapshot())
-            // MainActivity can be finished or backgrounded safely while SessionService runs.
-            moveTaskToBack(true)
         }
     }
 
@@ -1058,6 +1097,7 @@ class MainActivity : Activity() {
         internal const val KEY_EXAMPLES_EXPANDED = "examples_expanded"
         internal const val KEY_DIAG_DETAIL_EXPANDED = "diag_detail_expanded"
         internal const val KEY_PENDING_ATTEMPT_ID = "pending_start_attempt_id"
+        internal const val KEY_PENDING_BACKGROUND_ATTEMPT_ID = "pending_background_attempt_id"
         internal const val KEY_PENDING_COMMAND = "pending_start_command_non_secret"
         internal const val KEY_PENDING_MODEL = "pending_start_model_non_secret"
         internal const val KEY_PENDING_MAX_STEPS = "pending_start_max_steps"

@@ -99,6 +99,10 @@ internal class SessionLifecycleStore {
         starting?.sessionGen == sessionGen
     }
 
+    fun isStartingAttempt(attemptId: Long): Boolean = synchronized(lock) {
+        attemptId > 0L && starting?.attemptId == attemptId
+    }
+
     fun isActiveHandle(handle: SessionHandle): Boolean = synchronized(lock) {
         active === handle
     }
@@ -150,8 +154,8 @@ internal class SessionLifecycleStore {
 
     /**
      * Single-use claim for `ACTION_START`. Must execute BEFORE `startForeground`,
-     * `getMediaProjection`, or loading API keys so cancelled/late/duplicate intents can never
-     * open projection or disturb an active session.
+     * `getMediaProjection`, or loading API keys so cancelled/late/duplicate/undispatched intents
+     * can never open projection, disturb an active session, or consume an un-dispatched reservation.
      */
     fun claimStartAttempt(attemptId: Long, consentGrantedNow: Boolean): TransitionResult {
         synchronized(lock) {
@@ -160,6 +164,7 @@ internal class SessionLifecycleStore {
                 consentGrantedNow &&
                 cur != null &&
                 cur.attemptId == attemptId &&
+                cur.dispatchedToService &&
                 cur.consentEpochAtReserve == consentEpoch &&
                 active == null &&
                 starting == null
@@ -182,6 +187,7 @@ internal class SessionLifecycleStore {
                 statusText = "Memulai sesi...",
                 transientDoneSummary = null,
                 version = ++snapshotVersion,
+                activeAttemptId = 0L,
             )
             return TransitionResult(
                 accepted = true,
@@ -208,6 +214,7 @@ internal class SessionLifecycleStore {
                 statusText = statusText,
                 transientDoneSummary = null,
                 version = ++snapshotVersion,
+                activeAttemptId = handle.attemptId,
             )
             return TransitionResult(
                 accepted = true,
@@ -260,6 +267,7 @@ internal class SessionLifecycleStore {
                 statusText = statusText,
                 transientDoneSummary = null,
                 version = ++snapshotVersion,
+                activeAttemptId = snapshot.activeAttemptId,
             )
             return TransitionResult(accepted = true, snapshotToNotify = snapshot)
         }
