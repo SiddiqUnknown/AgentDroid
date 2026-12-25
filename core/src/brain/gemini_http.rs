@@ -1219,6 +1219,16 @@ fn resolve_host_cancellable(
     }
 }
 
+const PER_ADDR_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+enum AddrConnectError {
+    Cancelled,
+    DeadlineExceeded,
+    AddrTimedOut,
+    Failed(BrainError),
+}
+
 /// Connects TCP on a helper thread while polling `cancel` / `deadline` every `POLL_SLICE` so
 /// `stop()` aborts promptly even during a hanging TCP SYN handshake.
 fn connect_addr_cancellable(
@@ -1227,8 +1237,13 @@ fn connect_addr_cancellable(
     deadline: Instant,
     cancel: &CancelSignal,
     expected_epoch: u64,
-) -> Result<TcpStream, BrainError> {
-    check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
+) -> Result<TcpStream, AddrConnectError> {
+    if cancel.is_cancelled_for(expected_epoch) {
+        return Err(AddrConnectError::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(AddrConnectError::DeadlineExceeded);
+    }
 
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
@@ -1239,35 +1254,106 @@ fn connect_addr_cancellable(
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             }
         })
-        .map_err(|e| BrainError::Network(format!("failed to spawn TCP connect worker: {e}")))?;
+        .map_err(|e| {
+            AddrConnectError::Failed(BrainError::Network(format!(
+                "failed to spawn TCP connect worker: {e}"
+            )))
+        })?;
+
+    let attempt_deadline = Instant::now()
+        .checked_add(timeout)
+        .map(|d| d.min(deadline))
+        .unwrap_or(deadline);
 
     loop {
-        check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
-        let slice = deadline
-            .saturating_duration_since(Instant::now())
+        if cancel.is_cancelled_for(expected_epoch) {
+            return Err(AddrConnectError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(AddrConnectError::DeadlineExceeded);
+        }
+        if now >= attempt_deadline {
+            return Err(AddrConnectError::AddrTimedOut);
+        }
+        let slice = attempt_deadline
+            .saturating_duration_since(now)
             .min(POLL_SLICE);
         match rx.recv_timeout(slice) {
             Ok(Ok(stream)) => {
                 if cancel.is_cancelled_for(expected_epoch) {
                     let _ = stream.shutdown(std::net::Shutdown::Both);
-                    return Err(BrainError::Cancelled);
+                    return Err(AddrConnectError::Cancelled);
                 }
                 return Ok(stream);
             }
             Ok(Err(e)) => {
                 if e.kind() == io::ErrorKind::TimedOut {
-                    return Err(BrainError::Timeout);
+                    if Instant::now() >= deadline {
+                        return Err(AddrConnectError::DeadlineExceeded);
+                    }
+                    return Err(AddrConnectError::AddrTimedOut);
                 }
-                return Err(BrainError::Network(format!("TCP connect failed: {e}")));
+                return Err(AddrConnectError::Failed(BrainError::Network(format!(
+                    "TCP connect failed: {e}"
+                ))));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(BrainError::Network(
+                return Err(AddrConnectError::Failed(BrainError::Network(
                     "TCP connect worker disconnected".to_string(),
-                ));
+                )));
             }
         }
     }
+}
+
+fn connect_addrs_with_deadline<T, FNow, FConnect>(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    per_addr_timeout: Duration,
+    cancel: &CancelSignal,
+    expected_epoch: u64,
+    mut now_fn: FNow,
+    mut connect_one: FConnect,
+) -> Result<T, BrainError>
+where
+    FNow: FnMut() -> Instant,
+    FConnect: FnMut(SocketAddr, Duration, Instant, &CancelSignal, u64) -> Result<T, AddrConnectError>,
+{
+    let mut last_err: Option<BrainError> = None;
+    for &addr in addrs {
+        if cancel.is_cancelled_for(expected_epoch) {
+            return Err(BrainError::Cancelled);
+        }
+        let now = now_fn();
+        if now >= deadline {
+            return Err(BrainError::Timeout);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let attempt_timeout = remaining.min(per_addr_timeout);
+        match connect_one(addr, attempt_timeout, deadline, cancel, expected_epoch) {
+            Ok(stream) => return Ok(stream),
+            Err(AddrConnectError::Cancelled) => return Err(BrainError::Cancelled),
+            Err(AddrConnectError::DeadlineExceeded) => return Err(BrainError::Timeout),
+            Err(AddrConnectError::AddrTimedOut) => {
+                if cancel.is_cancelled_for(expected_epoch) {
+                    return Err(BrainError::Cancelled);
+                }
+                if now_fn() >= deadline {
+                    return Err(BrainError::Timeout);
+                }
+                last_err = Some(BrainError::Timeout);
+            }
+            Err(AddrConnectError::Failed(e)) => {
+                if cancel.is_cancelled_for(expected_epoch) {
+                    return Err(BrainError::Cancelled);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| BrainError::Network("TCP connect failed".to_string())))
 }
 
 fn connect_with_deadline(
@@ -1278,28 +1364,15 @@ fn connect_with_deadline(
     expected_epoch: u64,
 ) -> Result<TcpStream, BrainError> {
     let addrs = resolve_host_cancellable(host, port, deadline, cancel, expected_epoch)?;
-
-    let mut last_err = None;
-    for addr in addrs {
-        check_cancel_or_timeout(cancel, expected_epoch, deadline)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(BrainError::Timeout);
-        }
-        match connect_addr_cancellable(
-            addr,
-            remaining.min(Duration::from_secs(5)),
-            deadline,
-            cancel,
-            expected_epoch,
-        ) {
-            Ok(stream) => return Ok(stream),
-            Err(BrainError::Cancelled) => return Err(BrainError::Cancelled),
-            Err(BrainError::Timeout) => return Err(BrainError::Timeout),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| BrainError::Network("TCP connect failed".to_string())))
+    connect_addrs_with_deadline(
+        &addrs,
+        deadline,
+        PER_ADDR_CONNECT_TIMEOUT,
+        cancel,
+        expected_epoch,
+        Instant::now,
+        connect_addr_cancellable,
+    )
 }
 
 fn exchange_http<S: Read + Write>(
@@ -1506,4 +1579,397 @@ fn sanitize_error_body(body: &[u8], api_key: &str, status: u16) -> String {
         format!("HTTP {status} from Gemini API")
     };
     redact_key(&msg, api_key)
+}
+
+#[cfg(test)]
+mod connect_fallback_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+
+    fn test_addr(last_octet: u8, port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, last_octet)), port)
+    }
+
+    #[test]
+    fn first_addr_times_out_second_addr_succeeds_within_original_deadline() {
+        let a1 = test_addr(1, 443);
+        let a2 = test_addr(2, 443);
+        let a3 = test_addr(3, 443);
+
+        // 2-address fallback: addr1 consumes 5s, addr2 gets remaining 5s (capped at 5s) with unchanged deadline.
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(12);
+        let clock = Cell::new(base);
+        let cancel = CancelSignal::new();
+        let epoch = cancel.current_epoch();
+        let mut seen = Vec::new();
+        let res = connect_addrs_with_deadline(
+            &[a1, a2],
+            deadline,
+            PER_ADDR_CONNECT_TIMEOUT,
+            &cancel,
+            epoch,
+            || clock.get(),
+            |addr, timeout, dl, _c, _ep| {
+                seen.push((addr, timeout, dl));
+                if addr == a1 {
+                    clock.set(clock.get() + Duration::from_secs(5));
+                    Err(AddrConnectError::AddrTimedOut)
+                } else {
+                    Ok("connected")
+                }
+            },
+        );
+        assert_eq!(res.unwrap(), "connected");
+        assert_eq!(
+            seen,
+            vec![
+                (a1, Duration::from_secs(5), deadline),
+                (a2, Duration::from_secs(5), deadline),
+            ]
+        );
+
+        // 3-address shrinking budget: total=7s, addr1 uses 5s -> addr2 receives exactly 2s (never reset to 5s).
+        let base2 = Instant::now();
+        let deadline2 = base2 + Duration::from_secs(7);
+        let clock2 = Cell::new(base2);
+        let mut seen2 = Vec::new();
+        let res2 = connect_addrs_with_deadline(
+            &[a1, a2, a3],
+            deadline2,
+            PER_ADDR_CONNECT_TIMEOUT,
+            &cancel,
+            epoch,
+            || clock2.get(),
+            |addr, timeout, dl, _c, _ep| {
+                seen2.push((addr, timeout, dl));
+                if addr == a1 {
+                    clock2.set(clock2.get() + Duration::from_secs(5));
+                    Err(AddrConnectError::AddrTimedOut)
+                } else if addr == a2 {
+                    Ok("connected-second")
+                } else {
+                    panic!("should not attempt a3 after a2 succeeded");
+                }
+            },
+        );
+        assert_eq!(res2.unwrap(), "connected-second");
+        assert_eq!(
+            seen2,
+            vec![
+                (a1, Duration::from_secs(5), deadline2),
+                (a2, Duration::from_secs(2), deadline2),
+            ]
+        );
+
+        // Real loopback TcpListener success on addr2 after injected AddrTimedOut on addr1.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let loopback_addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || listener.accept().unwrap().0);
+        let base3 = Instant::now();
+        let deadline3 = base3 + Duration::from_secs(8);
+        let mut seen_addrs = Vec::new();
+        let stream = connect_addrs_with_deadline(
+            &[a1, loopback_addr],
+            deadline3,
+            PER_ADDR_CONNECT_TIMEOUT,
+            &cancel,
+            epoch,
+            Instant::now,
+            |addr, timeout, dl, c, ep| {
+                seen_addrs.push(addr);
+                if addr == a1 {
+                    Err(AddrConnectError::AddrTimedOut)
+                } else {
+                    connect_addr_cancellable(addr, timeout, dl, c, ep)
+                }
+            },
+        )
+        .unwrap();
+        let _peer = srv.join().unwrap();
+        assert_eq!(seen_addrs, vec![a1, loopback_addr]);
+        assert_eq!(stream.peer_addr().unwrap(), loopback_addr);
+    }
+
+    #[test]
+    fn overall_deadline_exhausted_stops_without_trying_remaining_addrs() {
+        let a1 = test_addr(10, 443);
+        let a2 = test_addr(11, 443);
+        let a3 = test_addr(12, 443);
+        let cancel = CancelSignal::new();
+        let epoch = cancel.current_epoch();
+
+        // AddrTimedOut right when clock reaches overall deadline -> stop immediately.
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(5);
+        let clock = Cell::new(base);
+        let mut tried = Vec::new();
+        let err = connect_addrs_with_deadline::<(), _, _>(
+            &[a1, a2, a3],
+            deadline,
+            PER_ADDR_CONNECT_TIMEOUT,
+            &cancel,
+            epoch,
+            || clock.get(),
+            |addr, _t, _dl, _c, _ep| {
+                tried.push(addr);
+                clock.set(deadline);
+                Err(AddrConnectError::AddrTimedOut)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tried, vec![a1]);
+        assert_eq!(err, BrainError::Timeout);
+        assert_eq!(classify_key_test_brain_error(&err), key_test_code::TIMEOUT);
+
+        // Explicit DeadlineExceeded -> stop immediately.
+        let clock2 = Cell::new(base);
+        let mut tried2 = Vec::new();
+        let err2 = connect_addrs_with_deadline::<(), _, _>(
+            &[a1, a2],
+            deadline,
+            PER_ADDR_CONNECT_TIMEOUT,
+            &cancel,
+            epoch,
+            || clock2.get(),
+            |addr, _t, _dl, _c, _ep| {
+                tried2.push(addr);
+                Err(AddrConnectError::DeadlineExceeded)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tried2, vec![a1]);
+        assert_eq!(err2, BrainError::Timeout);
+        assert_eq!(classify_key_test_brain_error(&err2), key_test_code::TIMEOUT);
+
+        // Failed error after clock hits deadline -> next iteration sees expired deadline and stops with Timeout.
+        let clock3 = Cell::new(base);
+        let mut tried3 = Vec::new();
+        let err3 = connect_addrs_with_deadline::<(), _, _>(
+            &[a1, a2, a3],
+            deadline,
+            PER_ADDR_CONNECT_TIMEOUT,
+            &cancel,
+            epoch,
+            || clock3.get(),
+            |addr, _t, _dl, _c, _ep| {
+                tried3.push(addr);
+                clock3.set(deadline);
+                Err(AddrConnectError::Failed(BrainError::Network(
+                    "TCP connect failed: refused".to_string(),
+                )))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tried3, vec![a1]);
+        assert_eq!(err3, BrainError::Timeout);
+        assert_eq!(classify_key_test_brain_error(&err3), key_test_code::TIMEOUT);
+    }
+
+    #[test]
+    fn cancel_stops_loop_immediately_without_trying_remaining_addrs() {
+        let a1 = test_addr(20, 443);
+        let a2 = test_addr(21, 443);
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(12);
+
+        // Pre-cancelled signal attempts zero addresses.
+        let pre = CancelSignal::new();
+        let pre_epoch = pre.current_epoch();
+        pre.cancel_and_interrupt();
+        let mut pre_tried = Vec::new();
+        let pre_err = connect_addrs_with_deadline::<(), _, _>(
+            &[a1, a2],
+            deadline,
+            PER_ADDR_CONNECT_TIMEOUT,
+            &pre,
+            pre_epoch,
+            || base,
+            |addr, _t, _dl, _c, _ep| {
+                pre_tried.push(addr);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(pre_tried.is_empty());
+        assert_eq!(pre_err, BrainError::Cancelled);
+
+        // Mid-attempt cancel on addr1 stops regardless of Cancelled / AddrTimedOut / Failed return.
+        for kind in ["cancelled", "addr_timeout", "failed"] {
+            let cancel = CancelSignal::new();
+            let epoch = cancel.current_epoch();
+            let mut tried = Vec::new();
+            let err = connect_addrs_with_deadline::<(), _, _>(
+                &[a1, a2],
+                deadline,
+                PER_ADDR_CONNECT_TIMEOUT,
+                &cancel,
+                epoch,
+                || base,
+                |addr, _t, _dl, c, _ep| {
+                    tried.push(addr);
+                    c.cancel_and_interrupt();
+                    match kind {
+                        "cancelled" => Err(AddrConnectError::Cancelled),
+                        "addr_timeout" => Err(AddrConnectError::AddrTimedOut),
+                        _ => Err(AddrConnectError::Failed(BrainError::Network(
+                            "TCP connect failed: reset".to_string(),
+                        ))),
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(tried, vec![a1], "case={kind}");
+            assert_eq!(err, BrainError::Cancelled, "case={kind}");
+        }
+    }
+
+    #[test]
+    fn all_addrs_fail_produces_accurate_safe_classification() {
+        let a1 = test_addr(30, 443);
+        let a2 = test_addr(31, 443);
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(15);
+        let cancel = CancelSignal::new();
+        let epoch = cancel.current_epoch();
+        let canary = "TCP connect failed: 203.0.113.9:443 refused CANARY_SECRET";
+
+        // All AddrTimedOut within deadline -> TIMEOUT.
+        let mut tried_to = Vec::new();
+        let err_to = connect_addrs_with_deadline::<(), _, _>(
+            &[a1, a2],
+            deadline,
+            PER_ADDR_CONNECT_TIMEOUT,
+            &cancel,
+            epoch,
+            || base,
+            |addr, _t, _dl, _c, _ep| {
+                tried_to.push(addr);
+                Err(AddrConnectError::AddrTimedOut)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tried_to, vec![a1, a2]);
+        assert_eq!(err_to, BrainError::Timeout);
+        assert_eq!(classify_key_test_brain_error(&err_to), key_test_code::TIMEOUT);
+
+        // All Failed(TCP) -> TCP_CONNECT_ERROR with zero IP/canary leakage.
+        let mut tried_net = Vec::new();
+        let err_net = connect_addrs_with_deadline::<(), _, _>(
+            &[a1, a2],
+            deadline,
+            PER_ADDR_CONNECT_TIMEOUT,
+            &cancel,
+            epoch,
+            || base,
+            |addr, _t, _dl, _c, _ep| {
+                tried_net.push(addr);
+                Err(AddrConnectError::Failed(BrainError::Network(
+                    canary.to_string(),
+                )))
+            },
+        )
+        .unwrap_err();
+        let code_net = classify_key_test_brain_error(&err_net);
+        assert_eq!(tried_net, vec![a1, a2]);
+        assert_eq!(code_net, key_test_code::TCP_CONNECT_ERROR);
+        assert!(!code_net.contains("203.0.113.9"));
+        assert!(!code_net.contains("CANARY_SECRET"));
+
+        // Mixed [AddrTimedOut, Failed(TCP)] -> tries both, returns TCP_CONNECT_ERROR safely.
+        let mut tried_mix1 = Vec::new();
+        let err_mix1 = connect_addrs_with_deadline::<(), _, _>(
+            &[a1, a2],
+            deadline,
+            PER_ADDR_CONNECT_TIMEOUT,
+            &cancel,
+            epoch,
+            || base,
+            |addr, _t, _dl, _c, _ep| {
+                tried_mix1.push(addr);
+                if addr == a1 {
+                    Err(AddrConnectError::AddrTimedOut)
+                } else {
+                    Err(AddrConnectError::Failed(BrainError::Network(
+                        canary.to_string(),
+                    )))
+                }
+            },
+        )
+        .unwrap_err();
+        let code_mix1 = classify_key_test_brain_error(&err_mix1);
+        assert_eq!(tried_mix1, vec![a1, a2]);
+        assert_eq!(code_mix1, key_test_code::TCP_CONNECT_ERROR);
+        assert!(!code_mix1.contains("203.0.113.9"));
+        assert!(!code_mix1.contains("CANARY_SECRET"));
+
+        // Mixed [Failed(TCP), AddrTimedOut] -> tries both, returns TIMEOUT.
+        let mut tried_mix2 = Vec::new();
+        let err_mix2 = connect_addrs_with_deadline::<(), _, _>(
+            &[a1, a2],
+            deadline,
+            PER_ADDR_CONNECT_TIMEOUT,
+            &cancel,
+            epoch,
+            || base,
+            |addr, _t, _dl, _c, _ep| {
+                tried_mix2.push(addr);
+                if addr == a1 {
+                    Err(AddrConnectError::Failed(BrainError::Network(
+                        canary.to_string(),
+                    )))
+                } else {
+                    Err(AddrConnectError::AddrTimedOut)
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tried_mix2, vec![a1, a2]);
+        assert_eq!(err_mix2, BrainError::Timeout);
+        assert_eq!(classify_key_test_brain_error(&err_mix2), key_test_code::TIMEOUT);
+    }
+
+    #[test]
+    fn connect_addr_cancellable_loopback_and_guards() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || listener.accept().unwrap().0);
+
+        let cancel = CancelSignal::new();
+        let epoch = cancel.current_epoch();
+        let stream = connect_addr_cancellable(
+            addr,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+            epoch,
+        )
+        .unwrap();
+        let _peer = srv.join().unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+
+        // Expired deadline guard.
+        let expired = Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        let exp_res = connect_addr_cancellable(
+            addr,
+            Duration::from_secs(2),
+            expired,
+            &cancel,
+            epoch,
+        );
+        assert!(matches!(exp_res, Err(AddrConnectError::DeadlineExceeded)));
+
+        // Pre-cancelled guard.
+        cancel.cancel_and_interrupt();
+        let cancel_res = connect_addr_cancellable(
+            addr,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(5),
+            &cancel,
+            epoch,
+        );
+        assert!(matches!(cancel_res, Err(AddrConnectError::Cancelled)));
+    }
 }
