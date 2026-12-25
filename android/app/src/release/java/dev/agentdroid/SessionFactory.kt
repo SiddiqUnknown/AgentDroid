@@ -5,7 +5,7 @@ import dev.agentdroid.uniffi.SessionConfig
 
 object SessionFactory {
     const val IS_OFFLINE_TEST_VARIANT: Boolean = false
-    const val MODE_LABEL: String = "Gemini HTTP"
+    const val MODE_LABEL: String = "Gemini Live"
     val REQUIRED_TARGET_PACKAGE: String? = null
 
     fun createSession(config: SessionConfig, apiKey: String): Session =

@@ -7,8 +7,9 @@
     <dimen name="space_20">20dp</dimen>
     <dimen name="touch_min">48dp</dimen>
     <dimen name="cta_min">52dp</dimen>
-    <dimen name="radius_sm">8dp</dimen>
-    <dimen name="radius_md">12dp</dimen>
+    <dimen name="radius_sm">10dp</dimen>
+    <dimen name="radius_md">16dp</dimen>
+    <dimen name="radius_card">20dp</dimen>
     <dimen name="radius_pill">24dp</dimen>
     <dimen name="radius_hud_outer">28dp</dimen>
     <dimen name="radius_hud_inner">24dp</dimen>

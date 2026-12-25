@@ -14,16 +14,27 @@
         android:orientation="vertical"
         android:padding="@dimen/space_16">
 
-        <!-- Header Bar -->
+        <!-- Minimal Brand Header -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
+            <ImageView
+                android:id="@+id/appLogoMark"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:background="@drawable/bg_input"
+                android:importantForAccessibility="no"
+                android:padding="6dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_agentdroid_mark" />
+
             <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="@dimen/space_12"
                 android:layout_weight="1"
                 android:orientation="vertical">
 
@@ -33,22 +44,22 @@
                     android:layout_height="wrap_content"
                     android:text="@string/app_name"
                     android:textColor="@color/text_primary"
-                    android:textSize="24sp"
+                    android:textSize="20sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/modeBadge"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_4"
+                    android:layout_marginTop="2dp"
                     android:background="@drawable/bg_badge_info"
                     android:paddingStart="@dimen/space_8"
-                    android:paddingTop="@dimen/space_4"
+                    android:paddingTop="2dp"
                     android:paddingEnd="@dimen/space_8"
-                    android:paddingBottom="@dimen/space_4"
+                    android:paddingBottom="2dp"
                     android:text="@string/mode_badge_gemini"
                     android:textColor="@color/status_info_text"
-                    android:textSize="12sp"
+                    android:textSize="11sp"
                     android:textStyle="bold" />
             </LinearLayout>
 
@@ -64,7 +75,7 @@
                 android:src="@drawable/ic_settings" />
         </LinearLayout>
 
-        <!-- Card 1: Command-First Hero -->
+        <!-- Card 1: Voice-First Minimalist Hero -->
         <LinearLayout
             android:id="@+id/commandCard"
             android:layout_width="match_parent"
@@ -74,34 +85,13 @@
             android:orientation="vertical"
             android:padding="@dimen/space_16">
 
-            <LinearLayout
+            <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:id="@+id/labelCommand"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:labelFor="@id/inputCommand"
-                    android:text="@string/command_section_title"
-                    android:textColor="@color/text_primary"
-                    android:textSize="18sp"
-                    android:textStyle="bold" />
-
-                <ImageButton
-                    android:id="@+id/btnVoiceCommand"
-                    android:layout_width="@dimen/touch_min"
-                    android:layout_height="@dimen/touch_min"
-                    android:layout_marginStart="@dimen/space_8"
-                    android:background="@drawable/bg_btn_primary"
-                    android:contentDescription="@string/cd_voice_command"
-                    android:padding="@dimen/space_12"
-                    android:scaleType="centerInside"
-                    android:src="@drawable/ic_mic" />
-            </LinearLayout>
+                android:text="@string/command_section_title"
+                android:textColor="@color/text_primary"
+                android:textSize="18sp"
+                android:textStyle="bold" />
 
             <TextView
                 android:layout_width="match_parent"
@@ -111,21 +101,108 @@
                 android:textColor="@color/text_secondary"
                 android:textSize="13sp" />
 
-            <EditText
-                android:id="@+id/inputCommand"
+            <Button
+                android:id="@+id/btnStartLive"
+                style="@style/AgentDroid.ButtonPrimary"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/space_12"
-                android:background="@drawable/bg_input"
-                android:gravity="top|start"
-                android:hint="@string/command_hint"
-                android:inputType="textMultiLine|textCapSentences"
-                android:minHeight="76dp"
-                android:minLines="2"
-                android:padding="@dimen/space_12"
-                android:textColor="@color/text_primary"
-                android:textColorHint="@color/text_muted"
+                android:minHeight="@dimen/cta_min"
+                android:text="@string/btn_start_live"
                 android:textSize="15sp" />
+
+            <!-- Permission / pending-start cancellation notice, separated strictly from session state -->
+            <TextView
+                android:id="@+id/startPermissionNotice"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_8"
+                android:accessibilityLiveRegion="polite"
+                android:background="@drawable/bg_badge_warn"
+                android:padding="@dimen/space_12"
+                android:textColor="@color/status_warn_text"
+                android:textSize="13sp"
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:id="@+id/startReadinessBox"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_8"
+                android:background="@drawable/bg_badge_warn"
+                android:orientation="vertical"
+                android:padding="@dimen/space_12">
+
+                <TextView
+                    android:id="@+id/startReadinessHint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:accessibilityLiveRegion="polite"
+                    android:text="@string/start_blocked_accessibility"
+                    android:textColor="@color/status_warn_text"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnStartQuickFix"
+                    style="@style/AgentDroid.ButtonSecondary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_8"
+                    android:text="@string/quick_fix_accessibility"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginTop="@dimen/space_12"
+                android:layout_marginBottom="@dimen/space_12"
+                android:background="@color/border_subtle" />
+
+            <TextView
+                android:id="@+id/labelCommand"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:labelFor="@id/inputCommand"
+                android:text="@string/text_command_label"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_8"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <EditText
+                    android:id="@+id/inputCommand"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_input"
+                    android:gravity="center_vertical|start"
+                    android:hint="@string/command_hint"
+                    android:inputType="textMultiLine|textCapSentences"
+                    android:minHeight="@dimen/touch_min"
+                    android:minLines="1"
+                    android:padding="@dimen/space_12"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_muted"
+                    android:textSize="14sp" />
+
+                <ImageButton
+                    android:id="@+id/btnVoiceCommand"
+                    android:layout_width="@dimen/touch_min"
+                    android:layout_height="@dimen/touch_min"
+                    android:layout_marginStart="@dimen/space_8"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:contentDescription="@string/cd_voice_command"
+                    android:padding="@dimen/space_12"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_mic" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/voiceStatusText"
@@ -138,11 +215,20 @@
                 android:visibility="gone" />
 
             <Button
-                android:id="@+id/btnToggleExamples"
+                android:id="@+id/btnStart"
                 style="@style/AgentDroid.ButtonSecondary"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/space_8"
+                android:text="@string/btn_start_session" />
+
+            <Button
+                android:id="@+id/btnToggleExamples"
+                style="@style/AgentDroid.ButtonChip"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_8"
+                android:gravity="center"
                 android:minHeight="@dimen/touch_min"
                 android:text="@string/examples_expand"
                 android:textSize="13sp" />
@@ -177,55 +263,6 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="@dimen/space_8"
                     android:text="@string/example_gemini_3" />
-            </LinearLayout>
-
-            <Button
-                android:id="@+id/btnStart"
-                style="@style/AgentDroid.ButtonPrimary"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_12"
-                android:text="@string/btn_start_session" />
-
-            <!-- Permission / pending-start cancellation notice, separated strictly from session state -->
-            <TextView
-                android:id="@+id/startPermissionNotice"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_8"
-                android:accessibilityLiveRegion="polite"
-                android:background="@drawable/bg_badge_warn"
-                android:padding="@dimen/space_12"
-                android:textColor="@color/status_warn_text"
-                android:textSize="13sp"
-                android:visibility="gone" />
-
-            <LinearLayout
-                android:id="@+id/startReadinessBox"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_8"
-                android:background="@drawable/bg_badge_warn"
-                android:orientation="vertical"
-                android:padding="@dimen/space_12">
-
-                <TextView
-                    android:id="@+id/startReadinessHint"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:accessibilityLiveRegion="polite"
-                    android:text="@string/start_blocked_accessibility"
-                    android:textColor="@color/status_warn_text"
-                    android:textSize="13sp" />
-
-                <Button
-                    android:id="@+id/btnStartQuickFix"
-                    style="@style/AgentDroid.ButtonSecondary"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_8"
-                    android:text="@string/quick_fix_accessibility"
-                    android:visibility="gone" />
             </LinearLayout>
         </LinearLayout>
 

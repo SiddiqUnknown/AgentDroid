@@ -534,7 +534,7 @@ open class SessionService : Service() {
         )
         controller.coordinator = buildCoordinator(controller)
         if (liveMode) {
-            val liveModel = GeminiLiveProtocol.resolveLiveModel(model)
+            val liveModel = KeyStoreVault.loadLiveModel(this)
             controller.liveController = GeminiLiveController(
                 context = this,
                 apiKey = apiKey,

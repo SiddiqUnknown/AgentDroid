@@ -23,6 +23,7 @@ object KeyStoreVault {
     private const val KEY_LAST_END_DIAG = "last_end_diag_v1"
     private const val KEY_VOICE_TTS_ENABLED = "voice_tts_enabled_v1"
     private const val KEY_AGENT_MEMORY_BLOB = "enc_agent_memory_v1"
+    private const val KEY_LIVE_MODEL = "live_model_v1"
     private const val KEY_LIVE_THINKING_LEVEL = "live_thinking_level_v1"
     private const val KEY_LIVE_LEARNING_ENABLED = "live_learning_enabled_v1"
     private const val KEY_LIVE_GAME_MODE_ENABLED = "live_game_mode_enabled_v1"
@@ -32,6 +33,8 @@ object KeyStoreVault {
     const val DEFAULT_MAX_STEPS = 20
     const val MIN_MAX_STEPS = 1
     const val MAX_MAX_STEPS = 100
+    const val DEFAULT_LIVE_MODEL = "gemini-live-1"
+    const val ALT_LIVE_MODEL = "gemini-4-live"
     const val THINKING_MINIMAL = "MINIMAL"
     const val THINKING_LOW = "LOW"
     const val THINKING_MEDIUM = "MEDIUM"
@@ -183,6 +186,19 @@ object KeyStoreVault {
     fun clearEncryptedMemory(context: Context) {
         prefs(context).edit().remove(KEY_AGENT_MEMORY_BLOB).apply()
     }
+
+    fun normalizeLiveModel(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        ALT_LIVE_MODEL -> ALT_LIVE_MODEL
+        else -> DEFAULT_LIVE_MODEL
+    }
+
+    fun saveLiveModel(context: Context, model: String) {
+        val clean = normalizeLiveModel(model)
+        prefs(context).edit().putString(KEY_LIVE_MODEL, clean).apply()
+    }
+
+    fun loadLiveModel(context: Context): String =
+        normalizeLiveModel(prefs(context).getString(KEY_LIVE_MODEL, DEFAULT_LIVE_MODEL))
 
     fun normalizeLiveThinkingLevel(raw: String?): String = when (raw?.trim()?.uppercase()) {
         THINKING_MINIMAL -> THINKING_MINIMAL

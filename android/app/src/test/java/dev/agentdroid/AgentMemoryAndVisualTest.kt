@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.view.View
+import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.RadioButton
@@ -190,15 +192,55 @@ class AgentMemoryAndVisualTest {
         val ctrl = Robolectric.buildActivity(SettingsActivity::class.java).setup()
         val act = ctrl.get()
 
+        act.findViewById<Button>(R.id.btnToggleAdvancedSettings).performClick()
+        assertEquals(View.VISIBLE, act.findViewById<View>(R.id.advancedSettingsContainer).visibility)
         act.findViewById<EditText>(R.id.inputModel).setText("gemini-unsaved-model")
+        act.findViewById<RadioButton>(R.id.radioLiveModel4).isChecked = true
         act.findViewById<RadioButton>(R.id.radioThinkingMedium).isChecked = true
         act.findViewById<CheckBox>(R.id.checkboxLiveLearning).isChecked = false
         act.findViewById<CheckBox>(R.id.checkboxLiveGameMode).isChecked = true
 
+        assertEquals(KeyStoreVault.ALT_LIVE_MODEL, KeyStoreVault.loadLiveModel(app))
         assertEquals(KeyStoreVault.THINKING_MEDIUM, KeyStoreVault.loadLiveThinkingLevel(app))
         assertFalse(KeyStoreVault.isLiveLearningEnabled(app))
         assertTrue(KeyStoreVault.isLiveGameModeEnabled(app))
         assertEquals("gemini-live-1", KeyStoreVault.loadModel(app))
         assertEquals(20, KeyStoreVault.loadMaxSteps(app))
+    }
+
+    @Test
+    fun settingsAdvancedStartsCollapsedAndHeroLiveButtonEnabledWhenReadyWithoutText() {
+        val setCtrl = Robolectric.buildActivity(SettingsActivity::class.java).setup()
+        val settings = setCtrl.get()
+        assertEquals(View.GONE, settings.findViewById<View>(R.id.advancedSettingsContainer).visibility)
+        settings.findViewById<Button>(R.id.btnToggleAdvancedSettings).performClick()
+        assertEquals(View.VISIBLE, settings.findViewById<View>(R.id.advancedSettingsContainer).visibility)
+        settings.findViewById<Button>(R.id.btnToggleAdvancedSettings).performClick()
+        assertEquals(View.GONE, settings.findViewById<View>(R.id.advancedSettingsContainer).visibility)
+
+        val mainCtrl = Robolectric.buildActivity(MainActivity::class.java).create()
+        val main = mainCtrl.get()
+        main.readinessSourceOverride = {
+            SetupReadinessInput(
+                isOfflineVariant = false,
+                accessibilityConnected = true,
+                capabilities = AccessibilityCapabilityBits(retrieveWindows = true, retrieveContent = true),
+                overlayGranted = true,
+                notificationPermissionRequired = true,
+                notificationGranted = true,
+                batteryExempted = true,
+                hasApiKey = true,
+                consentGranted = true,
+                commandText = "",
+                model = "gemini-3.8-flash",
+                maxSteps = 20,
+                isSessionRunning = false,
+            )
+        }
+        mainCtrl.start().resume().visible()
+        main.refreshAllUi()
+
+        assertTrue(main.findViewById<Button>(R.id.btnStartLive).isEnabled)
+        assertFalse(main.findViewById<Button>(R.id.btnStart).isEnabled)
     }
 }

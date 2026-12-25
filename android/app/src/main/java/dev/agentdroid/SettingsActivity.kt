@@ -10,6 +10,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageButton
+import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -54,6 +55,11 @@ class SettingsActivity : Activity() {
     private lateinit var checkboxVoiceTts: CheckBox
     private lateinit var btnSaveSettings: Button
     private lateinit var settingsSavedFeedback: TextView
+    private lateinit var btnToggleAdvancedSettings: Button
+    private lateinit var advancedSettingsContainer: LinearLayout
+    private lateinit var radioGroupLiveModel: RadioGroup
+    private lateinit var radioLiveModel1: RadioButton
+    private lateinit var radioLiveModel4: RadioButton
     private lateinit var radioGroupLiveThinking: RadioGroup
     private lateinit var radioThinkingMinimal: RadioButton
     private lateinit var radioThinkingLow: RadioButton
@@ -114,6 +120,11 @@ class SettingsActivity : Activity() {
         checkboxVoiceTts = findViewById(R.id.checkboxVoiceTts)
         btnSaveSettings = findViewById(R.id.btnSaveSettings)
         settingsSavedFeedback = findViewById(R.id.settingsSavedFeedback)
+        btnToggleAdvancedSettings = findViewById(R.id.btnToggleAdvancedSettings)
+        advancedSettingsContainer = findViewById(R.id.advancedSettingsContainer)
+        radioGroupLiveModel = findViewById(R.id.radioGroupLiveModel)
+        radioLiveModel1 = findViewById(R.id.radioLiveModel1)
+        radioLiveModel4 = findViewById(R.id.radioLiveModel4)
         radioGroupLiveThinking = findViewById(R.id.radioGroupLiveThinking)
         radioThinkingMinimal = findViewById(R.id.radioThinkingMinimal)
         radioThinkingLow = findViewById(R.id.radioThinkingLow)
@@ -135,6 +146,10 @@ class SettingsActivity : Activity() {
         inputModel.setText(savedModel)
         inputMaxSteps.setText(savedMaxSteps.toString())
         checkboxVoiceTts.isChecked = KeyStoreVault.isVoiceTtsEnabled(this)
+        when (KeyStoreVault.loadLiveModel(this)) {
+            KeyStoreVault.ALT_LIVE_MODEL -> radioLiveModel4.isChecked = true
+            else -> radioLiveModel1.isChecked = true
+        }
         when (KeyStoreVault.loadLiveThinkingLevel(this)) {
             KeyStoreVault.THINKING_MINIMAL -> radioThinkingMinimal.isChecked = true
             KeyStoreVault.THINKING_MEDIUM -> radioThinkingMedium.isChecked = true
@@ -211,6 +226,23 @@ class SettingsActivity : Activity() {
             KeyStoreVault.saveVoiceTtsEnabled(this, isChecked)
         }
 
+        btnToggleAdvancedSettings.setOnClickListener {
+            val expand = advancedSettingsContainer.visibility != View.VISIBLE
+            advancedSettingsContainer.visibility = if (expand) View.VISIBLE else View.GONE
+            btnToggleAdvancedSettings.text = getString(
+                if (expand) R.string.settings_advanced_collapse else R.string.settings_advanced_expand,
+            )
+        }
+
+        radioGroupLiveModel.setOnCheckedChangeListener { _, checkedId ->
+            val selected = if (checkedId == R.id.radioLiveModel4) {
+                KeyStoreVault.ALT_LIVE_MODEL
+            } else {
+                KeyStoreVault.DEFAULT_LIVE_MODEL
+            }
+            KeyStoreVault.saveLiveModel(this, selected)
+        }
+
         radioGroupLiveThinking.setOnCheckedChangeListener { _, checkedId ->
             val level = when (checkedId) {
                 R.id.radioThinkingMinimal -> KeyStoreVault.THINKING_MINIMAL
@@ -265,6 +297,8 @@ class SettingsActivity : Activity() {
         }
 
         if (!valid || parsedSteps == null) {
+            advancedSettingsContainer.visibility = View.VISIBLE
+            btnToggleAdvancedSettings.text = getString(R.string.settings_advanced_collapse)
             settingsSavedFeedback.visibility = View.GONE
             return false
         }

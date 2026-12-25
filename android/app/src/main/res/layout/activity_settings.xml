@@ -199,186 +199,12 @@
                 android:textSize="13sp" />
         </LinearLayout>
 
-        <!-- Section 2: Model & Max Steps -->
-        <LinearLayout
-            android:id="@+id/settingsModelCard"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/space_16"
-            android:background="@drawable/bg_card"
-            android:orientation="vertical"
-            android:padding="@dimen/space_16">
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/settings_model_card_title"
-                android:textColor="@color/text_primary"
-                android:textSize="16sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/labelModel"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_12"
-                android:labelFor="@id/inputModel"
-                android:text="@string/label_model"
-                android:textColor="@color/text_primary"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-
-            <EditText
-                android:id="@+id/inputModel"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_8"
-                android:background="@drawable/bg_input"
-                android:hint="@string/hint_model"
-                android:inputType="textNoSuggestions"
-                android:minHeight="@dimen/touch_min"
-                android:padding="@dimen/space_12"
-                android:text="gemini-3.8-flash"
-                android:textColor="@color/text_primary"
-                android:textColorHint="@color/text_muted"
-                android:textSize="14sp" />
-
-            <Button
-                android:id="@+id/chipModelDefault"
-                style="@style/AgentDroid.ButtonChip"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_8"
-                android:text="@string/chip_default_model" />
-
-            <TextView
-                android:id="@+id/errorModel"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_4"
-                android:accessibilityLiveRegion="polite"
-                android:textColor="@color/status_danger_text"
-                android:textSize="12sp"
-                android:visibility="gone" />
-
-            <TextView
-                android:id="@+id/labelMaxSteps"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_16"
-                android:labelFor="@id/inputMaxSteps"
-                android:text="@string/max_steps_label"
-                android:textColor="@color/text_primary"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_4"
-                android:text="@string/max_steps_helper"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp" />
-
-            <EditText
-                android:id="@+id/inputMaxSteps"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_8"
-                android:background="@drawable/bg_input"
-                android:hint="@string/hint_max_steps"
-                android:inputType="number"
-                android:maxLength="3"
-                android:minHeight="@dimen/touch_min"
-                android:padding="@dimen/space_12"
-                android:text="20"
-                android:textColor="@color/text_primary"
-                android:textColorHint="@color/text_muted"
-                android:textSize="14sp" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_8"
-                android:orientation="horizontal">
-
-                <Button
-                    android:id="@+id/chipSteps10"
-                    style="@style/AgentDroid.ButtonChip"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:text="@string/preset_steps_10" />
-
-                <Button
-                    android:id="@+id/chipSteps20"
-                    style="@style/AgentDroid.ButtonChip"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="@dimen/space_8"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:text="@string/preset_steps_20" />
-
-                <Button
-                    android:id="@+id/chipSteps40"
-                    style="@style/AgentDroid.ButtonChip"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="@dimen/space_8"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:text="@string/preset_steps_40" />
-            </LinearLayout>
-
-            <TextView
-                android:id="@+id/errorMaxSteps"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_4"
-                android:accessibilityLiveRegion="polite"
-                android:textColor="@color/status_danger_text"
-                android:textSize="12sp"
-                android:visibility="gone" />
-
-            <CheckBox
-                android:id="@+id/checkboxVoiceTts"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_12"
-                android:checked="true"
-                android:minHeight="@dimen/touch_min"
-                android:text="@string/label_voice_tts_toggle"
-                android:textColor="@color/text_primary"
-                android:textSize="13sp" />
-
-            <Button
-                android:id="@+id/btnSaveSettings"
-                style="@style/AgentDroid.ButtonPrimary"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_16"
-                android:text="@string/btn_save_settings" />
-
-            <TextView
-                android:id="@+id/settingsSavedFeedback"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_8"
-                android:accessibilityLiveRegion="polite"
-                android:textColor="@color/status_ready_text"
-                android:textSize="13sp"
-                android:visibility="gone" />
-        </LinearLayout>
-
-        <!-- Section 3: Gemini Live Brain, Memory & Game Mode -->
+        <!-- Section 2: Gemini Live Voice, Model, Memory & Game Mode -->
         <LinearLayout
             android:id="@+id/settingsLiveBrainCard"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="@dimen/space_16"
-            android:layout_marginBottom="@dimen/space_20"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
             android:padding="@dimen/space_16">
@@ -390,6 +216,41 @@
                 android:textColor="@color/text_primary"
                 android:textSize="16sp"
                 android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_12"
+                android:text="@string/label_live_model"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <RadioGroup
+                android:id="@+id/radioGroupLiveModel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_4"
+                android:orientation="vertical">
+
+                <RadioButton
+                    android:id="@+id/radioLiveModel1"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="@dimen/touch_min"
+                    android:text="@string/live_model_default"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <RadioButton
+                    android:id="@+id/radioLiveModel4"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="@dimen/touch_min"
+                    android:text="@string/live_model_alt"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+            </RadioGroup>
 
             <TextView
                 android:layout_width="match_parent"
@@ -485,6 +346,216 @@
                 android:layout_marginTop="@dimen/space_12"
                 android:minHeight="@dimen/touch_min"
                 android:text="@string/btn_clear_memory" />
+        </LinearLayout>
+
+        <!-- Section 3: Collapsible Advanced Settings (REST Text Mode) -->
+        <LinearLayout
+            android:id="@+id/settingsModelCard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/space_16"
+            android:layout_marginBottom="@dimen/space_20"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="@dimen/space_16">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/settings_model_card_title"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnToggleAdvancedSettings"
+                    style="@style/AgentDroid.ButtonSecondary"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="@dimen/space_8"
+                    android:minHeight="@dimen/touch_min"
+                    android:paddingStart="@dimen/space_12"
+                    android:paddingEnd="@dimen/space_12"
+                    android:text="@string/settings_advanced_expand"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_4"
+                android:text="@string/settings_advanced_hint"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:id="@+id/advancedSettingsContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_12"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/labelModel"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:labelFor="@id/inputModel"
+                    android:text="@string/label_model"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <EditText
+                    android:id="@+id/inputModel"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_8"
+                    android:background="@drawable/bg_input"
+                    android:hint="@string/hint_model"
+                    android:inputType="textNoSuggestions"
+                    android:minHeight="@dimen/touch_min"
+                    android:padding="@dimen/space_12"
+                    android:text="gemini-3.8-flash"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_muted"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/chipModelDefault"
+                    style="@style/AgentDroid.ButtonChip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_8"
+                    android:text="@string/chip_default_model" />
+
+                <TextView
+                    android:id="@+id/errorModel"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:accessibilityLiveRegion="polite"
+                    android:textColor="@color/status_danger_text"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/labelMaxSteps"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_16"
+                    android:labelFor="@id/inputMaxSteps"
+                    android:text="@string/max_steps_label"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:text="@string/max_steps_helper"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/inputMaxSteps"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_8"
+                    android:background="@drawable/bg_input"
+                    android:hint="@string/hint_max_steps"
+                    android:inputType="number"
+                    android:maxLength="3"
+                    android:minHeight="@dimen/touch_min"
+                    android:padding="@dimen/space_12"
+                    android:text="20"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_muted"
+                    android:textSize="14sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_8"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/chipSteps10"
+                        style="@style/AgentDroid.ButtonChip"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:gravity="center"
+                        android:text="@string/preset_steps_10" />
+
+                    <Button
+                        android:id="@+id/chipSteps20"
+                        style="@style/AgentDroid.ButtonChip"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="@dimen/space_8"
+                        android:layout_weight="1"
+                        android:gravity="center"
+                        android:text="@string/preset_steps_20" />
+
+                    <Button
+                        android:id="@+id/chipSteps40"
+                        style="@style/AgentDroid.ButtonChip"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="@dimen/space_8"
+                        android:layout_weight="1"
+                        android:gravity="center"
+                        android:text="@string/preset_steps_40" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/errorMaxSteps"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:accessibilityLiveRegion="polite"
+                    android:textColor="@color/status_danger_text"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
+
+                <CheckBox
+                    android:id="@+id/checkboxVoiceTts"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_12"
+                    android:checked="true"
+                    android:minHeight="@dimen/touch_min"
+                    android:text="@string/label_voice_tts_toggle"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnSaveSettings"
+                    style="@style/AgentDroid.ButtonPrimary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_16"
+                    android:text="@string/btn_save_settings" />
+
+                <TextView
+                    android:id="@+id/settingsSavedFeedback"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_8"
+                    android:accessibilityLiveRegion="polite"
+                    android:textColor="@color/status_ready_text"
+                    android:textSize="13sp"
+                    android:visibility="gone" />
+            </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

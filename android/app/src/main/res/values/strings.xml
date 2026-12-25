@@ -5,10 +5,12 @@
     <string name="accessibility_service_description">Membaca node UI yang terlihat dan menjalankan ketukan, geseran, pengetikan, serta navigasi hanya selama sesi AgentDroid aktif. Tekan Volume Naik atau Volume Turun kapan saja untuk berhenti darurat.</string>
 
     <!-- Main screen header & command -->
-    <string name="mode_badge_gemini">Gemini HTTP</string>
+    <string name="mode_badge_gemini">Gemini Live</string>
     <string name="cd_open_settings">Buka pengaturan model, kunci API, dan batas langkah</string>
-    <string name="command_section_title">Perintah agen</string>
-    <string name="command_section_subtitle">Ketuk Mic untuk suara Gemini Live real-time, atau ketik perintah di bawah.</string>
+    <string name="command_section_title">Asisten suara real-time</string>
+    <string name="command_section_subtitle">Bicara langsung 2 arah seperti asisten desktop. Ketuk tombol di bawah untuk mulai.</string>
+    <string name="btn_start_live">Mulai Gemini Live</string>
+    <string name="text_command_label">Atau ketik perintah</string>
     <string name="command_hint">Contoh: Buka Setelan lalu cek versi Android</string>
     <string name="command_examples_label">Contoh perintah</string>
     <string name="examples_expand">Lihat contoh perintah</string>
@@ -19,9 +21,10 @@
     <string name="example_offline_1">Open profile</string>
     <string name="example_offline_2">confirm</string>
     <string name="example_offline_3">scroll</string>
-    <string name="btn_start_session">Mulai sesi</string>
+    <string name="btn_start_session">Jalankan perintah teks</string>
     <string name="btn_stop_session">Hentikan sesi</string>
-    <string name="ready_to_start_summary">Semua prasyarat wajib siap · Model: %1$s · Batas keras: %2$d langkah.</string>
+    <string name="ready_to_start_live">Siap untuk Gemini Live! Ketuk tombol putih di atas, atau ketik perintah teks.</string>
+    <string name="ready_to_start_summary">Siap dijalankan · Model teks: %1$s · Maks: %2$d langkah.</string>
     <string name="ready_to_start_offline">Mode offline siap · Batas keras: %1$d langkah · Tanpa kunci API dan tanpa izin internet.</string>
     <string name="start_blocked_accessibility">Belum siap: aktifkan Layanan Aksesibilitas AgentDroid terlebih dahulu.</string>
     <string name="start_blocked_accessibility_flags">Belum siap: flag baca jendela atau konten Aksesibilitas (rw/rc) belum aktif penuh.</string>
@@ -203,8 +206,14 @@
     <string name="key_test_timeout_recovery_response_body">Periksa kestabilan jaringan lalu ulangi uji kunci, atau laporkan kode aman ini.</string>
     <string name="key_test_timeout_reason_chunk_terminator">Isi respons diterima, tetapi penanda akhir chunk HTTP belum tiba sampai batas waktu habis.</string>
     <string name="key_test_timeout_recovery_chunk_terminator">Periksa jaringan atau proxy perantara lalu ulangi uji kunci dan laporkan kode tahap ini.</string>
-    <string name="settings_model_card_title">Model &amp; batas langkah</string>
-    <string name="settings_live_card_title">Otak Live, memori &amp; mode game</string>
+    <string name="settings_model_card_title">Pengaturan lanjutan (Mode Teks REST)</string>
+    <string name="settings_advanced_expand">Buka</string>
+    <string name="settings_advanced_collapse">Tutup</string>
+    <string name="settings_advanced_hint">Dipakai untuk perintah teks dan tombol Uji kunci. Mode suara memakai model Live di atas.</string>
+    <string name="settings_live_card_title">Suara Gemini Live &amp; memori</string>
+    <string name="label_live_model">Model suara Gemini Live</string>
+    <string name="live_model_default">gemini-live-1 (Rekomendasi · Default)</string>
+    <string name="live_model_alt">gemini-4-live (Alternatif Live)</string>
     <string name="label_live_thinking">Tingkat berpikir Gemini Live</string>
     <string name="live_thinking_minimal">Cepat (MINIMAL) — respons paling instan</string>
     <string name="live_thinking_low">Seimbang (LOW) — rekomendasi default</string>

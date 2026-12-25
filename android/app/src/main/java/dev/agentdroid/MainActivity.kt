@@ -37,6 +37,7 @@ open class MainActivity : Activity() {
     private lateinit var btnOpenSettings: ImageButton
 
     private lateinit var commandCard: LinearLayout
+    private lateinit var btnStartLive: Button
     private lateinit var inputCommand: EditText
     private lateinit var btnVoiceCommand: ImageButton
     private lateinit var voiceStatusText: TextView
@@ -203,6 +204,7 @@ open class MainActivity : Activity() {
         btnOpenSettings = findViewById(R.id.btnOpenSettings)
 
         commandCard = findViewById(R.id.commandCard)
+        btnStartLive = findViewById(R.id.btnStartLive)
         inputCommand = findViewById(R.id.inputCommand)
         btnVoiceCommand = findViewById(R.id.btnVoiceCommand)
         voiceStatusText = findViewById(R.id.voiceStatusText)
@@ -325,6 +327,7 @@ open class MainActivity : Activity() {
     private fun wireControls() {
         btnOpenSettings.setOnClickListener { openSettings() }
         btnOpenSettingsFromSetup.setOnClickListener { openSettings() }
+        btnStartLive.setOnClickListener { startLiveVoiceFromHero() }
         btnVoiceCommand.setOnClickListener { toggleVoiceInput() }
 
         val fillExample = View.OnClickListener { v ->
@@ -670,6 +673,8 @@ open class MainActivity : Activity() {
     private fun bindStartReadinessBox(input: SetupReadinessInput, state: SetupReadinessState) {
         val blocker = state.startBlocker
         btnStart.isEnabled = blocker == null
+        btnStartLive.visibility = if (input.isOfflineVariant) View.GONE else View.VISIBLE
+        btnStartLive.isEnabled = !input.isOfflineVariant && state.allRequiredReady && !input.isSessionRunning
         if (blocker == null) {
             startReadinessBox.setBackgroundResource(R.drawable.bg_badge_ready)
             startReadinessHint.setTextColor(getColor(R.color.status_ready_text))
@@ -678,6 +683,14 @@ open class MainActivity : Activity() {
             } else {
                 getString(R.string.ready_to_start_summary, input.model, input.maxSteps)
             }
+            btnStartQuickFix.visibility = View.GONE
+            return
+        }
+
+        if (blocker == StartBlocker.EMPTY_COMMAND && !input.isOfflineVariant && state.allRequiredReady) {
+            startReadinessBox.setBackgroundResource(R.drawable.bg_badge_ready)
+            startReadinessHint.setTextColor(getColor(R.color.status_ready_text))
+            startReadinessHint.text = getString(R.string.ready_to_start_live)
             btnStartQuickFix.visibility = View.GONE
             return
         }
@@ -970,6 +983,19 @@ open class MainActivity : Activity() {
         startVoiceListening()
     }
 
+    private fun startLiveVoiceFromHero() {
+        if (!VoiceController.hasRecordAudioPermission(this)) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+            showVoiceStatus(getString(R.string.voice_permission_needed), isError = true)
+            return
+        }
+        if (SessionService.isRunning()) {
+            moveTaskToBack(true)
+            return
+        }
+        beginStartFlow(voiceMode = true, voiceStandby = true, liveMode = true)
+    }
+
     private fun startVoiceListening() {
         val vc = voiceController ?: VoiceController(this).also { voiceController = it }
         showVoiceStatus(getString(R.string.voice_listening), isError = false)
@@ -978,7 +1004,7 @@ open class MainActivity : Activity() {
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     btnVoiceCommand.setBackgroundResource(
-                        if (listening) R.drawable.bg_btn_danger else R.drawable.bg_btn_primary,
+                        if (listening) R.drawable.bg_btn_danger else R.drawable.bg_btn_secondary,
                     )
                 }
             },
@@ -992,7 +1018,7 @@ open class MainActivity : Activity() {
             onFinalText = { finalText ->
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    btnVoiceCommand.setBackgroundResource(R.drawable.bg_btn_primary)
+                    btnVoiceCommand.setBackgroundResource(R.drawable.bg_btn_secondary)
                     if (VoiceCommandParser.isStopCommand(finalText)) {
                         voiceStatusText.visibility = View.GONE
                         requestStop()
@@ -1010,7 +1036,7 @@ open class MainActivity : Activity() {
             onError = { msg ->
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    btnVoiceCommand.setBackgroundResource(R.drawable.bg_btn_primary)
+                    btnVoiceCommand.setBackgroundResource(R.drawable.bg_btn_secondary)
                     showVoiceStatus(msg, isError = true)
                 }
             },

@@ -4,26 +4,26 @@
         <shape android:shape="rectangle">
             <solid android:color="@color/btn_primary_disabled" />
             <stroke android:width="@dimen/stroke_thin" android:color="@color/border_subtle" />
-            <corners android:radius="@dimen/radius_sm" />
+            <corners android:radius="@dimen/radius_md" />
         </shape>
     </item>
     <item android:state_pressed="true">
         <shape android:shape="rectangle">
             <solid android:color="@color/btn_primary_pressed" />
-            <corners android:radius="@dimen/radius_sm" />
+            <corners android:radius="@dimen/radius_md" />
         </shape>
     </item>
     <item android:state_focused="true">
         <shape android:shape="rectangle">
             <solid android:color="@color/btn_primary" />
-            <stroke android:width="@dimen/stroke_focus" android:color="@color/border_focus" />
-            <corners android:radius="@dimen/radius_sm" />
+            <stroke android:width="@dimen/stroke_focus" android:color="@color/text_muted" />
+            <corners android:radius="@dimen/radius_md" />
         </shape>
     </item>
     <item>
         <shape android:shape="rectangle">
             <solid android:color="@color/btn_primary" />
-            <corners android:radius="@dimen/radius_sm" />
+            <corners android:radius="@dimen/radius_md" />
         </shape>
     </item>
 </selector>
