@@ -47,6 +47,69 @@ data class SetupReadinessState(
     val shouldAutoCollapseSetup: Boolean,
 )
 
+enum class SessionUiPhase {
+    IDLE,
+    ACTIVE,
+    PAUSED,
+    WAITING_CONFIRM,
+}
+
+data class SessionUiSnapshot(
+    val phase: SessionUiPhase = SessionUiPhase.IDLE,
+    val statusText: String = "Siaga",
+    // Volatile RAM-only provider Done summary; never persisted, logged, or placed on HUD.
+    val transientDoneSummary: String? = null,
+) {
+    val isActiveSession: Boolean
+        get() = phase != SessionUiPhase.IDLE
+}
+
+object SetupSummaryFormatter {
+    fun buildCompactSummary(input: SetupReadinessInput, state: SetupReadinessState): String {
+        val rw = if (input.capabilities?.retrieveWindows == true) 1 else 0
+        val rc = if (input.capabilities?.retrieveContent == true) 1 else 0
+        val a11yFullOk = input.accessibilityConnected && rw == 1 && rc == 1
+
+        if (state.allRequiredReady) {
+            val base = if (input.isOfflineVariant) {
+                "${state.completedRequired}/${state.totalRequired} prasyarat wajib siap · Aksesibilitas (rw=$rw rc=$rc) · Overlay · Mode offline · Persetujuan."
+            } else {
+                "${state.completedRequired}/${state.totalRequired} prasyarat wajib siap · Aksesibilitas (rw=$rw rc=$rc) · Overlay · Kunci API · Persetujuan."
+            }
+            val optionalNotes = mutableListOf<String>()
+            if (input.notificationPermissionRequired && !input.notificationGranted) {
+                optionalNotes.add("izin notifikasi")
+            }
+            if (!input.batteryExempted) {
+                optionalNotes.add("optimasi baterai")
+            }
+            return if (optionalNotes.isEmpty()) {
+                base
+            } else {
+                "$base\nCatatan opsional: ${optionalNotes.joinToString(", ")}"
+            }
+        }
+
+        val readyItems = mutableListOf<String>()
+        val missingItems = mutableListOf<String>()
+        if (a11yFullOk) {
+            readyItems.add("Aksesibilitas (rw=$rw rc=$rc)")
+        } else if (input.accessibilityConnected) {
+            missingItems.add("Flag Aksesibilitas (rw/rc)")
+        } else {
+            missingItems.add("Aksesibilitas")
+        }
+        if (input.overlayGranted) readyItems.add("Overlay") else missingItems.add("Overlay")
+        if (!input.isOfflineVariant) {
+            if (input.hasApiKey) readyItems.add("Kunci API") else missingItems.add("Kunci API")
+        }
+        if (input.consentGranted) readyItems.add("Persetujuan") else missingItems.add("Persetujuan")
+
+        val readyPart = if (readyItems.isNotEmpty()) " · Sudah siap: ${readyItems.joinToString(", ")}" else ""
+        return "${state.completedRequired}/${state.totalRequired} prasyarat wajib siap$readyPart · Belum siap: ${missingItems.joinToString(", ")}."
+    }
+}
+
 object SetupReadinessEvaluator {
 
     fun evaluate(input: SetupReadinessInput): SetupReadinessState {

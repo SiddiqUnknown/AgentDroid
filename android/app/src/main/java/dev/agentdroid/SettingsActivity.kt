@@ -125,10 +125,9 @@ class SettingsActivity : Activity() {
             }
             try {
                 KeyStoreVault.saveApiKey(this, raw)
-                val model = inputModel.text?.toString()?.trim().orEmpty().ifEmpty { KeyStoreVault.DEFAULT_MODEL }
-                KeyStoreVault.saveModel(this, model)
+                val savedModel = KeyStoreVault.loadModel(this)
                 inputApiKey.setText("")
-                refreshKeyStatus(model, KeyStoreVault.loadMaxSteps(this))
+                refreshKeyStatus(savedModel, KeyStoreVault.loadMaxSteps(this))
                 apiTestOutput.text = getString(R.string.msg_key_saved)
                 apiTestOutput.setTextColor(getColor(R.color.status_ready_text))
             } catch (_: Exception) {
@@ -210,9 +209,11 @@ class SettingsActivity : Activity() {
         return true
     }
 
+    internal fun readKeyTestModelInMemory(): String =
+        inputModel.text?.toString()?.trim().orEmpty().ifEmpty { KeyStoreVault.loadModel(this) }
+
     private fun runExplicitApiKeyTest() {
-        val model = inputModel.text?.toString()?.trim().orEmpty().ifEmpty { KeyStoreVault.DEFAULT_MODEL }
-        KeyStoreVault.saveModel(this, model)
+        val model = readKeyTestModelInMemory()
         val typed = inputApiKey.text?.toString()?.trim().orEmpty()
         val keyToTest = typed.ifEmpty { KeyStoreVault.loadApiKey(this).orEmpty() }
         if (keyToTest.isEmpty()) {

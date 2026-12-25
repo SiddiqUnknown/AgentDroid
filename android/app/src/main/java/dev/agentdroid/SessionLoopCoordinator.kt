@@ -65,6 +65,7 @@ class SessionLoopCoordinator(
             val confirmId: String,
             val summary: String,
             val reason: String,
+            val riskCategory: String = "",
         ) : StepResult()
         data class PausedByCore(
             val reason: String,
@@ -99,6 +100,12 @@ class SessionLoopCoordinator(
         fun runSingleStep(): StepResult
         fun executeAndReportAction(actionId: String, payload: Any?, expectedGeomSeq: Long): ExecutionResult
         fun showConfirmationCardSync(confirmId: String, summary: String, reason: String): Boolean
+        fun showConfirmationCardSync(
+            confirmId: String,
+            summary: String,
+            reason: String,
+            riskCategory: String,
+        ): Boolean = showConfirmationCardSync(confirmId, summary, reason)
         fun hideConfirmationCard()
         fun resolveConfirmation(confirmId: String, approved: Boolean, expiredByTimer: Boolean): ResolveResult
         fun resumeCore(): Boolean
@@ -106,6 +113,8 @@ class SessionLoopCoordinator(
         fun updateNotification(text: String)
         fun emitStatus(status: String)
         fun onTerminalStop(reason: String)
+        fun onSessionPhaseChanged(phase: SessionUiPhase, statusText: String) = Unit
+        fun onSessionDoneSummary(summary: String) = Unit
         fun recordPauseDiagnostic(diagnostic: LocalDiagnostic) = Unit
         fun recordEndDiagnostic(diagnostic: LocalDiagnostic) = Unit
     }
@@ -214,6 +223,10 @@ class SessionLoopCoordinator(
 
             when (res) {
                 is ResolveResult.ApprovedReadyToExecute -> {
+                    port.onSessionPhaseChanged(
+                        SessionUiPhase.ACTIVE,
+                        "Menjalankan tindakan terkonfirmasi...",
+                    )
                     val exec = port.executeAndReportAction(
                         res.actionId,
                         res.payload,
@@ -226,6 +239,8 @@ class SessionLoopCoordinator(
                         is ExecutionResult.CompletedContinue -> {
                             port.updateHud("Listening")
                             port.updateNotification("Listening · Tap Stop or Volume key to abort")
+                            port.emitStatus("Aktif · Mendengarkan")
+                            port.onSessionPhaseChanged(SessionUiPhase.ACTIVE, "Aktif · Mendengarkan")
                             scheduleNextStepOnWorker(400L)
                         }
                         is ExecutionResult.AbortedStale -> Unit
@@ -240,11 +255,14 @@ class SessionLoopCoordinator(
                         "Action cancelled by user; continuing."
                     }
                     port.emitStatus(msg)
+                    port.onSessionPhaseChanged(SessionUiPhase.ACTIVE, msg)
                     scheduleNextStepOnWorker(350L)
                 }
                 is ResolveResult.RejectedStale -> {
                     port.updateHud("Listening")
-                    port.emitStatus("Rejected stale confirmation: ${res.reason}")
+                    val msg = "Rejected stale confirmation: ${res.reason}"
+                    port.emitStatus(msg)
+                    port.onSessionPhaseChanged(SessionUiPhase.ACTIVE, msg)
                     scheduleNextStepOnWorker(350L)
                 }
                 is ResolveResult.FatalError -> {
@@ -276,6 +294,7 @@ class SessionLoopCoordinator(
                     port.updateHud("Listening", showActionButton = false)
                     port.updateNotification("Listening · Retrying observation")
                     port.emitStatus("Retrying local check.")
+                    port.onSessionPhaseChanged(SessionUiPhase.ACTIVE, "Retrying local check.")
                     scheduleNextStepOnWorker(150L)
                 }
                 PauseOrigin.RUST_CORE_PAUSED -> {
@@ -287,6 +306,7 @@ class SessionLoopCoordinator(
                         port.updateHud("Listening", showActionButton = false)
                         port.updateNotification("Listening · Resumed")
                         port.emitStatus("Resumed session.")
+                        port.onSessionPhaseChanged(SessionUiPhase.ACTIVE, "Resumed session.")
                         scheduleNextStepOnWorker(250L)
                     } else {
                         terminateOnWorker(
@@ -316,6 +336,7 @@ class SessionLoopCoordinator(
             port.recordEndDiagnostic(endDiag)
         }
         port.hideConfirmationCard()
+        port.onSessionPhaseChanged(SessionUiPhase.IDLE, reason)
         port.onTerminalStop(reason)
     }
 
@@ -336,7 +357,9 @@ class SessionLoopCoordinator(
         port.recordPauseDiagnostic(diag)
         port.updateHud(diag.formatHudLabel("Paused"), showActionButton = true, actionButtonLabel = "Retry")
         port.updateNotification(diag.formatNotification())
-        port.emitStatus(diag.formatSummaryLine())
+        val summary = diag.formatSummaryLine()
+        port.emitStatus(summary)
+        port.onSessionPhaseChanged(SessionUiPhase.PAUSED, summary)
     }
 
     private fun handleGeometryOnWorker(eventSeq: Long, reason: String) {
@@ -368,17 +391,21 @@ class SessionLoopCoordinator(
             cancelVisibilityTimer()
             waitingForVisibility = false
             if (pauseOrigin == PauseOrigin.NONE && newState == CoreState.LISTENING) {
+                val msg = "Display verified: $reason"
                 port.updateHud("Listening", showActionButton = false)
                 port.updateNotification("Listening · Display updated")
-                port.emitStatus("Display verified: $reason")
+                port.emitStatus(msg)
+                port.onSessionPhaseChanged(SessionUiPhase.ACTIVE, msg)
                 scheduleNextStepOnWorker(250L)
             }
         } else if (!liveGeom.contentVisible) {
+            val msg = "Waiting for display visibility: $reason"
             waitingForVisibility = true
             cancelStepDelayTimerAndClearSlot()
             port.updateHud("Waiting display...", showActionButton = false)
             port.updateNotification("Waiting for display visibility...")
-            port.emitStatus("Waiting for display visibility: $reason")
+            port.emitStatus(msg)
+            port.onSessionPhaseChanged(SessionUiPhase.PAUSED, msg)
             scheduleVisibilityTimeoutOnWorker(reason)
         } else {
             terminateOnWorker("Stopped fail-closed: capture geometry unverified ($reason)")
@@ -492,6 +519,7 @@ class SessionLoopCoordinator(
                     is ExecutionResult.CompletedContinue -> {
                         port.updateHud("Listening", showActionButton = false)
                         port.updateNotification("Listening · Tap Stop or Volume key to abort")
+                        port.onSessionPhaseChanged(SessionUiPhase.ACTIVE, "Aktif · Mendengarkan")
                         scheduleNextStepOnWorker(400L)
                     }
                     is ExecutionResult.AbortedStale -> Unit
@@ -563,6 +591,7 @@ class SessionLoopCoordinator(
                     result.confirmId,
                     result.summary,
                     result.reason,
+                    result.riskCategory,
                 )
                 if (!displayed || geometryEventSeq.get() != geomSeqBeforeStep || stopped.get()) {
                     waitingForConfirm = false
@@ -581,8 +610,10 @@ class SessionLoopCoordinator(
                     return
                 }
                 scheduleConfirmTimeoutOnWorker(result.confirmId)
-                port.updateNotification("Waiting Confirm: ${result.summary}")
-                port.emitStatus("Waiting Confirm: ${result.summary}")
+                val confirmMsg = "Waiting Confirm: ${result.summary}"
+                port.updateNotification(confirmMsg)
+                port.emitStatus(confirmMsg)
+                port.onSessionPhaseChanged(SessionUiPhase.WAITING_CONFIRM, "Menunggu konfirmasi tindakan berisiko")
             }
             is StepResult.PausedByCore -> {
                 emptyFrameRetries = 0
@@ -597,11 +628,15 @@ class SessionLoopCoordinator(
                     actionButtonLabel = "Resume",
                 )
                 port.updateNotification(diag.formatNotification())
-                port.emitStatus(diag.formatSummaryLine())
+                val summary = diag.formatSummaryLine()
+                port.emitStatus(summary)
+                port.onSessionPhaseChanged(SessionUiPhase.PAUSED, summary)
             }
             is StepResult.Done -> {
                 emptyFrameRetries = 0
                 resetFocusRetryBudget()
+                // Store Done summary strictly via volatile callback (never logged or persisted).
+                port.onSessionDoneSummary(result.summary)
                 val diag = LocalDiagnostic(DiagPhase.STOP, DiagCode.DONE)
                 port.emitStatus(diag.formatSummaryLine())
                 terminateOnWorker(diag.formatNotification(), diag)

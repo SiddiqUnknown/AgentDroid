@@ -8,9 +8,11 @@
     <string name="mode_badge_gemini">Gemini HTTP</string>
     <string name="cd_open_settings">Buka pengaturan model, kunci API, dan batas langkah</string>
     <string name="command_section_title">Perintah agen</string>
-    <string name="command_section_subtitle">Tulis tugas yang ingin dijalankan di layar. Tekan contoh di bawah untuk mengisi cepat.</string>
+    <string name="command_section_subtitle">Tulis tugas yang ingin dijalankan di layar, atau buka contoh perintah di bawah.</string>
     <string name="command_hint">Contoh: Buka Setelan lalu cek versi Android</string>
     <string name="command_examples_label">Contoh perintah</string>
+    <string name="examples_expand">Lihat contoh perintah</string>
+    <string name="examples_collapse">Sembunyikan contoh perintah</string>
     <string name="example_gemini_1">Buka Setelan lalu cek versi Android</string>
     <string name="example_gemini_2">Buka Jam lalu cek alarm yang aktif</string>
     <string name="example_gemini_3">Buka Kalkulator lalu hitung 245 x 18</string>
@@ -85,7 +87,7 @@
 
     <!-- Privacy disclosure & consent -->
     <string name="privacy_title">Pengungkapan privasi &amp; persetujuan</string>
-    <string name="privacy_disclosure">Saat Anda menekan Mulai sesi, AgentDroid mengirimkan data berikut langsung ke Google Gemini (generativelanguage.googleapis.com) menggunakan kunci API Anda sendiri:\n• Tangkapan layar JPEG diperkecil (maks. 1280 px)\n• Ringkasan hierarki UI (pruned UI tree)\n• Perintah Anda dan hasil langkah sebelumnya\n\nArea sensitif (password, OTP/kode verifikasi, keyboard IME, notifikasi/overlay sistem) disamarkan dan layar terlindungi/gelap dijeda otomatis. Tidak ada data yang dikirim saat siaga. Mencabut centang persetujuan langsung menghentikan sesi aktif.</string>
+    <string name="privacy_disclosure">Saat Anda menekan Mulai sesi, AgentDroid mengirimkan data berikut langsung ke Google Gemini (generativelanguage.googleapis.com) menggunakan kunci API Anda sendiri:\n• Tangkapan layar JPEG diperkecil (maks. 1280 px)\n• Ringkasan hierarki UI (pruned UI tree)\n• Perintah Anda dan hasil langkah sebelumnya\n\nArea sensitif (password, OTP/kode verifikasi, keyboard IME, notifikasi/overlay sistem) disamarkan dan layar terlindungi/gelap dijeda otomatis. Tidak ada data layar yang dikirim saat siaga (hanya tombol Uji kunci di Pengaturan yang secara eksplisit mengirim tes konektivitas teks singkat tanpa data layar). Mencabut centang persetujuan langsung menghentikan sesi aktif.</string>
     <string name="consent_checkbox">Saya memahami data layar yang dikirim di atas dan menyetujui pengiriman tangkapan layar tersamarkan serta ringkasan UI ke Google Gemini selama sesi aktif.</string>
 
     <!-- Session status, pause guidance & final result -->
@@ -93,6 +95,11 @@
     <string name="state_idle">Siaga</string>
     <string name="state_active">Aktif</string>
     <string name="state_paused">Dijeda</string>
+    <string name="state_waiting_confirm">Menunggu konfirmasi</string>
+    <string name="done_summary_heading">Ringkasan hasil tugas (sementara)</string>
+    <string name="diag_detail_show">Detail</string>
+    <string name="diag_detail_hide">Sembunyikan detail</string>
+    <string name="msg_pending_start_cancelled">Permintaan mulai sesi dibatalkan.</string>
     <string name="emergency_stop_hint">Berhenti darurat: tekan Hentikan sesi di HUD, notifikasi, halaman ini, atau tombol Volume Naik/Turun.</string>
     <string name="pause_box_heading">Alasan jeda terakhir &amp; cara pulih</string>
     <string name="end_box_heading">Hasil akhir sesi terakhir</string>
@@ -111,9 +118,10 @@
     <string name="settings_key_security_note">Layar ini dilindungi FLAG_SECURE. Kunci tidak pernah disimpan ke savedInstanceState, backup, log, atau Intent.</string>
     <string name="settings_key_offline_notice">Varian uji offline: izin INTERNET dihapus sehingga kunci API tidak diperlukan dan tombol uji kunci dinonaktifkan.</string>
     <string name="label_api_key">Input kunci API</string>
-    <string name="hint_api_key">Tempel kunci API Gemini (akan dienkripsi)</string>
+    <string name="hint_api_key">Kunci API Gemini</string>
     <string name="btn_save_key">Simpan kunci</string>
     <string name="btn_test_key">Uji kunci</string>
+    <string name="settings_test_key_transparency_note">Uji kunci secara eksplisit mengirim prompt uji konektivitas singkat (\"Reply with OK.\") tanpa data layar ke Gemini. Tombol ini dan Simpan kunci tidak mengubah pilihan model atau batas langkah yang tersimpan.</string>
     <string name="btn_clear_key">Hapus kunci</string>
     <string name="msg_key_empty">Masukkan kunci API Gemini terlebih dahulu.</string>
     <string name="msg_key_saved">Kunci terenkripsi disimpan di Android Keystore (••••••••).</string>

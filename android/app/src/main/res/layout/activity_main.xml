@@ -69,7 +69,7 @@
             android:id="@+id/commandCard"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/space_16"
+            android:layout_marginTop="@dimen/space_12"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
             android:padding="@dimen/space_16">
@@ -101,59 +101,81 @@
                 android:gravity="top|start"
                 android:hint="@string/command_hint"
                 android:inputType="textMultiLine|textCapSentences"
-                android:minHeight="96dp"
-                android:minLines="3"
+                android:minHeight="76dp"
+                android:minLines="2"
                 android:padding="@dimen/space_12"
                 android:textColor="@color/text_primary"
                 android:textColorHint="@color/text_muted"
                 android:textSize="15sp" />
 
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_12"
-                android:text="@string/command_examples_label"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-
             <Button
-                android:id="@+id/chipExample1"
-                style="@style/AgentDroid.ButtonChip"
+                android:id="@+id/btnToggleExamples"
+                style="@style/AgentDroid.ButtonSecondary"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/space_8"
-                android:text="@string/example_gemini_1" />
+                android:minHeight="@dimen/touch_min"
+                android:text="@string/examples_expand"
+                android:textSize="13sp" />
 
-            <Button
-                android:id="@+id/chipExample2"
-                style="@style/AgentDroid.ButtonChip"
+            <LinearLayout
+                android:id="@+id/examplesContainer"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/space_8"
-                android:text="@string/example_gemini_2" />
+                android:orientation="vertical"
+                android:visibility="gone">
 
-            <Button
-                android:id="@+id/chipExample3"
-                style="@style/AgentDroid.ButtonChip"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_8"
-                android:text="@string/example_gemini_3" />
+                <Button
+                    android:id="@+id/chipExample1"
+                    style="@style/AgentDroid.ButtonChip"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/example_gemini_1" />
+
+                <Button
+                    android:id="@+id/chipExample2"
+                    style="@style/AgentDroid.ButtonChip"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_8"
+                    android:text="@string/example_gemini_2" />
+
+                <Button
+                    android:id="@+id/chipExample3"
+                    style="@style/AgentDroid.ButtonChip"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_8"
+                    android:text="@string/example_gemini_3" />
+            </LinearLayout>
 
             <Button
                 android:id="@+id/btnStart"
                 style="@style/AgentDroid.ButtonPrimary"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_16"
+                android:layout_marginTop="@dimen/space_12"
                 android:text="@string/btn_start_session" />
+
+            <!-- Permission / pending-start cancellation notice, separated strictly from session state -->
+            <TextView
+                android:id="@+id/startPermissionNotice"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_8"
+                android:accessibilityLiveRegion="polite"
+                android:background="@drawable/bg_badge_warn"
+                android:padding="@dimen/space_12"
+                android:textColor="@color/status_warn_text"
+                android:textSize="13sp"
+                android:visibility="gone" />
 
             <LinearLayout
                 android:id="@+id/startReadinessBox"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_12"
+                android:layout_marginTop="@dimen/space_8"
                 android:background="@drawable/bg_badge_warn"
                 android:orientation="vertical"
                 android:padding="@dimen/space_12">
@@ -178,12 +200,234 @@
             </LinearLayout>
         </LinearLayout>
 
-        <!-- Card 2: Guided Setup / Onboarding (auto-collapses when required prerequisites are ready) -->
+        <!-- Card 2: Session Status, Transient Done Summary, Pause Reason + Recovery, Final Result -->
+        <LinearLayout
+            android:id="@+id/sessionStatusCard"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/space_12"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="@dimen/space_16">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/session_section_title"
+                    android:textColor="@color/text_primary"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/sessionStateBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="@dimen/space_8"
+                    android:background="@drawable/bg_badge_info"
+                    android:paddingStart="@dimen/space_8"
+                    android:paddingTop="@dimen/space_4"
+                    android:paddingEnd="@dimen/space_8"
+                    android:paddingBottom="@dimen/space_4"
+                    android:text="@string/state_idle"
+                    android:textColor="@color/status_info_text"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/statusBanner"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_8"
+                android:accessibilityLiveRegion="polite"
+                android:text="Gemini HTTP · Siaga"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/sessionLogText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_4"
+                android:text="@string/emergency_stop_hint"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
+            <!-- Transient Done summary from provider (RAM-only, FLAG_SECURE, cleared on new start/revoke) -->
+            <LinearLayout
+                android:id="@+id/doneSummaryBox"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_12"
+                android:background="@drawable/bg_card_highlight"
+                android:orientation="vertical"
+                android:padding="@dimen/space_12"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/done_summary_heading"
+                    android:textColor="@color/status_info_text"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/doneSummaryText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:saveEnabled="false"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <Button
+                android:id="@+id/btnStop"
+                style="@style/AgentDroid.ButtonDanger"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_12"
+                android:enabled="false"
+                android:text="@string/btn_stop_session"
+                android:textColor="@color/text_disabled" />
+
+            <!-- Pause Reason + Recovery -->
+            <LinearLayout
+                android:id="@+id/pauseGuideBox"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_12"
+                android:background="@drawable/bg_input"
+                android:orientation="vertical"
+                android:padding="@dimen/space_12"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/pause_box_heading"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/pauseTitleText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:textColor="@color/status_warn_text"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/pauseExplanationText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/pauseRecoveryText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:textColor="@color/status_info_text"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <!-- Final Session Result -->
+            <LinearLayout
+                android:id="@+id/endGuideBox"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_12"
+                android:background="@drawable/bg_input"
+                android:orientation="vertical"
+                android:padding="@dimen/space_12">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/end_box_heading"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/endTitleText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/endExplanationText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <!-- Collapsible technical diagnostic details (hidden by default) -->
+            <Button
+                android:id="@+id/btnToggleDiagDetail"
+                style="@style/AgentDroid.ButtonSecondary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_12"
+                android:minHeight="@dimen/touch_min"
+                android:text="@string/diag_detail_show"
+                android:textSize="13sp" />
+
+            <LinearLayout
+                android:id="@+id/diagDetailContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_8"
+                android:background="@drawable/bg_input"
+                android:orientation="vertical"
+                android:padding="@dimen/space_12"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/diagLastPauseText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Last Pause: None"
+                    android:textColor="@color/text_muted"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/diagLastEndText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:text="Last Session End: None"
+                    android:textColor="@color/text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Card 3: Guided Setup / Onboarding (auto-collapses when required prerequisites are ready) -->
         <LinearLayout
             android:id="@+id/setupCard"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/space_16"
+            android:layout_marginTop="@dimen/space_12"
+            android:layout_marginBottom="@dimen/space_20"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
             android:padding="@dimen/space_16">
@@ -247,7 +491,7 @@
                     android:textSize="13sp" />
             </LinearLayout>
 
-            <!-- Compact ready summary shown when collapsed -->
+            <!-- Compact honest summary shown when collapsed -->
             <TextView
                 android:id="@+id/setupCompactSummary"
                 android:layout_width="match_parent"
@@ -317,9 +561,10 @@
 
                 <!-- 1. Accessibility -->
                 <LinearLayout
+                    android:id="@+id/rowAccessibility"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_16"
+                    android:layout_marginTop="@dimen/space_12"
                     android:background="@drawable/bg_input"
                     android:orientation="vertical"
                     android:padding="@dimen/space_12">
@@ -377,6 +622,7 @@
 
                 <!-- 2. Overlay -->
                 <LinearLayout
+                    android:id="@+id/rowOverlay"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="@dimen/space_12"
@@ -448,6 +694,7 @@
 
                 <!-- 4. Battery Optimization -->
                 <LinearLayout
+                    android:id="@+id/rowBattery"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="@dimen/space_12"
@@ -483,6 +730,7 @@
 
                 <!-- 5. API Key & Model (link to Settings screen) -->
                 <LinearLayout
+                    android:id="@+id/rowApiKey"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="@dimen/space_12"
@@ -548,10 +796,13 @@
                             android:src="@drawable/ic_shield" />
 
                         <TextView
+                            android:id="@+id/privacyDisclosureTitle"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_marginStart="@dimen/space_8"
                             android:layout_weight="1"
+                            android:focusable="true"
+                            android:focusableInTouchMode="true"
                             android:text="@string/privacy_title"
                             android:textColor="@color/status_info_text"
                             android:textSize="14sp"
@@ -579,175 +830,6 @@
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
                 </LinearLayout>
-            </LinearLayout>
-        </LinearLayout>
-
-        <!-- Card 3: Session Status, Pause Reason + Recovery, Final Result -->
-        <LinearLayout
-            android:id="@+id/sessionStatusCard"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/space_16"
-            android:layout_marginBottom="@dimen/space_20"
-            android:background="@drawable/bg_card"
-            android:orientation="vertical"
-            android:padding="@dimen/space_16">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/session_section_title"
-                    android:textColor="@color/text_primary"
-                    android:textSize="16sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/sessionStateBadge"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="@dimen/space_8"
-                    android:background="@drawable/bg_badge_info"
-                    android:paddingStart="@dimen/space_8"
-                    android:paddingTop="@dimen/space_4"
-                    android:paddingEnd="@dimen/space_8"
-                    android:paddingBottom="@dimen/space_4"
-                    android:text="@string/state_idle"
-                    android:textColor="@color/status_info_text"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-
-            <TextView
-                android:id="@+id/statusBanner"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_8"
-                android:accessibilityLiveRegion="polite"
-                android:text="Gemini HTTP · Siaga"
-                android:textColor="@color/text_primary"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/sessionLogText"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_4"
-                android:text="@string/emergency_stop_hint"
-                android:textColor="@color/text_secondary"
-                android:textSize="12sp" />
-
-            <Button
-                android:id="@+id/btnStop"
-                style="@style/AgentDroid.ButtonDanger"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_12"
-                android:text="@string/btn_stop_session" />
-
-            <!-- Pause Reason + Recovery -->
-            <LinearLayout
-                android:id="@+id/pauseGuideBox"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_12"
-                android:background="@drawable/bg_input"
-                android:orientation="vertical"
-                android:padding="@dimen/space_12">
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/pause_box_heading"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/pauseTitleText"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_4"
-                    android:textColor="@color/status_warn_text"
-                    android:textSize="14sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/pauseExplanationText"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_4"
-                    android:textColor="@color/text_primary"
-                    android:textSize="13sp" />
-
-                <TextView
-                    android:id="@+id/pauseRecoveryText"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_4"
-                    android:textColor="@color/status_info_text"
-                    android:textSize="13sp" />
-
-                <TextView
-                    android:id="@+id/diagLastPauseText"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_8"
-                    android:text="Last Pause: None"
-                    android:textColor="@color/text_muted"
-                    android:textSize="12sp" />
-            </LinearLayout>
-
-            <!-- Final Session Result -->
-            <LinearLayout
-                android:id="@+id/endGuideBox"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_12"
-                android:background="@drawable/bg_input"
-                android:orientation="vertical"
-                android:padding="@dimen/space_12">
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/end_box_heading"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/endTitleText"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_4"
-                    android:textColor="@color/text_primary"
-                    android:textSize="14sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/endExplanationText"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_4"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="13sp" />
-
-                <TextView
-                    android:id="@+id/diagLastEndText"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_8"
-                    android:text="Last Session End: None"
-                    android:textColor="@color/text_muted"
-                    android:textSize="12sp" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

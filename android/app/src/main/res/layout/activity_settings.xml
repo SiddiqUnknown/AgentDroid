@@ -170,6 +170,15 @@
                 android:minHeight="@dimen/touch_min"
                 android:text="@string/btn_test_key" />
 
+            <TextView
+                android:id="@+id/testKeyTransparencyNote"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_4"
+                android:text="@string/settings_test_key_transparency_note"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
             <Button
                 android:id="@+id/btnClearKey"
                 style="@style/AgentDroid.ButtonSecondary"

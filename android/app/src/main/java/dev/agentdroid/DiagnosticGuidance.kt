@@ -420,3 +420,63 @@ object DiagnosticGuidance {
         }
     }
 }
+
+data class LocalizedRisk(
+    val categoryLabel: String,
+    val explanation: String,
+)
+
+/**
+ * Translates Rust risk categories into natural Indonesian copy so the HUD confirmation card
+ * never exposes raw snake_case identifiers.
+ */
+object RiskCategoryLocalizer {
+
+    private val KNOWN_KEYS = listOf(
+        "payment_or_purchase",
+        "send_or_submit",
+        "destructive_action",
+        "untagged_target",
+        "ambiguous_target",
+    )
+
+    fun localize(riskCategory: String, rawReason: String): LocalizedRisk {
+        val cat = riskCategory.trim().lowercase()
+        val reasonLower = rawReason.trim().lowercase()
+        val key = when {
+            cat in KNOWN_KEYS -> cat
+            else -> KNOWN_KEYS.firstOrNull { reasonLower.contains(it) }.orEmpty()
+        }
+        return when (key) {
+            "payment_or_purchase" -> LocalizedRisk(
+                categoryLabel = "Pembayaran atau transaksi",
+                explanation = "Tindakan ini terkait pembayaran, transfer, atau pembelian.",
+            )
+            "send_or_submit" -> LocalizedRisk(
+                categoryLabel = "Pengiriman atau persetujuan",
+                explanation = "Tindakan ini akan mengirim pesan, mengunggah, atau menyetujui formulir.",
+            )
+            "destructive_action" -> LocalizedRisk(
+                categoryLabel = "Tindakan penghapusan atau perubahan permanen",
+                explanation = "Tindakan ini dapat menghapus data, mencopot aplikasi, atau mengubah setelan secara permanen.",
+            )
+            "untagged_target" -> LocalizedRisk(
+                categoryLabel = "Target layar tidak berlabel",
+                explanation = "Koordinat ketukan tidak cocok dengan tombol terverifikasi di pohon Aksesibilitas.",
+            )
+            "ambiguous_target" -> LocalizedRisk(
+                categoryLabel = "Beberapa target tumpang tindih",
+                explanation = "Ada lebih dari satu kontrol interaktif di posisi yang sama; pastikan target benar.",
+            )
+            else -> LocalizedRisk(
+                categoryLabel = "Tindakan perlu konfirmasi",
+                explanation = "Sistem mendeteksi tindakan berisiko yang memerlukan persetujuan langsung Anda.",
+            )
+        }
+    }
+
+    fun formatForHud(riskCategory: String, rawReason: String): String {
+        val localized = localize(riskCategory, rawReason)
+        return "Kategori: ${localized.categoryLabel}\n${localized.explanation}"
+    }
+}

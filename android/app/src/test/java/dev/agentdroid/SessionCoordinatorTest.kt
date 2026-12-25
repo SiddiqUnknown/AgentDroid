@@ -44,6 +44,9 @@ class SessionCoordinatorTest {
         val terminalStops = CopyOnWriteArrayList<String>()
         val pauseDiags = CopyOnWriteArrayList<LocalDiagnostic>()
         val endDiags = CopyOnWriteArrayList<LocalDiagnostic>()
+        val phaseChanges = CopyOnWriteArrayList<Pair<SessionUiPhase, String>>()
+        val doneSummaries = CopyOnWriteArrayList<String>()
+        val confirmRiskCategories = CopyOnWriteArrayList<String>()
 
         var consentGranted: Boolean = true
         var durationExceeded: Boolean = false
@@ -99,6 +102,16 @@ class SessionCoordinatorTest {
             return showConfirmSucceeds
         }
 
+        override fun showConfirmationCardSync(
+            confirmId: String,
+            summary: String,
+            reason: String,
+            riskCategory: String,
+        ): Boolean {
+            confirmRiskCategories.add(riskCategory)
+            return showConfirmationCardSync(confirmId, summary, reason)
+        }
+
         override fun hideConfirmationCard() {
             hideConfirmCalls.incrementAndGet()
         }
@@ -133,6 +146,14 @@ class SessionCoordinatorTest {
 
         override fun recordEndDiagnostic(diagnostic: LocalDiagnostic) {
             endDiags.add(diagnostic)
+        }
+
+        override fun onSessionPhaseChanged(phase: SessionUiPhase, statusText: String) {
+            phaseChanges.add(phase to statusText)
+        }
+
+        override fun onSessionDoneSummary(summary: String) {
+            doneSummaries.add(summary)
         }
 
         fun drainWorker() {
@@ -531,5 +552,118 @@ class SessionCoordinatorTest {
         assertEquals(DiagCode.USER_STOP_VOL, coord.lastEndDiagnostic?.code)
         assertEquals(1, port.pauseDiags.size)
         assertEquals(1, port.endDiags.size)
+    }
+
+    @Test
+    fun scenario13_localPauseSecureDarkEmitsExplicitPausedPhase() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port)
+        port.nextStepHandler = {
+            SessionLoopCoordinator.StepResult.LocalPaused(
+                LocalDiagnostic(DiagPhase.PRE, DiagCode.PROT_SECURE_DARK),
+            )
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+
+        assertEquals(SessionLoopCoordinator.PauseOrigin.LOCAL_OBSERVATION_PAUSED, coord.pauseOrigin)
+        assertFalse(port.phaseChanges.isEmpty())
+        assertEquals(SessionUiPhase.PAUSED, port.phaseChanges.last().first)
+        assertTrue(port.phaseChanges.last().second.contains("PRE:PROT_SECURE_DARK"))
+    }
+
+    @Test
+    fun scenario14_postConfirmTransitionsExitWaitingConfirmExplicitlyToActive() {
+        // Approved path
+        val portApproved = TestPort()
+        val coordApproved = SessionLoopCoordinator(portApproved)
+        var step = 0
+        portApproved.nextStepHandler = {
+            step += 1
+            if (step == 1) {
+                SessionLoopCoordinator.StepResult.NeedsConfirmation(
+                    confirmId = "cfm-1",
+                    summary = "Tap Hapus",
+                    reason = "Matched destructive_action",
+                    riskCategory = "destructive_action",
+                )
+            } else {
+                SessionLoopCoordinator.StepResult.SkipUnchanged
+            }
+        }
+        coordApproved.startInitialLoop(delayMs = 0L)
+        portApproved.drainWorker()
+        assertEquals(listOf("destructive_action"), portApproved.confirmRiskCategories)
+        assertEquals(SessionUiPhase.WAITING_CONFIRM, portApproved.phaseChanges.last().first)
+
+        coordApproved.onConfirmationDecision("cfm-1", approved = true)
+        portApproved.drainWorker()
+        assertEquals(SessionUiPhase.ACTIVE, portApproved.phaseChanges.last().first)
+        assertEquals(1, portApproved.sideEffectsExecuted.size)
+
+        // Denied path
+        val portDenied = TestPort()
+        val coordDenied = SessionLoopCoordinator(portDenied)
+        portDenied.nextStepHandler = {
+            SessionLoopCoordinator.StepResult.NeedsConfirmation("cfm-2", "Tap Kirim", "send_or_submit", "send_or_submit")
+        }
+        coordDenied.startInitialLoop(delayMs = 0L)
+        portDenied.drainWorker()
+        assertEquals(SessionUiPhase.WAITING_CONFIRM, portDenied.phaseChanges.last().first)
+        coordDenied.onConfirmationDecision("cfm-2", approved = false)
+        portDenied.drainWorker()
+        assertEquals(SessionUiPhase.ACTIVE, portDenied.phaseChanges.last().first)
+
+        // RejectedStale path
+        val portStale = TestPort()
+        val coordStale = SessionLoopCoordinator(portStale)
+        portStale.nextStepHandler = {
+            SessionLoopCoordinator.StepResult.NeedsConfirmation("cfm-3", "Tap Bayar", "payment_or_purchase", "payment_or_purchase")
+        }
+        portStale.resolveHandler = { _, _, _ -> SessionLoopCoordinator.ResolveResult.RejectedStale("bounds shifted") }
+        coordStale.startInitialLoop(delayMs = 0L)
+        portStale.drainWorker()
+        coordStale.onConfirmationDecision("cfm-3", approved = true)
+        portStale.drainWorker()
+        assertEquals(SessionUiPhase.ACTIVE, portStale.phaseChanges.last().first)
+    }
+
+    @Test
+    fun scenario15_doneSummaryIsPassedVolatilyWithoutLeakingIntoDiagnostics() {
+        val port = TestPort()
+        val coord = SessionLoopCoordinator(port)
+        val answer = "Versi Android terdeteksi 14 (data hasil tugas)."
+        port.nextStepHandler = { SessionLoopCoordinator.StepResult.Done(answer) }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+
+        assertTrue(coord.isStopped())
+        assertEquals(listOf(answer), port.doneSummaries)
+        assertEquals(SessionUiPhase.IDLE, port.phaseChanges.last().first)
+        assertEquals(1, port.endDiags.size)
+        assertEquals(DiagCode.DONE, port.endDiags.first().code)
+        assertFalse(port.endDiags.first().formatSummaryLine().contains(answer))
+    }
+
+    @Test
+    fun scenario16_failedConfirmationDisplayFailsClosedWithoutEnteringWaitingConfirm() {
+        val port = TestPort()
+        port.showConfirmSucceeds = false
+        val coord = SessionLoopCoordinator(port)
+        port.nextStepHandler = {
+            SessionLoopCoordinator.StepResult.NeedsConfirmation("cfm-fail", "Tap Hapus", "destructive_action", "destructive_action")
+        }
+
+        coord.startInitialLoop(delayMs = 0L)
+        port.drainWorker()
+
+        assertTrue(coord.isStopped())
+        assertFalse(coord.waitingForConfirm)
+        assertEquals(0, port.sideEffectsExecuted.size)
+        assertEquals(DiagCode.CONF_HUD_FAIL, port.endDiags.last().code)
+        assertEquals(SessionUiPhase.IDLE, port.phaseChanges.last().first)
+        assertEquals(listOf(Triple("cfm-fail", false, false)), port.confirmResolved)
     }
 }

@@ -16,6 +16,7 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
@@ -31,14 +32,19 @@ import android.widget.Toast
 class MainActivity : Activity() {
 
     private lateinit var mainScrollView: ScrollView
+    private lateinit var mainContentRoot: LinearLayout
     private lateinit var modeBadge: TextView
     private lateinit var btnOpenSettings: ImageButton
 
+    private lateinit var commandCard: LinearLayout
     private lateinit var inputCommand: EditText
+    private lateinit var btnToggleExamples: Button
+    private lateinit var examplesContainer: LinearLayout
     private lateinit var chipExample1: Button
     private lateinit var chipExample2: Button
     private lateinit var chipExample3: Button
     private lateinit var btnStart: Button
+    private lateinit var startPermissionNotice: TextView
     private lateinit var startReadinessBox: LinearLayout
     private lateinit var startReadinessHint: TextView
     private lateinit var btnStartQuickFix: Button
@@ -52,44 +58,62 @@ class MainActivity : Activity() {
     private lateinit var nextStepText: TextView
     private lateinit var btnNextStepAction: Button
 
+    private lateinit var rowAccessibility: LinearLayout
     private lateinit var statusAccessibility: TextView
     private lateinit var btnAccessibility: Button
     private lateinit var btnAppInfo: Button
+    private lateinit var rowOverlay: LinearLayout
     private lateinit var statusOverlay: TextView
     private lateinit var btnOverlay: Button
+    private lateinit var rowNotification: LinearLayout
     private lateinit var statusNotification: TextView
     private lateinit var btnNotification: Button
+    private lateinit var rowBattery: LinearLayout
     private lateinit var statusBattery: TextView
     private lateinit var btnBattery: Button
+    private lateinit var rowApiKey: LinearLayout
     private lateinit var statusApiKey: TextView
     private lateinit var btnOpenSettingsFromSetup: Button
     private lateinit var privacyDisclosureBox: LinearLayout
+    private lateinit var privacyDisclosureTitle: TextView
     private lateinit var checkboxConsent: CheckBox
 
     private lateinit var sessionStateBadge: TextView
     private lateinit var statusBanner: TextView
     private lateinit var sessionLogText: TextView
+    private lateinit var doneSummaryBox: LinearLayout
+    private lateinit var doneSummaryText: TextView
     private lateinit var btnStop: Button
+    private lateinit var pauseGuideBox: LinearLayout
     private lateinit var pauseTitleText: TextView
     private lateinit var pauseExplanationText: TextView
     private lateinit var pauseRecoveryText: TextView
-    private lateinit var diagLastPauseText: TextView
     private lateinit var endTitleText: TextView
     private lateinit var endExplanationText: TextView
+    private lateinit var btnToggleDiagDetail: Button
+    private lateinit var diagDetailContainer: LinearLayout
+    private lateinit var diagLastPauseText: TextView
     private lateinit var diagLastEndText: TextView
 
     private var pendingCommand: String? = null
     private var pendingModel: String? = null
     private var pendingMaxSteps: Int = KeyStoreVault.DEFAULT_MAX_STEPS
+    private var pendingStartDispatched: Boolean = false
+    private var suppressConsentListener: Boolean = false
 
     private var previousRequiredReady: Boolean? = null
     private var manualSetupExpandedOverride: Boolean? = null
     private var setupExpanded: Boolean = true
+    private var examplesExpanded: Boolean = false
+    private var diagDetailExpanded: Boolean = false
     private var currentReadinessState: SetupReadinessState? = null
+    private var currentSnapshot: SessionUiSnapshot = SessionUiSnapshot()
 
-    // Internal test hooks (null in production) for deterministic Robolectric state rendering.
+    // Internal test hooks (null/false in production) for deterministic Robolectric state rendering.
     internal var readinessSourceOverride: (() -> SetupReadinessInput)? = null
     internal var diagnosticsOverride: Pair<String, String>? = null
+    internal var sessionSnapshotOverride: SessionUiSnapshot? = null
+    internal var pendingStartOverrideForTest: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -107,25 +131,33 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        SessionService.statusListener = { status ->
+        SessionService.uiSnapshotListener = { snap ->
             runOnUiThread {
-                updateSessionStatusHeader(status)
-                sessionLogText.text = status
-                refreshDiagnostics()
+                applySessionSnapshot(snap)
             }
         }
-        refreshAllUi()
-        updateSessionStatusHeader(SessionService.latestStatus())
+        syncConsentCheckboxQuietly()
+        applySessionSnapshot(currentUiSnapshot())
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            syncConsentCheckboxQuietly()
+            applySessionSnapshot(currentUiSnapshot())
+        }
     }
 
     override fun onPause() {
-        SessionService.statusListener = null
+        SessionService.uiSnapshotListener = null
         super.onPause()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        // Persist ONLY non-secret UI draft command and manual setup toggle; never store secrets.
+        // Persist ONLY non-secret UI draft and toggle state; never store secrets or Done summary.
         outState.putString(KEY_DRAFT_COMMAND, inputCommand.text?.toString().orEmpty())
+        outState.putBoolean(KEY_EXAMPLES_EXPANDED, examplesExpanded)
+        outState.putBoolean(KEY_DIAG_DETAIL_EXPANDED, diagDetailExpanded)
         manualSetupExpandedOverride?.let {
             outState.putBoolean(KEY_SETUP_EXPANDED_OVERRIDE, it)
         }
@@ -134,14 +166,19 @@ class MainActivity : Activity() {
 
     private fun bindViews() {
         mainScrollView = findViewById(R.id.mainScrollView)
+        mainContentRoot = findViewById(R.id.mainContentRoot)
         modeBadge = findViewById(R.id.modeBadge)
         btnOpenSettings = findViewById(R.id.btnOpenSettings)
 
+        commandCard = findViewById(R.id.commandCard)
         inputCommand = findViewById(R.id.inputCommand)
+        btnToggleExamples = findViewById(R.id.btnToggleExamples)
+        examplesContainer = findViewById(R.id.examplesContainer)
         chipExample1 = findViewById(R.id.chipExample1)
         chipExample2 = findViewById(R.id.chipExample2)
         chipExample3 = findViewById(R.id.chipExample3)
         btnStart = findViewById(R.id.btnStart)
+        startPermissionNotice = findViewById(R.id.startPermissionNotice)
         startReadinessBox = findViewById(R.id.startReadinessBox)
         startReadinessHint = findViewById(R.id.startReadinessHint)
         btnStartQuickFix = findViewById(R.id.btnStartQuickFix)
@@ -155,30 +192,41 @@ class MainActivity : Activity() {
         nextStepText = findViewById(R.id.nextStepText)
         btnNextStepAction = findViewById(R.id.btnNextStepAction)
 
+        rowAccessibility = findViewById(R.id.rowAccessibility)
         statusAccessibility = findViewById(R.id.statusAccessibility)
         btnAccessibility = findViewById(R.id.btnAccessibility)
         btnAppInfo = findViewById(R.id.btnAppInfo)
+        rowOverlay = findViewById(R.id.rowOverlay)
         statusOverlay = findViewById(R.id.statusOverlay)
         btnOverlay = findViewById(R.id.btnOverlay)
+        rowNotification = findViewById(R.id.rowNotification)
         statusNotification = findViewById(R.id.statusNotification)
         btnNotification = findViewById(R.id.btnNotification)
+        rowBattery = findViewById(R.id.rowBattery)
         statusBattery = findViewById(R.id.statusBattery)
         btnBattery = findViewById(R.id.btnBattery)
+        rowApiKey = findViewById(R.id.rowApiKey)
         statusApiKey = findViewById(R.id.statusApiKey)
         btnOpenSettingsFromSetup = findViewById(R.id.btnOpenSettingsFromSetup)
         privacyDisclosureBox = findViewById(R.id.privacyDisclosureBox)
+        privacyDisclosureTitle = findViewById(R.id.privacyDisclosureTitle)
         checkboxConsent = findViewById(R.id.checkboxConsent)
 
         sessionStateBadge = findViewById(R.id.sessionStateBadge)
         statusBanner = findViewById(R.id.statusBanner)
         sessionLogText = findViewById(R.id.sessionLogText)
+        doneSummaryBox = findViewById(R.id.doneSummaryBox)
+        doneSummaryText = findViewById(R.id.doneSummaryText)
         btnStop = findViewById(R.id.btnStop)
+        pauseGuideBox = findViewById(R.id.pauseGuideBox)
         pauseTitleText = findViewById(R.id.pauseTitleText)
         pauseExplanationText = findViewById(R.id.pauseExplanationText)
         pauseRecoveryText = findViewById(R.id.pauseRecoveryText)
-        diagLastPauseText = findViewById(R.id.diagLastPauseText)
         endTitleText = findViewById(R.id.endTitleText)
         endExplanationText = findViewById(R.id.endExplanationText)
+        btnToggleDiagDetail = findViewById(R.id.btnToggleDiagDetail)
+        diagDetailContainer = findViewById(R.id.diagDetailContainer)
+        diagLastPauseText = findViewById(R.id.diagLastPauseText)
         diagLastEndText = findViewById(R.id.diagLastEndText)
     }
 
@@ -191,8 +239,18 @@ class MainActivity : Activity() {
             if (savedInstanceState.containsKey(KEY_SETUP_EXPANDED_OVERRIDE)) {
                 manualSetupExpandedOverride = savedInstanceState.getBoolean(KEY_SETUP_EXPANDED_OVERRIDE)
             }
+            examplesExpanded = savedInstanceState.getBoolean(KEY_EXAMPLES_EXPANDED, false)
+            diagDetailExpanded = savedInstanceState.getBoolean(KEY_DIAG_DETAIL_EXPANDED, false)
         }
+        applyExamplesExpandedUi()
+        applyDiagDetailExpandedUi()
+        syncConsentCheckboxQuietly()
+    }
+
+    private fun syncConsentCheckboxQuietly() {
+        suppressConsentListener = true
         checkboxConsent.isChecked = KeyStoreVault.isConsentGranted(this)
+        suppressConsentListener = false
     }
 
     private fun configureModeContent() {
@@ -230,6 +288,16 @@ class MainActivity : Activity() {
             }
         })
 
+        btnToggleExamples.setOnClickListener {
+            examplesExpanded = !examplesExpanded
+            applyExamplesExpandedUi()
+        }
+
+        btnToggleDiagDetail.setOnClickListener {
+            diagDetailExpanded = !diagDetailExpanded
+            applyDiagDetailExpandedUi()
+        }
+
         btnToggleSetup.setOnClickListener {
             val nextExpanded = !setupExpanded
             manualSetupExpandedOverride = nextExpanded
@@ -238,22 +306,26 @@ class MainActivity : Activity() {
         }
 
         checkboxConsent.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressConsentListener) return@setOnCheckedChangeListener
             KeyStoreVault.setConsentGranted(this, isChecked)
             if (!isChecked) {
-                // Immediately terminate any running session when privacy consent is revoked.
-                SessionService.requestEmergencyStop(
-                    LocalDiagnostic(DiagPhase.STOP, DiagCode.CONSENT_REVOKED),
-                )
-                try {
-                    val stopIntent = Intent(this, SessionService::class.java).apply {
-                        action = SessionService.ACTION_STOP
-                        putExtra(SessionService.EXTRA_STOP_CODE, DiagCode.CONSENT_REVOKED.name)
-                    }
-                    startService(stopIntent)
-                } catch (_: Exception) {
+                // Always clear transient Done summary & cancel any pending start immediately.
+                SessionService.clearTransientDoneSummary()
+                val hadLocalPending = cancelLocalPendingStart()
+                val hadServicePending = SessionService.cancelPendingStartIfIdle()
+                // Only invoke stop on an actually running session (never overwrite Last Session End when idle).
+                if (SessionService.isRunning()) {
+                    SessionService.requestEmergencyStop(
+                        LocalDiagnostic(DiagPhase.STOP, DiagCode.CONSENT_REVOKED),
+                    )
+                } else if (hadLocalPending || hadServicePending) {
+                    showPermissionNotice(getString(R.string.msg_consent_revoked))
+                }
+                if (sessionSnapshotOverride?.transientDoneSummary != null) {
+                    sessionSnapshotOverride = sessionSnapshotOverride?.copy(transientDoneSummary = null)
                 }
             }
-            refreshReadiness()
+            applySessionSnapshot(currentUiSnapshot())
         }
 
         btnAccessibility.setOnClickListener { openAccessibilitySettings() }
@@ -268,11 +340,20 @@ class MainActivity : Activity() {
 
         btnStartQuickFix.setOnClickListener {
             when (currentReadinessState?.startBlocker) {
-                StartBlocker.ACCESSIBILITY, StartBlocker.ACCESSIBILITY_FLAGS -> openAccessibilitySettings()
-                StartBlocker.OVERLAY -> openOverlaySettings()
-                StartBlocker.API_KEY, StartBlocker.INVALID_MAX_STEPS -> openSettings()
+                StartBlocker.ACCESSIBILITY, StartBlocker.ACCESSIBILITY_FLAGS -> {
+                    scrollToSetupSection(rowAccessibility)
+                    openAccessibilitySettings()
+                }
+                StartBlocker.OVERLAY -> {
+                    scrollToSetupSection(rowOverlay)
+                    openOverlaySettings()
+                }
+                StartBlocker.API_KEY, StartBlocker.INVALID_MAX_STEPS -> {
+                    scrollToSetupSection(rowApiKey)
+                    openSettings()
+                }
                 StartBlocker.CONSENT -> scrollToConsent()
-                StartBlocker.EMPTY_COMMAND -> inputCommand.requestFocus()
+                StartBlocker.EMPTY_COMMAND -> scrollToViewInScrollView(commandCard, inputCommand)
                 StartBlocker.ALREADY_RUNNING -> requestStop()
                 null -> Unit
             }
@@ -283,12 +364,58 @@ class MainActivity : Activity() {
     }
 
     internal fun refreshAllUi() {
-        refreshReadiness()
-        refreshDiagnostics()
+        applySessionSnapshot(currentUiSnapshot())
+    }
+
+    private fun currentUiSnapshot(): SessionUiSnapshot =
+        sessionSnapshotOverride ?: SessionService.latestUiSnapshot()
+
+    private fun hasPendingStart(): Boolean =
+        pendingCommand != null ||
+            pendingStartDispatched ||
+            pendingStartOverrideForTest ||
+            (SessionService.isActiveOrPending() && !SessionService.isRunning())
+
+    private fun cancelLocalPendingStart(): Boolean {
+        val hadPending = pendingCommand != null || pendingStartDispatched || pendingStartOverrideForTest
+        pendingCommand = null
+        pendingModel = null
+        pendingMaxSteps = KeyStoreVault.DEFAULT_MAX_STEPS
+        pendingStartDispatched = false
+        pendingStartOverrideForTest = false
+        return hadPending
+    }
+
+    private fun showPermissionNotice(message: String) {
+        startPermissionNotice.text = message
+        startPermissionNotice.visibility = View.VISIBLE
+    }
+
+    private fun clearPermissionNotice() {
+        startPermissionNotice.text = ""
+        startPermissionNotice.visibility = View.GONE
+    }
+
+    private fun applyExamplesExpandedUi() {
+        examplesContainer.visibility = if (examplesExpanded) View.VISIBLE else View.GONE
+        btnToggleExamples.text = getString(
+            if (examplesExpanded) R.string.examples_collapse else R.string.examples_expand,
+        )
+    }
+
+    private fun applyDiagDetailExpandedUi() {
+        diagDetailContainer.visibility = if (diagDetailExpanded) View.VISIBLE else View.GONE
+        btnToggleDiagDetail.text = getString(
+            if (diagDetailExpanded) R.string.diag_detail_hide else R.string.diag_detail_show,
+        )
     }
 
     private fun readCurrentReadinessInput(): SetupReadinessInput {
-        readinessSourceOverride?.let { return it() }
+        val activeSession = currentSnapshot.isActiveSession || SessionService.isActiveOrPending()
+        readinessSourceOverride?.let {
+            val raw = it()
+            return raw.copy(isSessionRunning = raw.isSessionRunning || activeSession)
+        }
         val a11ySvc = AgentAccessibilityService.current()
         val caps = a11ySvc?.readEffectiveCapabilities()
         val overlayOk = Settings.canDrawOverlays(this)
@@ -312,7 +439,7 @@ class MainActivity : Activity() {
             commandText = inputCommand.text?.toString().orEmpty(),
             model = KeyStoreVault.loadModel(this),
             maxSteps = KeyStoreVault.loadMaxSteps(this),
-            isSessionRunning = SessionService.isRunning(),
+            isSessionRunning = activeSession,
         )
     }
 
@@ -405,23 +532,7 @@ class MainActivity : Activity() {
             setupProgressBadge.setTextColor(getColor(R.color.status_warn_text))
         }
 
-        val optionalNotes = mutableListOf<String>()
-        if (input.notificationPermissionRequired && !input.notificationGranted) {
-            optionalNotes.add("izin notifikasi")
-        }
-        if (!input.batteryExempted) {
-            optionalNotes.add("optimasi baterai")
-        }
-        val baseCompact = if (input.isOfflineVariant) {
-            getString(R.string.setup_compact_ready_offline, rw, rc)
-        } else {
-            getString(R.string.setup_compact_ready_gemini, rw, rc)
-        }
-        setupCompactSummary.text = if (optionalNotes.isEmpty()) {
-            baseCompact
-        } else {
-            "$baseCompact\n${getString(R.string.setup_compact_optional_hint, optionalNotes.joinToString(", "))}"
-        }
+        setupCompactSummary.text = SetupSummaryFormatter.buildCompactSummary(input, state)
 
         if (previousRequiredReady != null && previousRequiredReady != state.allRequiredReady) {
             manualSetupExpandedOverride = null
@@ -554,6 +665,14 @@ class MainActivity : Activity() {
         val (pauseRaw, endRaw) = diagnosticsOverride
             ?: (SessionService.latestPauseDiag(this) to SessionService.latestEndDiag(this))
         val pauseEntry = DiagnosticGuidance.describePause(pauseRaw)
+        val hasRealPause = pauseRaw.trim().let {
+            it.isNotEmpty() && it != "None" && it != "None (current session)"
+        }
+        pauseGuideBox.visibility = if (hasRealPause || currentSnapshot.phase == SessionUiPhase.PAUSED) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
         pauseTitleText.text = pauseEntry.title
         pauseExplanationText.text = pauseEntry.explanation
         pauseRecoveryText.text = getString(R.string.recovery_prefix, pauseEntry.recovery)
@@ -565,49 +684,111 @@ class MainActivity : Activity() {
         diagLastEndText.text = getString(R.string.diag_last_end_format, endEntry.compactLine)
     }
 
-    private fun updateSessionStatusHeader(status: String) {
-        statusBanner.text = "${SessionFactory.MODE_LABEL} · $status"
-        val lower = status.lowercase()
-        when {
-            lower.contains("paused") || lower.contains("jeda") || lower.contains("waiting") -> {
-                sessionStateBadge.text = getString(R.string.state_paused)
-                sessionStateBadge.setBackgroundResource(R.drawable.bg_badge_warn)
-                sessionStateBadge.setTextColor(getColor(R.color.status_warn_text))
-            }
-            SessionService.isRunning() || lower.contains("active") || lower.contains("listening") ||
-                lower.contains("thinking") || lower.contains("acting") -> {
-                sessionStateBadge.text = getString(R.string.state_active)
-                sessionStateBadge.setBackgroundResource(R.drawable.bg_badge_ready)
-                sessionStateBadge.setTextColor(getColor(R.color.status_ready_text))
-            }
-            else -> {
+    internal fun applySessionSnapshot(snapshot: SessionUiSnapshot) {
+        currentSnapshot = snapshot
+        if (!snapshot.isActiveSession) {
+            pendingStartDispatched = false
+        }
+        statusBanner.text = "${SessionFactory.MODE_LABEL} · ${snapshot.statusText}"
+        sessionLogText.text = getString(R.string.emergency_stop_hint)
+        when (snapshot.phase) {
+            SessionUiPhase.IDLE -> {
                 sessionStateBadge.text = getString(R.string.state_idle)
                 sessionStateBadge.setBackgroundResource(R.drawable.bg_badge_info)
                 sessionStateBadge.setTextColor(getColor(R.color.status_info_text))
             }
+            SessionUiPhase.ACTIVE -> {
+                sessionStateBadge.text = getString(R.string.state_active)
+                sessionStateBadge.setBackgroundResource(R.drawable.bg_badge_ready)
+                sessionStateBadge.setTextColor(getColor(R.color.status_ready_text))
+            }
+            SessionUiPhase.PAUSED -> {
+                sessionStateBadge.text = getString(R.string.state_paused)
+                sessionStateBadge.setBackgroundResource(R.drawable.bg_badge_warn)
+                sessionStateBadge.setTextColor(getColor(R.color.status_warn_text))
+            }
+            SessionUiPhase.WAITING_CONFIRM -> {
+                sessionStateBadge.text = getString(R.string.state_waiting_confirm)
+                sessionStateBadge.setBackgroundResource(R.drawable.bg_badge_warn)
+                sessionStateBadge.setTextColor(getColor(R.color.status_warn_text))
+            }
         }
+
+        val doneText = snapshot.transientDoneSummary?.trim().orEmpty()
+        if (doneText.isNotEmpty()) {
+            doneSummaryText.text = doneText
+            doneSummaryBox.visibility = View.VISIBLE
+        } else {
+            doneSummaryText.text = ""
+            doneSummaryBox.visibility = View.GONE
+        }
+
+        val stopEnabled = snapshot.isActiveSession || hasPendingStart()
+        btnStop.isEnabled = stopEnabled
+        btnStop.setTextColor(getColor(if (stopEnabled) R.color.text_on_accent else R.color.text_disabled))
+
+        refreshReadiness()
+        refreshDiagnostics()
+    }
+
+    internal fun computeOffsetTopWithin(container: ViewGroup, descendant: View): Int {
+        var offset = 0
+        var cur: View? = descendant
+        while (cur != null && cur !== container) {
+            offset += cur.top
+            cur = cur.parent as? View
+        }
+        return if (cur === container) offset else 0
+    }
+
+    private fun scrollToViewInScrollView(target: View, focusTarget: View? = null) {
+        val marginPx = (12f * resources.displayMetrics.density).toInt()
+        mainScrollView.post {
+            val y = (computeOffsetTopWithin(mainContentRoot, target) - marginPx).coerceAtLeast(0)
+            mainScrollView.smoothScrollTo(0, y)
+            if (focusTarget != null) {
+                focusTarget.requestFocus()
+                focusTarget.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
+            }
+        }
+    }
+
+    private fun scrollToSetupSection(section: View, focusTarget: View? = null) {
+        manualSetupExpandedOverride = true
+        setupExpanded = true
+        applySetupExpandedUi()
+        scrollToViewInScrollView(section, focusTarget)
     }
 
     private fun performActionForStep(step: SetupStep?) {
         when (step) {
-            SetupStep.ACCESSIBILITY, SetupStep.ACCESSIBILITY_FLAGS -> openAccessibilitySettings()
-            SetupStep.OVERLAY -> openOverlaySettings()
-            SetupStep.API_KEY -> openSettings()
+            SetupStep.ACCESSIBILITY, SetupStep.ACCESSIBILITY_FLAGS -> {
+                scrollToSetupSection(rowAccessibility)
+                openAccessibilitySettings()
+            }
+            SetupStep.OVERLAY -> {
+                scrollToSetupSection(rowOverlay)
+                openOverlaySettings()
+            }
+            SetupStep.API_KEY -> {
+                scrollToSetupSection(rowApiKey)
+                openSettings()
+            }
             SetupStep.CONSENT -> scrollToConsent()
-            SetupStep.NOTIFICATION -> requestNotificationPermissionIfNeeded()
-            SetupStep.BATTERY -> requestBatteryExemption()
+            SetupStep.NOTIFICATION -> {
+                scrollToSetupSection(rowNotification)
+                requestNotificationPermissionIfNeeded()
+            }
+            SetupStep.BATTERY -> {
+                scrollToSetupSection(rowBattery)
+                requestBatteryExemption()
+            }
             null -> Unit
         }
     }
 
-    private fun scrollToConsent() {
-        manualSetupExpandedOverride = true
-        setupExpanded = true
-        applySetupExpandedUi()
-        mainScrollView.post {
-            mainScrollView.smoothScrollTo(0, privacyDisclosureBox.top)
-            checkboxConsent.requestFocus()
-        }
+    internal fun scrollToConsent() {
+        scrollToSetupSection(privacyDisclosureBox, privacyDisclosureTitle)
     }
 
     private fun openSettings() {
@@ -667,20 +848,25 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun requestStop() {
-        SessionService.requestEmergencyStop(
-            LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_APP),
-        )
-        try {
-            val stopIntent = Intent(this, SessionService::class.java).apply {
-                action = SessionService.ACTION_STOP
-                putExtra(SessionService.EXTRA_STOP_CODE, DiagCode.USER_STOP_APP.name)
-            }
-            startService(stopIntent)
-        } catch (_: Exception) {
+    internal fun requestStop() {
+        val hasLocalPending = cancelLocalPendingStart()
+        val running = SessionService.isRunning()
+        val servicePending = SessionService.isActiveOrPending()
+        if (!running && !servicePending && !hasLocalPending) {
+            // Already idle: do not start SessionService or overwrite Last Session End.
+            applySessionSnapshot(currentUiSnapshot())
+            return
         }
-        sessionLogText.text = getString(R.string.msg_session_stopped_req)
-        refreshDiagnostics()
+        if (running) {
+            SessionService.requestEmergencyStop(
+                LocalDiagnostic(DiagPhase.STOP, DiagCode.USER_STOP_APP),
+            )
+            sessionLogText.text = getString(R.string.msg_session_stopped_req)
+        } else {
+            SessionService.cancelPendingStartIfIdle()
+            showPermissionNotice(getString(R.string.msg_pending_start_cancelled))
+        }
+        applySessionSnapshot(currentUiSnapshot())
     }
 
     private fun beginStartFlow() {
@@ -688,11 +874,20 @@ class MainActivity : Activity() {
         val state = currentReadinessState ?: return
         if (state.startBlocker != null) {
             when (state.startBlocker) {
-                StartBlocker.ACCESSIBILITY, StartBlocker.ACCESSIBILITY_FLAGS -> openAccessibilitySettings()
-                StartBlocker.OVERLAY -> openOverlaySettings()
-                StartBlocker.API_KEY, StartBlocker.INVALID_MAX_STEPS -> openSettings()
+                StartBlocker.ACCESSIBILITY, StartBlocker.ACCESSIBILITY_FLAGS -> {
+                    scrollToSetupSection(rowAccessibility)
+                    openAccessibilitySettings()
+                }
+                StartBlocker.OVERLAY -> {
+                    scrollToSetupSection(rowOverlay)
+                    openOverlaySettings()
+                }
+                StartBlocker.API_KEY, StartBlocker.INVALID_MAX_STEPS -> {
+                    scrollToSetupSection(rowApiKey)
+                    openSettings()
+                }
                 StartBlocker.CONSENT -> scrollToConsent()
-                StartBlocker.EMPTY_COMMAND -> inputCommand.requestFocus()
+                StartBlocker.EMPTY_COMMAND -> scrollToViewInScrollView(commandCard, inputCommand)
                 StartBlocker.ALREADY_RUNNING -> Unit
             }
             return
@@ -702,10 +897,16 @@ class MainActivity : Activity() {
         val model = KeyStoreVault.loadModel(this).trim().ifEmpty { KeyStoreVault.DEFAULT_MODEL }
         val maxSteps = KeyStoreVault.loadMaxSteps(this)
 
+        clearPermissionNotice()
+        SessionService.clearTransientDoneSummary()
+        if (sessionSnapshotOverride?.transientDoneSummary != null) {
+            sessionSnapshotOverride = sessionSnapshotOverride?.copy(transientDoneSummary = null)
+        }
         KeyStoreVault.setConsentGranted(this, true)
         pendingCommand = command
         pendingModel = model
         pendingMaxSteps = maxSteps
+        applySessionSnapshot(currentUiSnapshot())
 
         // Android 14+: request full default-display capture (avoid single-app partial share).
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -729,13 +930,19 @@ class MainActivity : Activity() {
             pendingModel = null
             pendingMaxSteps = KeyStoreVault.DEFAULT_MAX_STEPS
             if (resultCode != RESULT_OK || data == null || command.isNullOrEmpty()) {
-                sessionLogText.text = getString(R.string.msg_capture_cancelled)
+                pendingStartDispatched = false
+                showPermissionNotice(getString(R.string.msg_capture_cancelled))
+                applySessionSnapshot(currentUiSnapshot())
                 return
             }
             if (!KeyStoreVault.isConsentGranted(this)) {
-                sessionLogText.text = getString(R.string.msg_consent_revoked)
+                pendingStartDispatched = false
+                showPermissionNotice(getString(R.string.msg_consent_revoked))
+                applySessionSnapshot(currentUiSnapshot())
                 return
             }
+            clearPermissionNotice()
+            pendingStartDispatched = true
             val svcIntent = Intent(this, SessionService::class.java).apply {
                 action = SessionService.ACTION_START
                 putExtra(SessionService.EXTRA_RESULT_CODE, resultCode)
@@ -745,6 +952,7 @@ class MainActivity : Activity() {
                 putExtra(SessionService.EXTRA_MAX_STEPS, maxSteps)
             }
             startForegroundService(svcIntent)
+            applySessionSnapshot(currentUiSnapshot())
             // MainActivity can be finished or backgrounded safely while SessionService runs.
             moveTaskToBack(true)
         }
@@ -782,5 +990,7 @@ class MainActivity : Activity() {
         private const val REQ_POST_NOTIFICATIONS = 1002
         internal const val KEY_DRAFT_COMMAND = "draft_command_non_secret"
         internal const val KEY_SETUP_EXPANDED_OVERRIDE = "setup_expanded_override"
+        internal const val KEY_EXAMPLES_EXPANDED = "examples_expanded"
+        internal const val KEY_DIAG_DETAIL_EXPANDED = "diag_detail_expanded"
     }
 }

@@ -153,4 +153,111 @@ class MainUiStateAndGuidanceTest {
         assertEquals(3, CommandExamples.exampleResIds(false).size)
         assertEquals(3, CommandExamples.exampleResIds(true).size)
     }
+
+    @Test
+    fun setupCompactSummaryIsStrictlyHonestAcrossZeroToFullReadiness() {
+        // 0/4 Gemini — MUST NEVER claim ungranted permissions, key, or consent.
+        val zeroInput = baseInput(
+            a11yConnected = false,
+            caps = null,
+            overlay = false,
+            hasKey = false,
+            consent = false,
+        )
+        val zeroSummary = SetupSummaryFormatter.buildCompactSummary(
+            zeroInput,
+            SetupReadinessEvaluator.evaluate(zeroInput),
+        )
+        assertTrue(zeroSummary.contains("0/4"))
+        assertFalse(zeroSummary.contains("Overlay diizinkan"))
+        assertFalse(zeroSummary.contains("Kunci tersimpan"))
+        assertFalse(zeroSummary.contains("Persetujuan aktif"))
+        assertTrue(zeroSummary.contains("Belum siap:"))
+
+        // 1/4 Gemini (only overlay granted)
+        val oneInput = zeroInput.copy(overlayGranted = true)
+        val oneSummary = SetupSummaryFormatter.buildCompactSummary(
+            oneInput,
+            SetupReadinessEvaluator.evaluate(oneInput),
+        )
+        assertTrue(oneSummary.contains("1/4"))
+        assertTrue(oneSummary.contains("Sudah siap: Overlay"))
+        assertTrue(oneSummary.contains("Aksesibilitas"))
+        assertTrue(oneSummary.contains("Kunci API"))
+        assertTrue(oneSummary.contains("Persetujuan"))
+
+        // 2/4 Gemini (overlay + key)
+        val twoInput = oneInput.copy(hasApiKey = true)
+        val twoSummary = SetupSummaryFormatter.buildCompactSummary(
+            twoInput,
+            SetupReadinessEvaluator.evaluate(twoInput),
+        )
+        assertTrue(twoSummary.contains("2/4"))
+        assertTrue(twoSummary.contains("Overlay, Kunci API"))
+        assertFalse(twoSummary.contains("Persetujuan aktif"))
+
+        // 3/4 Gemini (partial a11y flags)
+        val threeInput = twoInput.copy(
+            accessibilityConnected = true,
+            capabilities = AccessibilityCapabilityBits(retrieveWindows = true, retrieveContent = false),
+            consentGranted = true,
+        )
+        val threeSummary = SetupSummaryFormatter.buildCompactSummary(
+            threeInput,
+            SetupReadinessEvaluator.evaluate(threeInput),
+        )
+        assertTrue(threeSummary.contains("3/4"))
+        assertTrue(threeSummary.contains("Flag Aksesibilitas (rw/rc)"))
+
+        // 4/4 Gemini with optional battery ungranted
+        val fourInput = baseInput(battery = false)
+        val fourSummary = SetupSummaryFormatter.buildCompactSummary(
+            fourInput,
+            SetupReadinessEvaluator.evaluate(fourInput),
+        )
+        assertTrue(fourSummary.contains("4/4"))
+        assertTrue(fourSummary.contains("optimasi baterai"))
+
+        // Offline 0/3 and 3/3
+        val offlineZero = zeroInput.copy(isOfflineVariant = true)
+        val offlineZeroSummary = SetupSummaryFormatter.buildCompactSummary(
+            offlineZero,
+            SetupReadinessEvaluator.evaluate(offlineZero),
+        )
+        assertTrue(offlineZeroSummary.contains("0/3"))
+        assertFalse(offlineZeroSummary.contains("Kunci API"))
+        assertFalse(offlineZeroSummary.contains("Persetujuan aktif"))
+
+        val offlineFull = baseInput(isOffline = true, hasKey = false)
+        val offlineFullSummary = SetupSummaryFormatter.buildCompactSummary(
+            offlineFull,
+            SetupReadinessEvaluator.evaluate(offlineFull),
+        )
+        assertTrue(offlineFullSummary.contains("3/3"))
+        assertTrue(offlineFullSummary.contains("Mode offline"))
+    }
+
+    @Test
+    fun riskCategoryLocalizerTranslatesAllCategoriesIntoNaturalIndonesian() {
+        val rawTokens = listOf(
+            "payment_or_purchase",
+            "send_or_submit",
+            "destructive_action",
+            "untagged_target",
+            "ambiguous_target",
+        )
+        for (token in rawTokens) {
+            val formatted = RiskCategoryLocalizer.formatForHud(token, "Matched keyword ($token)")
+            assertTrue("Expected Kategori prefix for $token", formatted.startsWith("Kategori: "))
+            assertFalse("Raw English token $token leaked on HUD", formatted.contains(token))
+        }
+        // Fallback scanning from rawReason when riskCategory is empty
+        val fromReason = RiskCategoryLocalizer.formatForHud("", "Matched high-risk control keyword `hapus` (destructive_action)")
+        assertTrue(fromReason.contains("penghapusan"))
+        assertFalse(fromReason.contains("destructive_action"))
+        // Unknown fallback
+        val unknown = RiskCategoryLocalizer.formatForHud("other_custom", "unrecognized reason")
+        assertTrue(unknown.contains("Tindakan perlu konfirmasi"))
+        assertFalse(unknown.contains("other_custom"))
+    }
 }

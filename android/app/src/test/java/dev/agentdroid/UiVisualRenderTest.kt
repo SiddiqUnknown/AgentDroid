@@ -1,5 +1,7 @@
 package dev.agentdroid
 
+import android.app.Activity
+import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -33,8 +35,9 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Actual XML-to-PNG visual render, layout bounds, overlap, touch-target (>= 48dp),
- * TalkBack accessibility, narrow-screen (320dp), and large-font (1.5x / 2.0x) tests.
+ * Actual XML-to-PNG visual renders (full-scroll & viewport-cropped), layout bounds, overlap,
+ * touch-target (>= 48dp), TalkBack accessibility, narrow-screen (320dp), large-font (1.5x / 2.0x),
+ * and targeted regression tests for all 7 AD-UI1 R1 findings (3 P1 + 4 P2).
  * Outputs PNGs strictly to untracked build directory `build/reports/ui-verify/`.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -47,6 +50,9 @@ class UiVisualRenderTest {
     @Before
     fun setUp() {
         outputDir.mkdirs()
+        SessionService.resetUiSnapshotForTests()
+        val app = RuntimeEnvironment.getApplication()
+        app.getSharedPreferences("agentdroid_vault_prefs", Context.MODE_PRIVATE).edit().clear().commit()
     }
 
     private fun unreadyInput() = SetupReadinessInput(
@@ -94,6 +100,7 @@ class UiVisualRenderTest {
         widthPx: Int,
         fileName: String,
         expandScrollContent: Boolean = true,
+        cropHeightPx: Int? = null,
     ): Pair<View, File> {
         val target = if (expandScrollContent && view is ScrollView && view.childCount > 0) {
             view.getChildAt(0)
@@ -104,9 +111,10 @@ class UiVisualRenderTest {
         val widthSpec = View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY)
         val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         target.measure(widthSpec, heightSpec)
-        val renderH = target.measuredHeight.coerceIn(1, 14000)
-        target.layout(0, 0, widthPx, renderH)
+        val fullH = target.measuredHeight.coerceIn(1, 14000)
+        target.layout(0, 0, widthPx, fullH)
 
+        val renderH = if (cropHeightPx != null) minOf(fullH, cropHeightPx) else fullH
         val bmp = Bitmap.createBitmap(widthPx, renderH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         canvas.drawColor(0xFF0B1117.toInt())
@@ -225,13 +233,14 @@ class UiVisualRenderTest {
     }
 
     @Test
-    fun render01_onboardingSetupAndChecks() {
+    fun render01_onboardingSetupViewportProximityAndHonestCollapse() {
         applyFontScale(1.0f)
         val controller = Robolectric.buildActivity(MainActivity::class.java).create()
         val activity = controller.get()
-        activity.readinessSourceOverride = { unreadyInput() }
+        var currentInput = unreadyInput()
+        activity.readinessSourceOverride = { currentInput }
         activity.diagnosticsOverride = "None" to "None"
-        controller.start().resume()
+        controller.start().resume().visible()
         activity.refreshAllUi()
         ShadowLooper.idleMainLooper()
 
@@ -240,65 +249,250 @@ class UiVisualRenderTest {
             (activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0,
         )
         assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.setupBody).visibility)
-        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.nextStepBanner).visibility)
-        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.privacyDisclosureBox).visibility)
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.examplesContainer).visibility)
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.diagDetailContainer).visibility)
         assertFalse(activity.findViewById<Button>(R.id.btnStart).isEnabled)
-        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.btnStartQuickFix).visibility)
+        assertFalse("btnStop MUST be disabled while Idle", activity.findViewById<Button>(R.id.btnStop).isEnabled)
 
         val density = activity.resources.displayMetrics.density
         val widthPx = (360f * density).toInt()
+        val viewportPx = (780f * density).toInt()
         val (laidOut, _) = measureAndRenderToPng(
             activity.findViewById(R.id.mainScrollView),
             widthPx,
             "01_onboarding_setup.png",
         )
         assertLayoutQuality(laidOut, density, widthPx, "01_onboarding_setup")
+        measureAndRenderToPng(
+            activity.findViewById(R.id.mainScrollView),
+            widthPx,
+            "01_onboarding_viewport.png",
+            cropHeightPx = viewportPx,
+        )
+
+        // P2-5: Primary CTA + status card MUST sit inside the initial 780dp viewport.
+        val root = activity.findViewById<ViewGroup>(R.id.mainContentRoot)
+        val startBottom = activity.computeOffsetTopWithin(root, activity.findViewById(R.id.btnStart)) +
+            activity.findViewById<View>(R.id.btnStart).height
+        val statusTop = activity.computeOffsetTopWithin(root, activity.findViewById(R.id.sessionStatusCard))
+        assertTrue("btnStart should sit inside 780dp viewport, bottom=${startBottom}px", startBottom <= viewportPx)
+        assertTrue("sessionStatusCard should start inside 780dp viewport, top=${statusTop}px", statusTop < viewportPx)
+
+        // P2-5: scrollToConsent MUST use offset relative to mainContentRoot, not setupBody!
+        val consentBox = activity.findViewById<View>(R.id.privacyDisclosureBox)
+        val relScrollOffset = activity.computeOffsetTopWithin(root, consentBox)
+        assertTrue(
+            "Expected ScrollView-relative offset ($relScrollOffset) > setupBody-local top (${consentBox.top})",
+            relScrollOffset > consentBox.top,
+        )
+        activity.scrollToConsent()
+        ShadowLooper.idleMainLooper()
+        assertTrue(
+            "scrollToConsent must focus disclosure heading, not skip to checkbox",
+            activity.findViewById<View>(R.id.privacyDisclosureTitle).hasFocus(),
+        )
+
+        // P1-2: Collapsing setup at 0/4 MUST show honest summary (never claim Overlay/Key/Consent).
+        activity.findViewById<Button>(R.id.btnToggleSetup).performClick()
+        val compact0 = activity.findViewById<TextView>(R.id.setupCompactSummary).text.toString()
+        assertTrue("Expected 0/4 summary, got: $compact0", compact0.contains("0/4"))
+        assertFalse(compact0.contains("Overlay diizinkan"))
+        assertFalse(compact0.contains("Kunci tersimpan"))
+        assertFalse(compact0.contains("Persetujuan aktif"))
+
+        // P1-2: Updating readiness (simulating return from Settings / Android Settings) refreshes 1/4..4/4.
+        currentInput = currentInput.copy(overlayGranted = true, hasApiKey = true)
+        activity.refreshAllUi()
+        assertEquals("2/4 siap", activity.findViewById<TextView>(R.id.setupProgressBadge).text.toString())
+        assertTrue(activity.findViewById<TextView>(R.id.setupCompactSummary).text.toString().contains("2/4"))
     }
 
     @Test
-    fun render02_readyCommandFirstAutoCollapseAndGuidance() {
+    fun render02_readyExamplesToggleDoneSummaryAndCollapsibleDetail() {
         applyFontScale(1.0f)
+        KeyStoreVault.setConsentGranted(RuntimeEnvironment.getApplication(), true)
         val controller = Robolectric.buildActivity(MainActivity::class.java).create()
         val activity = controller.get()
         var currentCmd = ""
         activity.readinessSourceOverride = { readyInput(command = currentCmd) }
         activity.diagnosticsOverride =
             "STEP:SENSITIVE_TARGET rw=1 rc=1 app=1 ovl=0 sys=2 n=14 frm=OK" to "STOP:DONE"
-        controller.start().resume()
+        activity.sessionSnapshotOverride = SessionUiSnapshot(
+            phase = SessionUiPhase.IDLE,
+            statusText = "STOP:DONE — Selesai",
+            transientDoneSummary = "Versi Android di perangkat: Android 14.",
+        )
+        controller.start().resume().visible()
         activity.refreshAllUi()
         ShadowLooper.idleMainLooper()
 
-        // Clicking example chip fills command input and enables Start.
-        val exampleChip = activity.findViewById<Button>(R.id.chipExample1)
-        exampleChip.performClick()
+        // P2-5: Expand collapsed examples and click chipExample1.
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.examplesContainer).visibility)
+        activity.findViewById<Button>(R.id.btnToggleExamples).performClick()
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.examplesContainer).visibility)
+        activity.findViewById<Button>(R.id.chipExample1).performClick()
         currentCmd = activity.findViewById<EditText>(R.id.inputCommand).text.toString()
         activity.refreshAllUi()
         ShadowLooper.idleMainLooper()
+        // Collapse back for clean default screenshot
+        activity.findViewById<Button>(R.id.btnToggleExamples).performClick()
 
         assertEquals(activity.getString(R.string.example_gemini_1), currentCmd)
         assertTrue(activity.findViewById<Button>(R.id.btnStart).isEnabled)
+        assertFalse(activity.findViewById<Button>(R.id.btnStop).isEnabled)
         assertEquals(View.GONE, activity.findViewById<View>(R.id.setupBody).visibility)
         assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.setupCompactSummary).visibility)
-        assertTrue(
-            activity.findViewById<TextView>(R.id.diagLastPauseText).text.contains("STEP:SENSITIVE_TARGET"),
+        assertTrue(activity.findViewById<TextView>(R.id.setupCompactSummary).text.toString().contains("4/4"))
+
+        // P2-7: Done summary visible inside FLAG_SECURE MainActivity, technical Detail collapsed by default.
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.doneSummaryBox).visibility)
+        assertEquals(
+            "Versi Android di perangkat: Android 14.",
+            activity.findViewById<TextView>(R.id.doneSummaryText).text.toString(),
         )
-        assertTrue(
-            activity.findViewById<TextView>(R.id.pauseRecoveryText).text.contains("Cara pulih:"),
-        )
+        assertFalse(activity.findViewById<TextView>(R.id.doneSummaryText).isSaveEnabled)
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.diagDetailContainer).visibility)
 
         val density = activity.resources.displayMetrics.density
         val widthPx = (360f * density).toInt()
+        val viewportPx = (780f * density).toInt()
         val (laidOut, _) = measureAndRenderToPng(
             activity.findViewById(R.id.mainScrollView),
             widthPx,
             "02_ready_command_first.png",
         )
         assertLayoutQuality(laidOut, density, widthPx, "02_ready_command_first")
+        measureAndRenderToPng(
+            activity.findViewById(R.id.mainScrollView),
+            widthPx,
+            "02_ready_viewport.png",
+            cropHeightPx = viewportPx,
+        )
+
+        // Toggle Detail open and verify technical codes appear.
+        activity.findViewById<Button>(R.id.btnToggleDiagDetail).performClick()
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.diagDetailContainer).visibility)
+        assertTrue(activity.findViewById<TextView>(R.id.diagLastPauseText).text.contains("STEP:SENSITIVE_TARGET"))
+        assertTrue(activity.findViewById<TextView>(R.id.diagLastEndText).text.contains("STOP:DONE"))
+
+        // P2-7: Transient Done summary MUST NOT enter savedInstanceState Bundle or diagnostics.
+        val bundle = Bundle()
+        controller.saveInstanceState(bundle)
+        assertFalse(bundle.toString().contains("Versi Android di perangkat"))
+
+        // P2-7: Revoking consent clears transient Done summary immediately.
+        assertTrue(activity.findViewById<CheckBox>(R.id.checkboxConsent).isChecked)
+        activity.findViewById<CheckBox>(R.id.checkboxConsent).isChecked = false
+        ShadowLooper.idleMainLooper()
+        assertEquals(View.GONE, activity.findViewById<View>(R.id.doneSummaryBox).visibility)
     }
 
     @Test
-    fun render03_settingsMaskedKeyFlagSecureAndValidation() {
+    fun p1_1_explicitStatusSourceFixesSecureDarkWaitingConfirmAndSessionEnd() {
         applyFontScale(1.0f)
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+        val activity = controller.get()
+        activity.readinessSourceOverride = { readyInput() }
+        controller.start().resume()
+        ShadowLooper.idleMainLooper()
+
+        // PRE:PROT_SECURE_DARK MUST display Dijeda (NOT Aktif)!
+        activity.applySessionSnapshot(
+            SessionUiSnapshot(SessionUiPhase.PAUSED, "PRE:PROT_SECURE_DARK — Dark or blank app content"),
+        )
+        assertEquals(
+            activity.getString(R.string.state_paused),
+            activity.findViewById<TextView>(R.id.sessionStateBadge).text.toString(),
+        )
+        assertTrue(activity.findViewById<Button>(R.id.btnStop).isEnabled)
+        assertFalse(activity.findViewById<Button>(R.id.btnStart).isEnabled)
+
+        // WAITING_CONFIRM badge
+        activity.applySessionSnapshot(
+            SessionUiSnapshot(SessionUiPhase.WAITING_CONFIRM, "Menunggu konfirmasi tindakan berisiko"),
+        )
+        assertEquals(
+            activity.getString(R.string.state_waiting_confirm),
+            activity.findViewById<TextView>(R.id.sessionStateBadge).text.toString(),
+        )
+
+        // Transition back to ACTIVE after confirm approval/denial
+        activity.applySessionSnapshot(
+            SessionUiSnapshot(SessionUiPhase.ACTIVE, "Aktif · Mendengarkan"),
+        )
+        assertEquals(
+            activity.getString(R.string.state_active),
+            activity.findViewById<TextView>(R.id.sessionStateBadge).text.toString(),
+        )
+
+        // Session ends while MainActivity is visible -> Mulai unlocks & Stop disables immediately!
+        activity.applySessionSnapshot(SessionUiSnapshot(SessionUiPhase.IDLE, "STOP:DONE"))
+        assertEquals(
+            activity.getString(R.string.state_idle),
+            activity.findViewById<TextView>(R.id.sessionStateBadge).text.toString(),
+        )
+        assertTrue(activity.findViewById<Button>(R.id.btnStart).isEnabled)
+        assertFalse(activity.findViewById<Button>(R.id.btnStop).isEnabled)
+
+        // MediaProjection cancel notice is separated from session status badge.
+        val method = MainActivity::class.java.getDeclaredMethod(
+            "onActivityResult",
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            android.content.Intent::class.java,
+        )
+        method.isAccessible = true
+        method.invoke(activity, 1001, Activity.RESULT_CANCELED, null)
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.startPermissionNotice).visibility)
+        assertEquals(
+            activity.getString(R.string.msg_capture_cancelled),
+            activity.findViewById<TextView>(R.id.startPermissionNotice).text.toString(),
+        )
+        assertEquals(
+            activity.getString(R.string.state_idle),
+            activity.findViewById<TextView>(R.id.sessionStateBadge).text.toString(),
+        )
+    }
+
+    @Test
+    fun p2_4_idleStopAndConsentRevokePreserveLastEndAndCancelPendingStart() {
+        applyFontScale(1.0f)
+        val app = RuntimeEnvironment.getApplication()
+        KeyStoreVault.saveLastEndDiag(app, "STOP:DONE")
+        KeyStoreVault.setConsentGranted(app, true)
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).create()
+        val activity = controller.get()
+        activity.readinessSourceOverride = { readyInput() }
+        controller.start().resume()
+        ShadowLooper.idleMainLooper()
+
+        // While Idle: Stop is disabled; calling Stop or unchecking consent MUST NOT overwrite STOP:DONE.
+        assertFalse(activity.findViewById<Button>(R.id.btnStop).isEnabled)
+        activity.requestStop()
+        assertEquals("STOP:DONE", KeyStoreVault.loadLastEndDiag(app))
+
+        activity.findViewById<CheckBox>(R.id.checkboxConsent).isChecked = false
+        ShadowLooper.idleMainLooper()
+        assertEquals("STOP:DONE", KeyStoreVault.loadLastEndDiag(app))
+
+        // While start is pending: Stop becomes enabled and cancels pending start without touching STOP:DONE.
+        activity.pendingStartOverrideForTest = true
+        activity.refreshAllUi()
+        assertTrue(activity.findViewById<Button>(R.id.btnStop).isEnabled)
+        activity.requestStop()
+        assertFalse(activity.findViewById<Button>(R.id.btnStop).isEnabled)
+        assertEquals("STOP:DONE", KeyStoreVault.loadLastEndDiag(app))
+        assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.startPermissionNotice).visibility)
+    }
+
+    @Test
+    fun render03_settingsExplicitSaveAndTransparentKeyTest() {
+        applyFontScale(1.0f)
+        val app = RuntimeEnvironment.getApplication()
+        KeyStoreVault.saveModel(app, "gemini-3.8-flash")
+        KeyStoreVault.saveMaxSteps(app, 20)
+
         val controller = Robolectric.buildActivity(SettingsActivity::class.java).setup()
         val activity = controller.get()
         ShadowLooper.idleMainLooper()
@@ -307,16 +501,40 @@ class UiVisualRenderTest {
             "SettingsActivity MUST enforce FLAG_SECURE",
             (activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0,
         )
+        val note = activity.findViewById<TextView>(R.id.testKeyTransparencyNote)
+        assertEquals(View.VISIBLE, note.visibility)
+        assertTrue(note.text.toString().contains("tanpa data layar"))
 
+        // P2-6: Edit model & max_steps WITHOUT pressing Simpan pengaturan.
+        activity.findViewById<EditText>(R.id.inputModel).setText("gemini-custom-unsaved")
+        activity.findViewById<EditText>(R.id.inputMaxSteps).setText("77")
         val keyInput = activity.findViewById<EditText>(R.id.inputApiKey)
         keyInput.setText("DUMMY_NOT_A_REAL_KEY_0000")
         assertFalse(keyInput.isSaveEnabled)
 
-        // Verify invalid max_steps triggers inline error cleanly.
-        val stepsInput = activity.findViewById<EditText>(R.id.inputMaxSteps)
-        stepsInput.setText("150")
+        // Clicking Simpan kunci MUST NOT persist model or max_steps.
+        activity.findViewById<Button>(R.id.btnSaveKey).performClick()
+        assertEquals("gemini-3.8-flash", KeyStoreVault.loadModel(app))
+        assertEquals(20, KeyStoreVault.loadMaxSteps(app))
+
+        // Clicking Uji kunci MUST read model in-memory and MUST NOT persist model or max_steps.
+        assertEquals("gemini-custom-unsaved", activity.readKeyTestModelInMemory())
+        keyInput.setText("")
+        activity.findViewById<Button>(R.id.btnTestKey).performClick()
+        assertEquals("gemini-3.8-flash", KeyStoreVault.loadModel(app))
+        assertEquals(20, KeyStoreVault.loadMaxSteps(app))
+
+        // Invalid max_steps rejected inline before saving.
+        activity.findViewById<EditText>(R.id.inputMaxSteps).setText("150")
         assertFalse(activity.saveModelAndMaxSteps())
         assertEquals(View.VISIBLE, activity.findViewById<View>(R.id.errorMaxSteps).visibility)
+        assertEquals(20, KeyStoreVault.loadMaxSteps(app))
+
+        // Clicking Simpan pengaturan persists BOTH model and max_steps explicitly.
+        activity.findViewById<EditText>(R.id.inputMaxSteps).setText("77")
+        assertTrue(activity.saveModelAndMaxSteps())
+        assertEquals("gemini-custom-unsaved", KeyStoreVault.loadModel(app))
+        assertEquals(77, KeyStoreVault.loadMaxSteps(app))
 
         val density = activity.resources.displayMetrics.density
         val widthPx = (360f * density).toInt()
@@ -328,6 +546,7 @@ class UiVisualRenderTest {
         assertLayoutQuality(laidOut, density, widthPx, "03_settings_masked_key")
 
         // Verify API key text is scrubbed during onSaveInstanceState.
+        keyInput.setText("DUMMY_NOT_A_REAL_KEY_0000")
         val saved = Bundle()
         controller.saveInstanceState(saved)
         assertEquals("", keyInput.text.toString())
@@ -335,24 +554,27 @@ class UiVisualRenderTest {
     }
 
     @Test
-    fun render04_hudPillAndRiskConfirmCard() {
+    fun render04_hudPillAndLocalizedRiskConfirmCard() {
         applyFontScale(1.0f)
         val app = RuntimeEnvironment.getApplication()
         app.setTheme(R.style.Theme_AgentDroid)
         val root = LayoutInflater.from(app).inflate(R.layout.hud_overlay, null)
         root.findViewById<TextView>(R.id.hudStatusText).text = "Menunggu konfirmasi"
-        root.findViewById<Button>(R.id.hudResumeBtn).visibility = View.VISIBLE
+        root.findViewById<Button>(R.id.hudResumeBtn).visibility = View.GONE
         root.findViewById<View>(R.id.hudConfirmCard).visibility = View.VISIBLE
         root.findViewById<TextView>(R.id.hudConfirmSummary).text = "Ketuk \"Hapus item uji\""
-        root.findViewById<TextView>(R.id.hudConfirmReason).text = "Tindakan berisiko: destructive_action"
+        root.findViewById<TextView>(R.id.hudConfirmReason).text =
+            RiskCategoryLocalizer.formatForHud("destructive_action", "Matched keyword (destructive_action)")
 
         assertTrue(root.filterTouchesWhenObscured)
         assertTrue(root.findViewById<Button>(R.id.hudConfirmBtn).filterTouchesWhenObscured)
         assertTrue(root.findViewById<Button>(R.id.hudCancelBtn).filterTouchesWhenObscured)
         assertTrue(root.findViewById<Button>(R.id.hudStopBtn).filterTouchesWhenObscured)
+        assertFalse(root.findViewById<TextView>(R.id.hudConfirmReason).text.contains("destructive_action"))
 
         val density = app.resources.displayMetrics.density
         val widthPx = (320f * density).toInt()
+        val viewportHPx = (640f * density).toInt()
         val (laidOut, _) = measureAndRenderToPng(
             root,
             widthPx,
@@ -361,18 +583,25 @@ class UiVisualRenderTest {
         )
         assertLayoutQuality(laidOut, density, widthPx, "04_hud_and_risk_card")
 
-        val cancelBtn = root.findViewById<Button>(R.id.hudCancelBtn)
-        val confirmBtn = root.findViewById<Button>(R.id.hudConfirmBtn)
-        val gapPx = confirmBtn.left - cancelBtn.right
         assertTrue(
-            "Cancel and Confirm buttons must have >= 16dp gap, got ${gapPx}px",
-            gapPx >= (16f * density).toInt() - 1,
+            HudLayoutGuard.verifyPostLayoutControls(
+                root = laidOut,
+                stopBtn = root.findViewById(R.id.hudStopBtn),
+                cancelBtn = root.findViewById(R.id.hudCancelBtn),
+                confirmBtn = root.findViewById(R.id.hudConfirmBtn),
+                detailsScroll = root.findViewById(R.id.hudConfirmDetailsScroll),
+                viewportWidthPx = widthPx,
+                viewportHeightPx = viewportHPx,
+                topOffsetPx = (24f * density).toInt(),
+                minTouchPx = (48f * density).toInt(),
+                minButtonGapPx = (16f * density).toInt(),
+            ),
         )
     }
 
     @Test
     @Config(qualifiers = "w320dp-h740dp-xxhdpi")
-    fun render05_narrow320dpLargeFont15xAnd20x() {
+    fun render05_narrow320dpLargeFontAndScrollableLongHudWithFailClosedGuard() {
         // MainActivity at 320dp & fontScale 1.5x
         applyFontScale(1.5f)
         val mainCtrl = Robolectric.buildActivity(MainActivity::class.java).create()
@@ -405,20 +634,88 @@ class UiVisualRenderTest {
         )
         assertLayoutQuality(settingsLaidOut, d, w320, "06_narrow_320dp_font_2_0x_settings")
 
-        // HUD confirm card at 320dp & fontScale 2.0x
+        // P1-3: Long-content HUD confirmation card at 320dp & fontScale 2.0x inside bounded 560dp viewport!
         val hudRoot = LayoutInflater.from(settings).inflate(R.layout.hud_overlay, null)
         hudRoot.findViewById<TextView>(R.id.hudStatusText).text = "Menunggu konfirmasi"
-        hudRoot.findViewById<Button>(R.id.hudResumeBtn).visibility = View.VISIBLE
-        hudRoot.findViewById<View>(R.id.hudConfirmCard).visibility = View.VISIBLE
-        hudRoot.findViewById<TextView>(R.id.hudConfirmSummary).text = "Ketuk \"Hapus item uji\""
-        hudRoot.findViewById<TextView>(R.id.hudConfirmReason).text = "Tindakan berisiko: destructive_action"
+        hudRoot.findViewById<Button>(R.id.hudResumeBtn).visibility = View.GONE
+        val card = hudRoot.findViewById<LinearLayout>(R.id.hudConfirmCard)
+        card.visibility = View.VISIBLE
+        hudRoot.findViewById<TextView>(R.id.hudConfirmSummary).text =
+            "Ketuk \"Hapus seluruh riwayat transaksi dan akun cadangan yang dipilih sekarang juga untuk membersihkan penyimpanan perangkat secara permanen\""
+        hudRoot.findViewById<TextView>(R.id.hudConfirmReason).text =
+            RiskCategoryLocalizer.formatForHud("destructive_action", "Matched keyword (destructive_action)")
+
+        val pill = hudRoot.findViewById<View>(R.id.hudPill)
+        val header = hudRoot.findViewById<View>(R.id.hudConfirmHeader)
+        val scroll = hudRoot.findViewById<MaxHeightScrollView>(R.id.hudConfirmDetailsScroll)
+        val detailsContent = hudRoot.findViewById<View>(R.id.hudConfirmDetailsContent)
+        val actionsRow = hudRoot.findViewById<View>(R.id.hudConfirmActionsRow)
+
+        val safeViewportH = (560f * d).toInt()
+        val topOffsetPx = (24f * d).toInt()
+        val bottomMarginPx = (12f * d).toInt()
+        val wSpec = View.MeasureSpec.makeMeasureSpec(w320, View.MeasureSpec.EXACTLY)
+        val uSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        pill.measure(wSpec, uSpec)
+        header.measure(wSpec, uSpec)
+        actionsRow.measure(wSpec, uSpec)
+        val cardChrome = card.paddingTop + card.paddingBottom +
+            header.measuredHeight + actionsRow.measuredHeight +
+            ((scroll.layoutParams as LinearLayout.LayoutParams).topMargin) +
+            ((actionsRow.layoutParams as LinearLayout.LayoutParams).topMargin) +
+            ((card.layoutParams as LinearLayout.LayoutParams).topMargin) +
+            hudRoot.paddingTop + hudRoot.paddingBottom
+        scroll.maxHeightPx = HudLayoutGuard.computeSafeDetailsMaxHeightPx(
+            viewportHeightPx = safeViewportH,
+            pillHeightPx = pill.measuredHeight,
+            cardChromeHeightPx = cardChrome,
+            topOffsetPx = topOffsetPx,
+            bottomMarginPx = bottomMarginPx,
+        )
+
         val (hudLaidOut, _) = measureAndRenderToPng(
             hudRoot,
             w320,
-            "07_narrow_320dp_font_2_0x_hud.png",
+            "07_narrow_320dp_font_2_0x_hud_long_scroll.png",
             expandScrollContent = false,
         )
-        assertLayoutQuality(hudLaidOut, d, w320, "07_narrow_320dp_font_2_0x_hud")
+        assertLayoutQuality(hudLaidOut, d, w320, "07_narrow_320dp_font_2_0x_hud_long_scroll")
+        assertTrue(
+            "Long confirmation details MUST scroll inside bounded safe height (scrollH=${scroll.height}, contentH=${detailsContent.height})",
+            scroll.height < detailsContent.height,
+        )
+        assertTrue(
+            "STOP, Cancel, and Confirm MUST remain viable inside 560dp viewport at 320dp/2.0x",
+            HudLayoutGuard.verifyPostLayoutControls(
+                root = hudLaidOut,
+                stopBtn = hudRoot.findViewById(R.id.hudStopBtn),
+                cancelBtn = hudRoot.findViewById(R.id.hudCancelBtn),
+                confirmBtn = hudRoot.findViewById(R.id.hudConfirmBtn),
+                detailsScroll = scroll,
+                viewportWidthPx = w320,
+                viewportHeightPx = safeViewportH,
+                topOffsetPx = topOffsetPx,
+                minTouchPx = (48f * d).toInt(),
+                minButtonGapPx = (16f * d).toInt(),
+            ),
+        )
+
+        // Fail-closed: an impossibly short viewport (180dp) MUST fail post-layout verification!
+        assertFalse(
+            "Ultra-short viewport must reject confirmation controls (fail-closed)",
+            HudLayoutGuard.verifyPostLayoutControls(
+                root = hudLaidOut,
+                stopBtn = hudRoot.findViewById(R.id.hudStopBtn),
+                cancelBtn = hudRoot.findViewById(R.id.hudCancelBtn),
+                confirmBtn = hudRoot.findViewById(R.id.hudConfirmBtn),
+                detailsScroll = scroll,
+                viewportWidthPx = w320,
+                viewportHeightPx = (180f * d).toInt(),
+                topOffsetPx = topOffsetPx,
+                minTouchPx = (48f * d).toInt(),
+                minButtonGapPx = (16f * d).toInt(),
+            ),
+        )
     }
 
     @Test
@@ -432,7 +729,6 @@ class UiVisualRenderTest {
 
         val ctrl2 = Robolectric.buildActivity(MainActivity::class.java).setup()
         val act2 = ctrl2.get()
-        // Recreate with saved bundle to mirror returning from Settings / config change.
         val ctrl3 = Robolectric.buildActivity(MainActivity::class.java).create(bundle).start().resume()
         assertEquals(
             "Buka Jam lalu cek alarm",

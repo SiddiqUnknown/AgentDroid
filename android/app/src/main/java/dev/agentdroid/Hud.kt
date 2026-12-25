@@ -12,6 +12,8 @@ import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewTreeObserver
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
@@ -40,14 +42,19 @@ class Hud(
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
     private var rootView: View? = null
+    private var pillView: LinearLayout? = null
     private var statusText: TextView? = null
     private var stopBtn: Button? = null
     private var resumeBtn: Button? = null
     private var confirmCard: LinearLayout? = null
+    private var confirmHeader: View? = null
+    private var confirmDetailsScroll: MaxHeightScrollView? = null
     private var confirmSummary: TextView? = null
     private var confirmReason: TextView? = null
+    private var confirmActionsRow: View? = null
     private var confirmBtn: Button? = null
     private var cancelBtn: Button? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
 
     @Volatile
     private var dismissed = false
@@ -86,17 +93,21 @@ class Hud(
             val view = LayoutInflater.from(context).inflate(R.layout.hud_overlay, null)
             view.filterTouchesWhenObscured = true
 
+            val pView = view.findViewById<LinearLayout>(R.id.hudPill)
             val sText = view.findViewById<TextView>(R.id.hudStatusText)
             val sBtn = view.findViewById<Button>(R.id.hudStopBtn)
             val rBtn = view.findViewById<Button>(R.id.hudResumeBtn)
             val cCard = view.findViewById<LinearLayout>(R.id.hudConfirmCard)
+            val cHead = view.findViewById<View>(R.id.hudConfirmHeader)
+            val cScroll = view.findViewById<MaxHeightScrollView>(R.id.hudConfirmDetailsScroll)
             val cSum = view.findViewById<TextView>(R.id.hudConfirmSummary)
             val cReas = view.findViewById<TextView>(R.id.hudConfirmReason)
+            val cActions = view.findViewById<View>(R.id.hudConfirmActionsRow)
             val cBtn = view.findViewById<Button>(R.id.hudConfirmBtn)
             val xBtn = view.findViewById<Button>(R.id.hudCancelBtn)
 
             val secureTouchGuard = View.OnTouchListener { _, event -> isTouchObscured(event) }
-            listOf<View>(view, sBtn, rBtn, cCard, cBtn, xBtn).forEach { target ->
+            listOf<View>(view, pView, sBtn, rBtn, cCard, cScroll, cBtn, xBtn).forEach { target ->
                 target.filterTouchesWhenObscured = true
                 target.setOnTouchListener(secureTouchGuard)
             }
@@ -149,14 +160,19 @@ class Hud(
             }
 
             rootView = view
+            pillView = pView
             statusText = sText
             stopBtn = sBtn
             resumeBtn = rBtn
             confirmCard = cCard
+            confirmHeader = cHead
+            confirmDetailsScroll = cScroll
             confirmSummary = cSum
             confirmReason = cReas
+            confirmActionsRow = cActions
             confirmBtn = cBtn
             cancelBtn = xBtn
+            layoutParams = params
             view.post { updateBoundsLocked() }
             result.set(true)
         }
@@ -183,39 +199,219 @@ class Hud(
     }
 
     /**
-     * Synchronously displays the Confirm/Cancel card and returns true ONLY when the HUD overlay
-     * is verifiably attached and visible (and overlay permission is still granted).
-     * If this returns false, SessionService MUST fail closed instead of hanging in WaitingConfirm.
+     * Synchronously displays the Confirm/Cancel card inside a safe scrollable max height and
+     * verifies post-layout button viability (STOP, Cancel, Confirm visible, >= 48dp, spaced,
+     * filterTouchesWhenObscured, and strictly inside safe viewport). Returns false (fail-closed)
+     * if layout cannot settle safely or any control is clipped/unusable.
      */
     fun showConfirmationSync(request: ConfirmationRequest): Boolean {
-        val shown = AtomicBoolean(false)
+        val density = context.resources.displayMetrics.density
+        val minTouchPx = (48f * density).toInt()
+        val minGapPx = (16f * density).toInt()
+        val sideMarginPx = (16f * density).toInt()
+        val bottomMarginPx = (12f * density).toInt()
+        val topPaddingPx = (8f * density).toInt()
+        val prepared = AtomicBoolean(false)
+        val layoutLatch = CountDownLatch(1)
+        val listenerRef = AtomicReference<ViewTreeObserver.OnGlobalLayoutListener?>(null)
+        val targetViewportW = AtomicReference(0)
+        val targetViewportH = AtomicReference(0)
+        val targetTopOffset = AtomicReference(0)
+        val mainThreadDirectResult = AtomicBoolean(false)
+        val ranDirectlyOnMain = Looper.myLooper() == Looper.getMainLooper()
+
         val ok = runOnMainSync(800L) {
             if (dismissed || !Settings.canDrawOverlays(context)) {
-                shown.set(false)
                 return@runOnMainSync
             }
             val root = rootView
+            val pill = pillView
             val card = confirmCard
-            if (root == null || card == null || !root.isAttachedToWindow) {
-                shown.set(false)
+            val header = confirmHeader
+            val detailsScroll = confirmDetailsScroll
+            val actionsRow = confirmActionsRow
+            val sBtn = stopBtn
+            val cBtn = confirmBtn
+            val xBtn = cancelBtn
+            val lp = layoutParams
+            if (root == null || pill == null || card == null || header == null ||
+                detailsScroll == null || actionsRow == null || sBtn == null ||
+                cBtn == null || xBtn == null || lp == null || !root.isAttachedToWindow
+            ) {
                 return@runOnMainSync
             }
+
+            val (safeW, safeH, topInset) = readSafeViewport()
+            val maxCardW = context.resources.getDimensionPixelSize(R.dimen.hud_confirm_width)
+            val cardW = minOf(maxCardW, (safeW - sideMarginPx).coerceAtLeast(minTouchPx * 2 + minGapPx))
+            val safeTopOffset = topInset + topPaddingPx
+            targetViewportW.set(safeW)
+            targetViewportH.set(safeH)
+            targetTopOffset.set(safeTopOffset)
+
+            pill.layoutParams = pill.layoutParams.apply { width = cardW }
+            card.layoutParams = card.layoutParams.apply { width = cardW }
+
             activeConfirmId = request.confirmId
             root.visibility = View.VISIBLE
             statusText?.text = context.getString(R.string.hud_waiting_confirm)
             resumeBtn?.visibility = View.GONE
             confirmSummary?.text = request.summary
-            confirmReason?.text = request.reason
+            confirmReason?.text = RiskCategoryLocalizer.formatForHud(request.riskCategory, request.reason)
             card.visibility = View.VISIBLE
-            root.requestLayout()
-            updateBoundsLocked()
-            shown.set(
-                root.isAttachedToWindow &&
-                    root.visibility == View.VISIBLE &&
-                    card.visibility == View.VISIBLE,
+            detailsScroll.scrollTo(0, 0)
+
+            val wSpec = View.MeasureSpec.makeMeasureSpec(cardW, View.MeasureSpec.EXACTLY)
+            val uSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            pill.measure(wSpec, uSpec)
+            header.measure(wSpec, uSpec)
+            actionsRow.measure(wSpec, uSpec)
+            val rootExtras = root.paddingTop + root.paddingBottom +
+                ((card.layoutParams as? LinearLayout.LayoutParams)?.topMargin ?: 0)
+            val scrollMarginTop = (detailsScroll.layoutParams as? LinearLayout.LayoutParams)?.topMargin ?: 0
+            val actionsMarginTop = (actionsRow.layoutParams as? LinearLayout.LayoutParams)?.topMargin ?: 0
+            val cardChrome = card.paddingTop + card.paddingBottom +
+                header.measuredHeight + actionsRow.measuredHeight +
+                scrollMarginTop + actionsMarginTop + rootExtras
+            detailsScroll.maxHeightPx = HudLayoutGuard.computeSafeDetailsMaxHeightPx(
+                viewportHeightPx = safeH,
+                pillHeightPx = pill.measuredHeight,
+                cardChromeHeightPx = cardChrome,
+                topOffsetPx = safeTopOffset,
+                bottomMarginPx = bottomMarginPx,
             )
+
+            lp.y = safeTopOffset
+            try {
+                windowManager.updateViewLayout(root, lp)
+            } catch (_: Exception) {
+                activeConfirmId = null
+                card.visibility = View.GONE
+                return@runOnMainSync
+            }
+
+            if (ranDirectlyOnMain) {
+                root.measure(
+                    View.MeasureSpec.makeMeasureSpec(safeW, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(safeH, View.MeasureSpec.AT_MOST),
+                )
+                root.layout(0, 0, root.measuredWidth, root.measuredHeight)
+                val viable = root.isAttachedToWindow &&
+                    HudLayoutGuard.verifyPostLayoutControls(
+                        root = root,
+                        stopBtn = sBtn,
+                        cancelBtn = xBtn,
+                        confirmBtn = cBtn,
+                        detailsScroll = detailsScroll,
+                        viewportWidthPx = safeW,
+                        viewportHeightPx = safeH,
+                        topOffsetPx = safeTopOffset,
+                        minTouchPx = minTouchPx,
+                        minButtonGapPx = minGapPx,
+                    )
+                if (!viable) {
+                    activeConfirmId = null
+                    card.visibility = View.GONE
+                    updateBoundsLocked()
+                }
+                mainThreadDirectResult.set(viable)
+                prepared.set(true)
+                return@runOnMainSync
+            }
+
+            val vto = root.viewTreeObserver
+            val listener = ViewTreeObserver.OnGlobalLayoutListener {
+                val cur = listenerRef.getAndSet(null)
+                if (cur != null && root.viewTreeObserver.isAlive) {
+                    root.viewTreeObserver.removeOnGlobalLayoutListener(cur)
+                }
+                layoutLatch.countDown()
+            }
+            listenerRef.set(listener)
+            if (vto.isAlive) {
+                vto.addOnGlobalLayoutListener(listener)
+            } else {
+                listenerRef.set(null)
+                layoutLatch.countDown()
+            }
+            prepared.set(true)
+            root.requestLayout()
         }
-        return ok && shown.get()
+
+        if (!ok || !prepared.get()) {
+            return false
+        }
+        if (ranDirectlyOnMain) {
+            return mainThreadDirectResult.get()
+        }
+
+        val layoutSettled = try {
+            layoutLatch.await(450L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+
+        val verified = AtomicBoolean(false)
+        val verifyOk = runOnMainSync(300L) {
+            val root = rootView
+            val card = confirmCard
+            val detailsScroll = confirmDetailsScroll
+            val sBtn = stopBtn
+            val cBtn = confirmBtn
+            val xBtn = cancelBtn
+            val staleListener = listenerRef.getAndSet(null)
+            if (staleListener != null && root != null && root.viewTreeObserver.isAlive) {
+                root.viewTreeObserver.removeOnGlobalLayoutListener(staleListener)
+            }
+            if (!layoutSettled || dismissed || root == null || card == null || detailsScroll == null ||
+                sBtn == null || cBtn == null || xBtn == null || !root.isAttachedToWindow
+            ) {
+                activeConfirmId = null
+                card?.visibility = View.GONE
+                updateBoundsLocked()
+                return@runOnMainSync
+            }
+            val viable = root.visibility == View.VISIBLE &&
+                card.visibility == View.VISIBLE &&
+                HudLayoutGuard.verifyPostLayoutControls(
+                    root = root,
+                    stopBtn = sBtn,
+                    cancelBtn = xBtn,
+                    confirmBtn = cBtn,
+                    detailsScroll = detailsScroll,
+                    viewportWidthPx = targetViewportW.get(),
+                    viewportHeightPx = targetViewportH.get(),
+                    topOffsetPx = targetTopOffset.get(),
+                    minTouchPx = minTouchPx,
+                    minButtonGapPx = minGapPx,
+                )
+            if (!viable) {
+                activeConfirmId = null
+                card.visibility = View.GONE
+            }
+            updateBoundsLocked()
+            verified.set(viable)
+        }
+        return verifyOk && verified.get()
+    }
+
+    private fun readSafeViewport(): Triple<Int, Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = windowManager.currentWindowMetrics
+            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+            )
+            val ime = metrics.windowInsets.getInsets(WindowInsets.Type.ime())
+            val bottom = maxOf(insets.bottom, ime.bottom)
+            val safeW = (metrics.bounds.width() - insets.left - insets.right).coerceAtLeast(1)
+            val safeH = (metrics.bounds.height() - insets.top - bottom).coerceAtLeast(1)
+            Triple(safeW, safeH, insets.top)
+        } else {
+            val dm = context.resources.displayMetrics
+            val fallbackTop = (24f * dm.density).toInt()
+            Triple(dm.widthPixels.coerceAtLeast(1), (dm.heightPixels - fallbackTop).coerceAtLeast(1), fallbackTop)
+        }
     }
 
     fun hideConfirmation() {
@@ -320,14 +516,19 @@ class Hud(
                 }
             }
             rootView = null
+            pillView = null
             statusText = null
             stopBtn = null
             resumeBtn = null
             confirmCard = null
+            confirmHeader = null
+            confirmDetailsScroll = null
             confirmSummary = null
             confirmReason = null
+            confirmActionsRow = null
             confirmBtn = null
             cancelBtn = null
+            layoutParams = null
             lastBounds = null
             onBoundsChanged(null)
         }

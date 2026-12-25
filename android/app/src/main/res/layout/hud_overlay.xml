@@ -83,6 +83,7 @@
         android:visibility="gone">
 
         <LinearLayout
+            android:id="@+id/hudConfirmHeader"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
@@ -105,35 +106,55 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
-        <TextView
-            android:id="@+id/hudConfirmSummary"
+        <dev.agentdroid.MaxHeightScrollView
+            android:id="@+id/hudConfirmDetailsScroll"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="@dimen/space_8"
-            android:textColor="@color/text_primary"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:fadeScrollbars="false"
+            android:filterTouchesWhenObscured="true"
+            android:paddingEnd="@dimen/space_8"
+            android:scrollbarStyle="outsideInset"
+            android:scrollbars="vertical">
 
-        <TextView
-            android:id="@+id/hudConfirmReason"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/space_4"
-            android:textColor="@color/text_secondary"
-            android:textSize="12sp" />
+            <LinearLayout
+                android:id="@+id/hudConfirmDetailsContent"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
 
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/space_8"
-            android:text="@string/hud_confirm_local_note"
-            android:textColor="@color/text_muted"
-            android:textSize="12sp" />
+                <TextView
+                    android:id="@+id/hudConfirmSummary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/hudConfirmReason"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/hudConfirmLocalNote"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_8"
+                    android:text="@string/hud_confirm_local_note"
+                    android:textColor="@color/text_muted"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </dev.agentdroid.MaxHeightScrollView>
 
         <LinearLayout
+            android:id="@+id/hudConfirmActionsRow"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/space_16"
+            android:layout_marginTop="@dimen/space_12"
             android:orientation="horizontal">
 
             <Button
