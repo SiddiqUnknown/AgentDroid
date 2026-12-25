@@ -1098,8 +1098,9 @@ fn test_gemini_http_fixture_payload_host_guard_thought_signature_and_single_tool
         .unwrap();
     assert!(!test_res.ok);
     assert_eq!(test_res.http_status, 401);
+    assert_eq!(test_res.message, "HTTP_401_UNAUTHENTICATED");
     assert!(!test_res.message.contains("FAKE_TEST_KEY_XYZ"));
-    assert!(test_res.message.contains("[REDACTED_KEY]"));
+    assert!(!test_res.message.contains("API key"));
 
     server.join().unwrap();
 

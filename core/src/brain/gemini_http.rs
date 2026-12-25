@@ -20,6 +20,35 @@ pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.8-flash";
 pub const OFFICIAL_GEMINI_ORIGIN: &str = "https://generativelanguage.googleapis.com";
 pub const OFFICIAL_GEMINI_HOST: &str = "generativelanguage.googleapis.com";
 
+pub mod key_test_code {
+    pub const OK: &str = "OK";
+    pub const LOCAL_KEY_MISSING: &str = "LOCAL_KEY_MISSING";
+    pub const INVALID_MODEL_ID: &str = "INVALID_MODEL_ID";
+    pub const DNS_ERROR: &str = "DNS_ERROR";
+    pub const TCP_CONNECT_ERROR: &str = "TCP_CONNECT_ERROR";
+    pub const TLS_ERROR: &str = "TLS_ERROR";
+    pub const TIMEOUT: &str = "TIMEOUT";
+    pub const NETWORK_ERROR: &str = "NETWORK_ERROR";
+    pub const HTTP_400_API_KEY_INVALID: &str = "HTTP_400_API_KEY_INVALID";
+    pub const HTTP_400_INVALID_ARGUMENT: &str = "HTTP_400_INVALID_ARGUMENT";
+    pub const HTTP_401_UNAUTHENTICATED: &str = "HTTP_401_UNAUTHENTICATED";
+    pub const HTTP_403_PERMISSION_DENIED: &str = "HTTP_403_PERMISSION_DENIED";
+    pub const HTTP_404_NOT_FOUND: &str = "HTTP_404_NOT_FOUND";
+    pub const HTTP_429_RESOURCE_EXHAUSTED: &str = "HTTP_429_RESOURCE_EXHAUSTED";
+    pub const HTTP_503_UNAVAILABLE: &str = "HTTP_503_UNAVAILABLE";
+    pub const HTTP_5XX_SERVER_ERROR: &str = "HTTP_5XX_SERVER_ERROR";
+    pub const HTTP_ERROR: &str = "HTTP_ERROR";
+    pub const HTTP_200_MAX_TOKENS: &str = "HTTP_200_MAX_TOKENS";
+    pub const HTTP_200_THOUGHT_ONLY: &str = "HTTP_200_THOUGHT_ONLY";
+    pub const HTTP_200_BLOCKED: &str = "HTTP_200_BLOCKED";
+    pub const HTTP_200_NO_CANDIDATE: &str = "HTTP_200_NO_CANDIDATE";
+    pub const HTTP_200_NO_FINAL_TEXT: &str = "HTTP_200_NO_FINAL_TEXT";
+    pub const HTTP_200_NON_STOP: &str = "HTTP_200_NON_STOP";
+    pub const HTTP_200_INVALID_RESPONSE: &str = "HTTP_200_INVALID_RESPONSE";
+}
+
+const KEY_TEST_MAX_OUTPUT_TOKENS: u32 = 256;
+
 const POLL_SLICE: Duration = Duration::from_millis(100);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MODEL_PARTS_BYTES: usize = 32 * 1024;
@@ -150,118 +179,50 @@ impl GeminiHttpBrain {
     ) -> Result<ApiTestResult, BrainError> {
         let key = Zeroizing::new(api_key.trim().to_string());
         if key.is_empty() {
-            return Err(BrainError::InvalidConfig("API key is empty".to_string()));
+            return Ok(ApiTestResult {
+                ok: false,
+                http_status: 0,
+                model: String::new(),
+                message: key_test_code::LOCAL_KEY_MISSING.to_string(),
+            });
         }
-        let clean_model = validate_model_name(model)?;
+        let Ok(clean_model) = validate_model_name(model) else {
+            return Ok(ApiTestResult {
+                ok: false,
+                http_status: 0,
+                model: String::new(),
+                message: key_test_code::INVALID_MODEL_ID.to_string(),
+            });
+        };
         let endpoint = self.parse_and_validate_endpoint()?;
-
-        // Gemini 3.8+ guidance: omit deprecated `temperature` overrides.
-        let body = json!({
-            "contents": [{
-                "role": "user",
-                "parts": [{ "text": "Reply with OK." }]
-            }],
-            "generationConfig": {
-                "maxOutputTokens": 8
-            }
-        });
+        let body = build_key_test_payload(clean_model);
         let path = format!("{}/v1beta/models/{clean_model}:generateContent", endpoint.base_path);
         let cancel = CancelSignal::new();
         let epoch = cancel.current_epoch();
-        let resp = self.post_json(&endpoint, &path, &key, &body, timeout, &cancel, epoch)?;
-
-        if (200..300).contains(&resp.status) {
-            let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) else {
+        let resp = match self.post_json(&endpoint, &path, &key, &body, timeout, &cancel, epoch) {
+            Ok(resp) => resp,
+            Err(err) => {
                 return Ok(ApiTestResult {
                     ok: false,
-                    http_status: resp.status,
+                    http_status: 0,
                     model: clean_model.to_string(),
-                    message: format!(
-                        "HTTP {} received, but response body was not valid JSON.",
-                        resp.status
-                    ),
-                });
-            };
-
-            let first_candidate = parsed
-                .get("candidates")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first());
-
-            let Some(cand) = first_candidate else {
-                return Ok(ApiTestResult {
-                    ok: false,
-                    http_status: resp.status,
-                    model: clean_model.to_string(),
-                    message: format!(
-                        "HTTP {} received, but response contained no candidates.",
-                        resp.status
-                    ),
-                });
-            };
-
-            let finish_reason = cand
-                .get("finishReason")
-                .and_then(Value::as_str)
-                .unwrap_or("UNSPECIFIED");
-            let reply_text = cand
-                .get("content")
-                .and_then(|c| c.get("parts"))
-                .and_then(Value::as_array)
-                .and_then(|parts| {
-                    parts
-                        .iter()
-                        .find_map(|p| p.get("text").and_then(Value::as_str))
-                })
-                .map(str::trim)
-                .unwrap_or("");
-
-            if reply_text.is_empty() {
-                return Ok(ApiTestResult {
-                    ok: false,
-                    http_status: resp.status,
-                    model: clean_model.to_string(),
-                    message: format!(
-                        "HTTP {} returned candidate without text (finishReason={finish_reason}).",
-                        resp.status
-                    ),
+                    message: classify_key_test_brain_error(&err).to_string(),
                 });
             }
+        };
 
-            let model_ver = parsed
-                .get("modelVersion")
-                .and_then(Value::as_str)
-                .unwrap_or(clean_model);
-            let mut snippet = reply_text.replace(['\r', '\n'], " ");
-            if snippet.len() > 40 {
-                let mut end = 40;
-                while end > 0 && !snippet.is_char_boundary(end) {
-                    end -= 1;
-                }
-                snippet.truncate(end);
-            }
-            let sanitized_msg = redact_key(
-                &format!(
-                    "Verified HTTP {} · modelVersion={} · finishReason={} · reply=\"{}\"",
-                    resp.status, model_ver, finish_reason, snippet
-                ),
-                &key,
-            );
-
-            Ok(ApiTestResult {
-                ok: true,
-                http_status: resp.status,
-                model: model_ver.to_string(),
-                message: sanitized_msg,
-            })
+        let (ok, code) = if (200..300).contains(&resp.status) {
+            classify_key_test_2xx(&resp.body)
         } else {
-            Ok(ApiTestResult {
-                ok: false,
-                http_status: resp.status,
-                model: clean_model.to_string(),
-                message: sanitize_error_body(&resp.body, &key, resp.status),
-            })
-        }
+            (false, classify_key_test_http_error(resp.status, &resp.body))
+        };
+
+        Ok(ApiTestResult {
+            ok,
+            http_status: resp.status,
+            model: clean_model.to_string(),
+            message: code.to_string(),
+        })
     }
 
     fn post_json(
@@ -332,7 +293,16 @@ impl GeminiHttpBrain {
             let conn = ClientConnection::new(tls_cfg, server_name)
                 .map_err(|e| BrainError::Network(format!("TLS init failed: {e}")))?;
             let mut tls_stream = StreamOwned::new(conn, stream);
-            exchange_http(&mut tls_stream, &raw_req, deadline, cancel, expected_epoch)
+            exchange_http(&mut tls_stream, &raw_req, deadline, cancel, expected_epoch).map_err(
+                |err| match err {
+                    BrainError::Network(msg)
+                        if tls_stream.conn.is_handshaking() && !msg.starts_with("TLS ") =>
+                    {
+                        BrainError::Network(format!("TLS handshake error: {msg}"))
+                    }
+                    other => other,
+                },
+            )
         } else {
             let mut plain = stream;
             exchange_http(&mut plain, &raw_req, deadline, cancel, expected_epoch)
@@ -380,6 +350,185 @@ impl BrainProvider for GeminiHttpBrain {
             BrainError::InvalidToolResponse(format!("invalid JSON from Gemini: {e}"))
         })?;
         parse_gemini_decision(&parsed_json)
+    }
+}
+
+/// Builds the standalone key-test `generateContent` request payload.
+/// Uses `thinkingConfig.thinkingLevel = "LOW"` only for `gemini-3.8-flash` so custom models
+/// are never forced to accept unsupported thinking parameters.
+pub fn build_key_test_payload(clean_model: &str) -> Value {
+    let generation_config = if clean_model == DEFAULT_GEMINI_MODEL {
+        json!({
+            "maxOutputTokens": KEY_TEST_MAX_OUTPUT_TOKENS,
+            "thinkingConfig": {
+                "thinkingLevel": "LOW"
+            }
+        })
+    } else {
+        json!({
+            "maxOutputTokens": KEY_TEST_MAX_OUTPUT_TOKENS
+        })
+    };
+    json!({
+        "contents": [{
+            "role": "user",
+            "parts": [{ "text": "Reply with OK." }]
+        }],
+        "generationConfig": generation_config
+    })
+}
+
+/// Maps transport/config errors from `test_api_key` strictly to allowlisted codes.
+pub fn classify_key_test_brain_error(err: &BrainError) -> &'static str {
+    match err {
+        BrainError::Timeout => key_test_code::TIMEOUT,
+        BrainError::Network(msg) => {
+            if msg.starts_with("DNS ")
+                || msg.starts_with("no addresses resolved")
+                || msg.starts_with("failed to spawn DNS")
+            {
+                key_test_code::DNS_ERROR
+            } else if msg.starts_with("TCP ") || msg.starts_with("failed to spawn TCP") {
+                key_test_code::TCP_CONNECT_ERROR
+            } else if msg.starts_with("TLS ") {
+                key_test_code::TLS_ERROR
+            } else {
+                key_test_code::NETWORK_ERROR
+            }
+        }
+        BrainError::InvalidConfig(msg) if msg.contains("TLS") => key_test_code::TLS_ERROR,
+        _ => key_test_code::NETWORK_ERROR,
+    }
+}
+
+fn classify_key_test_2xx(body: &[u8]) -> (bool, &'static str) {
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return (false, key_test_code::HTTP_200_INVALID_RESPONSE);
+    };
+    if !parsed.is_object() {
+        return (false, key_test_code::HTTP_200_INVALID_RESPONSE);
+    }
+
+    let prompt_blocked = parsed
+        .get("promptFeedback")
+        .and_then(|pf| pf.get("blockReason"))
+        .and_then(Value::as_str)
+        .map(|r| !r.is_empty() && r != "BLOCK_REASON_UNSPECIFIED")
+        .unwrap_or(false);
+
+    let Some(cand) = parsed
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+    else {
+        return (
+            false,
+            if prompt_blocked {
+                key_test_code::HTTP_200_BLOCKED
+            } else {
+                key_test_code::HTTP_200_NO_CANDIDATE
+            },
+        );
+    };
+
+    let finish_reason = cand.get("finishReason").and_then(Value::as_str);
+    match finish_reason {
+        Some("MAX_TOKENS") => return (false, key_test_code::HTTP_200_MAX_TOKENS),
+        Some(
+            "SAFETY"
+            | "RECITATION"
+            | "BLOCKLIST"
+            | "PROHIBITED_CONTENT"
+            | "SPII"
+            | "IMAGE_SAFETY"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "IMAGE_RECITATION",
+        ) => return (false, key_test_code::HTTP_200_BLOCKED),
+        Some("STOP") => {}
+        _ => {
+            return (
+                false,
+                if prompt_blocked {
+                    key_test_code::HTTP_200_BLOCKED
+                } else {
+                    key_test_code::HTTP_200_NON_STOP
+                },
+            );
+        }
+    }
+
+    let Some(parts) = cand
+        .get("content")
+        .and_then(|c| c.get("parts"))
+        .and_then(Value::as_array)
+    else {
+        return (false, key_test_code::HTTP_200_NO_FINAL_TEXT);
+    };
+
+    let mut has_final_text = false;
+    let mut has_thought_part = false;
+    for part in parts {
+        let is_thought = part.get("thought") == Some(&Value::Bool(true));
+        let is_explicitly_non_thought = matches!(
+            part.get("thought"),
+            None | Some(Value::Null) | Some(Value::Bool(false))
+        );
+        let has_non_empty_text = part
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if is_explicitly_non_thought && has_non_empty_text {
+            has_final_text = true;
+        }
+        if is_thought {
+            has_thought_part = true;
+        }
+    }
+
+    if has_final_text {
+        (true, key_test_code::OK)
+    } else if has_thought_part {
+        (false, key_test_code::HTTP_200_THOUGHT_ONLY)
+    } else {
+        (false, key_test_code::HTTP_200_NO_FINAL_TEXT)
+    }
+}
+
+fn classify_key_test_http_error(status: u16, body: &[u8]) -> &'static str {
+    if status == 400 {
+        let has_invalid_key_reason = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|parsed| {
+                parsed
+                    .get("error")
+                    .and_then(|e| e.get("details"))
+                    .and_then(Value::as_array)
+                    .map(|details| {
+                        details.iter().any(|d| {
+                            matches!(
+                                d.get("reason").and_then(Value::as_str),
+                                Some("API_KEY_INVALID" | "API_KEY_EXPIRED")
+                            )
+                        })
+                    })
+            })
+            .unwrap_or(false);
+        return if has_invalid_key_reason {
+            key_test_code::HTTP_400_API_KEY_INVALID
+        } else {
+            key_test_code::HTTP_400_INVALID_ARGUMENT
+        };
+    }
+
+    match status {
+        401 => key_test_code::HTTP_401_UNAUTHENTICATED,
+        403 => key_test_code::HTTP_403_PERMISSION_DENIED,
+        404 => key_test_code::HTTP_404_NOT_FOUND,
+        429 => key_test_code::HTTP_429_RESOURCE_EXHAUSTED,
+        503 => key_test_code::HTTP_503_UNAVAILABLE,
+        500..=599 => key_test_code::HTTP_5XX_SERVER_ERROR,
+        _ => key_test_code::HTTP_ERROR,
     }
 }
 
@@ -1106,6 +1255,9 @@ fn connect_addr_cancellable(
                 return Ok(stream);
             }
             Ok(Err(e)) => {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    return Err(BrainError::Timeout);
+                }
                 return Err(BrainError::Network(format!("TCP connect failed: {e}")));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1172,6 +1324,9 @@ fn exchange_http<S: Read + Write>(
                 if cancel.is_cancelled_for(expected_epoch) {
                     return Err(BrainError::Cancelled);
                 }
+                if is_tls_io_error(&e) {
+                    return Err(BrainError::Network(format!("TLS transport error: {e}")));
+                }
                 return Err(BrainError::Network(format!("write failed: {e}")));
             }
         }
@@ -1184,6 +1339,9 @@ fn exchange_http<S: Read + Write>(
             Err(e) => {
                 if cancel.is_cancelled_for(expected_epoch) {
                     return Err(BrainError::Cancelled);
+                }
+                if is_tls_io_error(&e) {
+                    return Err(BrainError::Network(format!("TLS transport error: {e}")));
                 }
                 return Err(BrainError::Network(format!("flush failed: {e}")));
             }
@@ -1241,6 +1399,9 @@ fn exchange_http<S: Read + Write>(
                         break;
                     }
                 }
+                if is_tls_io_error(&e) {
+                    return Err(BrainError::Network(format!("TLS transport error: {e}")));
+                }
                 return Err(BrainError::Network(format!("read failed: {e}")));
             }
         }
@@ -1278,6 +1439,12 @@ fn is_timeout_or_wouldblock(e: &io::Error) -> bool {
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
     )
+}
+
+fn is_tls_io_error(e: &io::Error) -> bool {
+    e.get_ref()
+        .and_then(|r| r.downcast_ref::<rustls::Error>())
+        .is_some()
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {

@@ -883,14 +883,15 @@ fn r1_p1_5_two_turn_wire_http_denied_pairing_and_test_api_key() {
         .test_api_key("KEY_ABC", DEFAULT_GEMINI_MODEL, Duration::from_secs(5))
         .unwrap();
     assert!(ok_res.ok);
-    assert_eq!(ok_res.model, "gemini-3.8-flash-001");
-    assert!(ok_res.message.contains("OK"));
+    assert_eq!(ok_res.model, DEFAULT_GEMINI_MODEL);
+    assert_eq!(ok_res.message, "OK");
 
     // test_api_key 200 OK with empty candidates -> MUST be ok=false
     let empty_res = brain
         .test_api_key("KEY_ABC", DEFAULT_GEMINI_MODEL, Duration::from_secs(5))
         .unwrap();
     assert!(!empty_res.ok);
+    assert_eq!(empty_res.message, "HTTP_200_NO_CANDIDATE");
 
     server.join().unwrap();
 

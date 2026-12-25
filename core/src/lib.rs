@@ -141,16 +141,13 @@ pub fn test_gemini_api_key(
     let brain = GeminiHttpBrain::new();
     brain
         .test_api_key(&api_key, &clean_model, timeout)
-        .map_err(|e| match e {
-            brain::BrainError::InvalidConfig(msg) => AgentError::InvalidConfig { msg },
-            brain::BrainError::Network(msg) => AgentError::NetworkError { msg },
-            brain::BrainError::Api { status, message } => AgentError::ApiError {
-                status,
-                msg: message,
-            },
-            brain::BrainError::Timeout => AgentError::Timeout,
-            brain::BrainError::Cancelled => AgentError::Cancelled,
-            brain::BrainError::InvalidToolResponse(msg) => AgentError::InvalidToolResponse { msg },
+        .or_else(|e| {
+            Ok(ApiTestResult {
+                ok: false,
+                http_status: 0,
+                model: String::new(),
+                message: brain::gemini_http::classify_key_test_brain_error(&e).to_string(),
+            })
         })
 }
 

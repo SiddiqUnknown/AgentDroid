@@ -11,6 +11,7 @@ import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ScrollView
 import android.widget.TextView
+import dev.agentdroid.uniffi.ApiTestResult
 import dev.agentdroid.uniffi.defaultGeminiModel
 import dev.agentdroid.uniffi.testGeminiApiKey
 import java.util.concurrent.Executors
@@ -23,6 +24,11 @@ import java.util.concurrent.Executors
 class SettingsActivity : Activity() {
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    internal var vaultHasApiKeyOverride: (() -> Boolean)? = null
+    internal var vaultLoadApiKeyOverride: (() -> String?)? = null
+    internal var apiKeyTesterOverride: ((String, String, ULong) -> ApiTestResult)? = null
+    internal var asyncRunnerOverride: ((() -> Unit) -> Unit)? = null
 
     private lateinit var settingsScrollView: ScrollView
     private lateinit var btnBackSettings: ImageButton
@@ -212,37 +218,67 @@ class SettingsActivity : Activity() {
     internal fun readKeyTestModelInMemory(): String =
         inputModel.text?.toString()?.trim().orEmpty().ifEmpty { KeyStoreVault.loadModel(this) }
 
+    private fun renderKeyTestResult(code: ApiKeyTestCode, validatedModel: String? = null) {
+        apiTestOutput.text = ApiKeyTestDiagnostics.formatForUi(this, code, validatedModel)
+        val colorRes = when {
+            code.isSuccess -> R.color.status_ready_text
+            code.isWarning -> R.color.status_warn_text
+            else -> R.color.status_danger_text
+        }
+        apiTestOutput.setTextColor(getColor(colorRes))
+    }
+
     private fun runExplicitApiKeyTest() {
+        if (SessionFactory.IS_OFFLINE_TEST_VARIANT) {
+            return
+        }
         val model = readKeyTestModelInMemory()
         val typed = inputApiKey.text?.toString()?.trim().orEmpty()
-        val keyToTest = typed.ifEmpty { KeyStoreVault.loadApiKey(this).orEmpty() }
-        if (keyToTest.isEmpty()) {
-            apiTestOutput.text = getString(R.string.msg_key_test_need_key)
-            apiTestOutput.setTextColor(getColor(R.color.status_warn_text))
+        val keyToTest = if (typed.isNotEmpty()) {
+            typed
+        } else {
+            val hasSaved = vaultHasApiKeyOverride?.invoke() ?: KeyStoreVault.hasApiKey(this)
+            if (!hasSaved) {
+                renderKeyTestResult(ApiKeyTestCode.LOCAL_KEY_MISSING)
+                return
+            }
+            val stored = (vaultLoadApiKeyOverride?.invoke() ?: KeyStoreVault.loadApiKey(this))
+                ?.trim()
+                .orEmpty()
+            if (stored.isEmpty()) {
+                renderKeyTestResult(ApiKeyTestCode.LOCAL_VAULT_UNAVAILABLE)
+                return
+            }
+            stored
+        }
+
+        if (!ApiKeyTestDiagnostics.isValidModelId(model)) {
+            renderKeyTestResult(ApiKeyTestCode.INVALID_MODEL_ID)
             return
         }
 
         btnTestKey.isEnabled = false
         apiTestOutput.text = getString(R.string.msg_key_testing, model)
         apiTestOutput.setTextColor(getColor(R.color.text_secondary))
-        ioExecutor.execute {
-            val (ok, resultText) = try {
-                val res = testGeminiApiKey(keyToTest, model, 12_000uL)
-                if (res.ok) {
-                    true to getString(R.string.msg_key_test_ok, res.message)
-                } else {
-                    false to getString(R.string.msg_key_test_fail, res.httpStatus.toInt(), res.message)
-                }
-            } catch (e: Exception) {
-                false to getString(R.string.msg_key_test_error, e.message ?: "unknown")
+        val task = {
+            val code = try {
+                val res = apiKeyTesterOverride?.invoke(keyToTest, model, 12_000uL)
+                    ?: testGeminiApiKey(keyToTest, model, 12_000uL)
+                ApiKeyTestDiagnostics.fromApiTestResult(res)
+            } catch (t: Throwable) {
+                ApiKeyTestDiagnostics.fromThrowable(t)
             }
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 btnTestKey.isEnabled = true
-                apiTestOutput.text = resultText
-                apiTestOutput.setTextColor(
-                    getColor(if (ok) R.color.status_ready_text else R.color.status_danger_text),
-                )
+                renderKeyTestResult(code, model)
             }
+        }
+        val runner = asyncRunnerOverride
+        if (runner != null) {
+            runner(task)
+        } else {
+            ioExecutor.execute(task)
         }
     }
 
