@@ -73,6 +73,12 @@ class GeminiLiveProtocolTest {
         assertTrue(sysText.contains("VISUAL_GRID_ACTIVE"))
         assertTrue(sysText.contains("Clash of Clans"))
         assertTrue(sysText.contains("Training game interaktif"))
+        assertTrue(sysText.contains("jari menyapu ke atas"))
+        assertTrue(sysText.contains("jari menyapu ke kiri"))
+        val scrollDecl = (0 until decls.length()).map { decls.getJSONObject(it) }.first { it.getString("name") == "scroll" }
+        assertTrue(scrollDecl.getString("description").contains("finger swipes up"))
+        val swipeDecl = (0 until decls.length()).map { decls.getJSONObject(it) }.first { it.getString("name") == "swipe" }
+        assertTrue(swipeDecl.getString("description").contains("custom drags"))
     }
 
     @Test

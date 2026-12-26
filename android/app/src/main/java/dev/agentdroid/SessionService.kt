@@ -1351,7 +1351,10 @@ open class SessionService : Service() {
         }
 
         val preDispatchGuard: () -> String? = {
-            val layout = a11y.peekLiveWindowLayout(expectedDisplayId = liveGeom.displayId)
+            val layout = a11y.peekLiveWindowLayout(
+                expectedDisplayId = liveGeom.displayId,
+                displayHeightPx = liveGeom.height,
+            )
             val foreignAndOverlays = ArrayList<dev.agentdroid.uniffi.UiRect>(
                 layout.foreignWindowRects.size + liveTree.meta.sensitiveOverlayRects.size,
             )

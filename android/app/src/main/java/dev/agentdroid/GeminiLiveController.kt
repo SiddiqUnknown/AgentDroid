@@ -71,6 +71,8 @@ object GeminiLiveProtocol {
             - Kamu BISA dan WAJIB langsung membuka aplikasi, menekan tombol, mengetik, menggulir, dan menavigasi HP menggunakan tool: `open_app`, `tap_node`, `tap`, `long_press`, `swipe`, `scroll`, `type_text`, `global_action`, `wait`, `save_memory`, `delete_memory`, dan `list_installed_apps`.
             - JANGAN PERNAH menolak atau bilang "saya tidak bisa membuka aplikasi/pengaturan/menu". Selalu panggil tool yang relevan terlebih dahulu!
             - Untuk membuka Pengaturan (Settings), langsung panggil `open_app(package_name="com.android.settings")`. Setelah layar baru dikirim, lanjutkan panggil `scroll` atau `tap_node` sampai tugas pengguna (misalnya mengecek versi Android di Tentang Ponsel / About Phone) benar-benar selesai.
+            - Untuk scroll atau geser layar biasa (misalnya "scroll ke bawah", "geser ke atas", "geser ke kanan/kiri"), WAJIB utamakan `scroll(direction=...)` karena koordinatnya otomatis menghindari status bar, nav bar, keyboard, gesture back di tepi layar, dan HUD: `down` = lihat konten di bawah (jari menyapu ke atas), `up` = lihat konten di atas (jari menyapu ke bawah), `right` = pindah ke halaman/tab/item sebelah kanan (jari menyapu ke kiri), `left` = pindah ke halaman/tab/item sebelah kiri (jari menyapu ke kanan).
+            - Gunakan `swipe(start_x, start_y, end_x, end_y)` hanya untuk drag kustom (misalnya menggeser peta game seperti Clash of Clans, slider, atau drag eksplisit dari titik A ke B).
             - Gunakan `tap_node` dengan `node_id` (misalnya `#1`) bila elemen tersedia; gunakan `type_text` dengan `submit: true` untuk kolom pencarian.
             - Rencanakan multi-langkah dan verifikasi mandiri: setelah setiap hasil tool dan layar terbaru masuk, cek apakah layar benar-benar berubah sesuai tujuan. Jika belum berhasil atau target tidak ditemukan, ubah strategi (scroll, ketuk koordinat, atau panggil `list_installed_apps`).
             - Jika `open_app` gagal, coba nama paket yang disarankan di respons tool atau panggil `list_installed_apps`.
@@ -298,7 +300,7 @@ object GeminiLiveProtocol {
         .put(
             fnDecl(
                 "swipe",
-                "Swipe from (start_x, start_y) to (end_x, end_y).",
+                "Custom drag from (start_x, start_y) to (end_x, end_y). Use only for custom drags (game map panning, sliders, or explicit A-to-B drags); prefer `scroll` for normal screen scrolling.",
                 JSONObject()
                     .put("start_x", intProp("Start X"))
                     .put("start_y", intProp("Start Y"))
@@ -312,7 +314,7 @@ object GeminiLiveProtocol {
         .put(
             fnDecl(
                 "scroll",
-                "Scroll the screen in a direction.",
+                "Scroll or swipe the screen in content direction (automatically avoids system bars, keyboard, edge-back, and HUD): down = see lower content (finger swipes up), up = see upper content (finger swipes down), right = move to content/page on the right (finger swipes left), left = move to content/page on the left (finger swipes right).",
                 JSONObject()
                     .put(
                         "direction",
@@ -1098,6 +1100,7 @@ class GeminiLiveController(
             } else {
                 null
             }
+            val isScrollOrSwipe = call.name == "scroll" || call.name == "swipe"
             if (!hasSentFirstScreen || lastCapturedSignature == null) {
                 var attempts = 0
                 while ((!hasSentFirstScreen || lastCapturedSignature == null) &&
@@ -1119,6 +1122,13 @@ class GeminiLiveController(
                         }
                     }
                 }
+            } else if (isScrollOrSwipe && !hudShowingProtected) {
+                captureAndSendScreen(
+                    forceSend = false,
+                    hideHud = false,
+                    sendContextText = false,
+                    enqueueOnControlChannel = true,
+                )
             } else if (liveSigNow != null && liveSigNow != lastCapturedSignature) {
                 val hideHud = !gameModeEnabled && !lastScreenWasSparseCanvas && geomLive.width <= geomLive.height
                 captureAndSendScreen(
@@ -1128,8 +1138,31 @@ class GeminiLiveController(
                     enqueueOnControlChannel = true,
                 )
             }
+            val effectiveArgsJson = if (isScrollOrSwipe) {
+                val geomNow = screenCapture.currentGeometry()
+                if (geomNow.contentVisible && geomNow.geometryVerified) {
+                    val liveLayout = a11yLive?.peekLiveWindowLayout(
+                        expectedDisplayId = geomNow.displayId,
+                        displayHeightPx = geomNow.height,
+                    )
+                    val hudBoundsNow = hud.refreshBoundsSync()
+                    GestureTrajectoryPlanner.normalizeArgs(
+                        toolName = call.name,
+                        argsJson = call.argsJson,
+                        displayWidth = geomNow.width,
+                        displayHeight = geomNow.height,
+                        activeWindowBounds = liveLayout?.activeWindowBounds,
+                        hudBounds = hudBoundsNow,
+                        blockedRects = liveLayout?.foreignWindowRects.orEmpty(),
+                    )
+                } else {
+                    call.argsJson
+                }
+            } else {
+                call.argsJson
+            }
             val outcome = try {
-                session.evaluateLiveToolCall(call.id, call.name, call.argsJson)
+                session.evaluateLiveToolCall(call.id, call.name, effectiveArgsJson)
             } catch (e: AgentException.SafetyBlocked) {
                 sendToolResult(call, "blocked_by_safety", e.msg)
                 return
@@ -1231,7 +1264,10 @@ class GeminiLiveController(
         }
 
         val preDispatchGuard: () -> String? = {
-            val layout = a11y.peekLiveWindowLayout(expectedDisplayId = liveGeom.displayId)
+            val layout = a11y.peekLiveWindowLayout(
+                expectedDisplayId = liveGeom.displayId,
+                displayHeightPx = liveGeom.height,
+            )
             val foreign = ArrayList<UiRect>(layout.foreignWindowRects.size + liveTree.meta.sensitiveOverlayRects.size)
             foreign.addAll(layout.foreignWindowRects)
             foreign.addAll(liveTree.meta.sensitiveOverlayRects)
@@ -1409,9 +1445,12 @@ class GeminiLiveController(
 
     private fun settleThenReply(call: LiveFunctionCall, status: String, message: String) {
         val fastVisualActive = gameModeEnabled || lastScreenWasSparseCanvas
+        val isScrollOrSwipe = call.name == "scroll" || call.name == "swipe"
         val settleMs = when {
             call.name == "open_app" -> 700L
+            fastVisualActive && isScrollOrSwipe -> 240L
             fastVisualActive -> 180L
+            isScrollOrSwipe -> 500L
             else -> 350L
         }
         try {

@@ -223,7 +223,10 @@ class AgentAccessibilityService : AccessibilityService() {
      * Lightweight point-in-time snapshot of the verified active window signature, its screen
      * bounds, and all non-self foreign/overlay window rects used right before every OS side effect.
      */
-    fun peekLiveWindowLayout(expectedDisplayId: Int = Display.DEFAULT_DISPLAY): LiveWindowLayout {
+    fun peekLiveWindowLayout(
+        expectedDisplayId: Int = Display.DEFAULT_DISPLAY,
+        displayHeightPx: Int = 0,
+    ): LiveWindowLayout {
         val winList = try {
             windows
         } catch (_: Exception) {
@@ -257,6 +260,9 @@ class AgentAccessibilityService : AccessibilityService() {
                 } else {
                     Display.DEFAULT_DISPLAY
                 }
+                val winActive = w.isActive
+                val winFocused = w.isFocused
+                val winTitle = capStr(w.title?.toString().orEmpty(), 128)
                 val layer = w.layer
                 val wr = Rect()
                 w.getBoundsInScreen(wr)
@@ -266,7 +272,12 @@ class AgentAccessibilityService : AccessibilityService() {
                 } catch (_: Exception) {
                     null
                 }
+                val rootPresent = root != null
+                var rootChildCount = 0
+                var rootVisible = false
                 val pkg = try {
+                    rootChildCount = root?.childCount ?: 0
+                    rootVisible = root?.isVisibleToUser ?: false
                     root?.packageName?.toString().orEmpty().trim()
                 } finally {
                     @Suppress("DEPRECATION")
@@ -276,13 +287,25 @@ class AgentAccessibilityService : AccessibilityService() {
                     }
                 }
                 val isSelf = pkg.equals(packageName, ignoreCase = true)
-                if (wr.width() > 0 && wr.height() > 0) {
+                val ignorableOverlay = isIgnorableSystemOverlayWindow(
+                    winKind = kind,
+                    winActive = winActive,
+                    winFocused = winFocused,
+                    rootPresent = rootPresent,
+                    rootVisible = rootVisible,
+                    rootChildCount = rootChildCount,
+                    rootPkg = pkg,
+                    winTitle = winTitle,
+                    windowHeightPx = wr.height(),
+                    displayHeightPx = displayHeightPx,
+                )
+                if (!ignorableOverlay && wr.width() > 0 && wr.height() > 0) {
                     entries.add(WinEntry(kind, winId, dispId, layer, uiRect, isSelf))
                 }
-                if (w.isActive && kind == UiWindowKind.APPLICATION) {
+                if (winActive && kind == UiWindowKind.APPLICATION) {
                     activeAppCount += 1
                     if (activeAppCount == 1 &&
-                        root != null &&
+                        rootPresent &&
                         winId >= 0 &&
                         dispId == expectedDisplayId &&
                         pkg.isNotEmpty() &&
@@ -435,21 +458,18 @@ class AgentAccessibilityService : AccessibilityService() {
                     val isFullScreenSystem = winKind == UiWindowKind.SYSTEM &&
                         displayHeightPx > 0 &&
                         wRect.height() >= (displayHeightPx * 80) / 100
-                    val isShadeOrProtectedTitle = winTitle.lowercase().let {
-                        it.contains("notification") ||
-                            it.contains("lock") ||
-                            it.contains("shade") ||
-                            it.contains("keyguard") ||
-                            it.contains("biometric") ||
-                            it.contains("credential") ||
-                            it.contains("autofill")
-                    }
-                    val isActiveSystemUi = rootPkg.equals("com.android.systemui", ignoreCase = true) &&
-                        rootChildCount > 0 &&
-                        (winActive || winFocused)
-                    val isTransparentNonShadeSystem = isFullScreenSystem &&
-                        !isShadeOrProtectedTitle &&
-                        !isActiveSystemUi
+                    val isTransparentNonShadeSystem = isIgnorableSystemOverlayWindow(
+                        winKind = winKind,
+                        winActive = winActive,
+                        winFocused = winFocused,
+                        rootPresent = root != null,
+                        rootVisible = rootVisible,
+                        rootChildCount = rootChildCount,
+                        rootPkg = rootPkg,
+                        winTitle = winTitle,
+                        windowHeightPx = wRect.height(),
+                        displayHeightPx = displayHeightPx,
+                    )
 
                     if (wRect.width() > 0 && wRect.height() > 0 && !isTransparentNonShadeSystem) {
                         windowRecords.add(
@@ -771,7 +791,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 isCancelled,
                 preDispatchGuard,
             )
-            is AgentAction.Scroll -> executeScroll(action, target, isCancelled, preDispatchGuard)
+            is AgentAction.Scroll -> executeScroll(action, isCancelled, preDispatchGuard)
             is AgentAction.TypeText -> executeTypeText(action, target, isCancelled, preDispatchGuard)
             is AgentAction.GlobalAction -> executeGlobalAction(action.action, isCancelled, preDispatchGuard)
             is AgentAction.OpenApp -> executeOpenApp(action.packageName, isCancelled, preDispatchGuard)
@@ -781,84 +801,22 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Prefers direct `ACTION_SCROLL_FORWARD` / `ACTION_SCROLL_BACKWARD` on a bound live scrollable
-     * node inside the exact verified target window/package, falling back to the Rust-validated
-     * gesture trajectory with a final `preDispatchGuard()` right before `dispatchGesture`.
+     * Dispatches the Rust-validated directional swipe trajectory directly so vertical scrolls
+     * never get hijacked by direction-agnostic `ACTION_SCROLL_FORWARD` on nested carousels.
      */
     private fun executeScroll(
         action: AgentAction.Scroll,
-        target: ActionTargetBinding,
         isCancelled: () -> Boolean,
         preDispatchGuard: () -> String?,
-    ): ActionExecutionResult {
-        val scrollActionId = when (action.direction) {
-            ScrollDirection.DOWN -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-            ScrollDirection.UP -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-            else -> 0
-        }
-        if (scrollActionId != 0 && target.windowId >= 0 && target.packageName.isNotEmpty()) {
-            val liveNode = findBoundLiveNode(target, requireEditable = false)
-            if (liveNode != null) {
-                var cur: AccessibilityNodeInfo? = liveNode
-                var depth = 0
-                while (cur != null && depth < 4) {
-                    try {
-                        val sameWin = cur.windowId == target.windowId
-                        val samePkg = cur.packageName?.toString().orEmpty()
-                            .equals(target.packageName, ignoreCase = true)
-                        val supportsScroll = cur.isScrollable ||
-                            cur.actionList.any { it.id == scrollActionId }
-                        if (sameWin && samePkg && supportsScroll && !isNodeLiveSensitive(cur)) {
-                            if (isCancelled()) {
-                                return ActionExecutionResult(success = false, message = "Cancelled before ACTION_SCROLL")
-                            }
-                            preDispatchGuard()?.let { reason ->
-                                return ActionExecutionResult(success = false, message = "Blocked before ACTION_SCROLL: $reason")
-                            }
-                            if (cur.performAction(scrollActionId)) {
-                                return ActionExecutionResult(
-                                    success = true,
-                                    message = "Performed direct ACTION_SCROLL (${action.direction})",
-                                )
-                            }
-                            break
-                        }
-                        val next = cur.parent
-                        @Suppress("DEPRECATION")
-                        try {
-                            cur.recycle()
-                        } catch (_: Exception) {
-                        }
-                        cur = next
-                        depth += 1
-                    } catch (_: Exception) {
-                        @Suppress("DEPRECATION")
-                        try {
-                            cur.recycle()
-                        } catch (_: Exception) {
-                        }
-                        cur = null
-                    }
-                }
-                if (cur != null) {
-                    @Suppress("DEPRECATION")
-                    try {
-                        cur.recycle()
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-        }
-        return dispatchSwipeGesture(
-            action.startX,
-            action.startY,
-            action.endX,
-            action.endY,
-            action.durationMs.toLong().coerceIn(100L, 2000L),
-            isCancelled,
-            preDispatchGuard,
-        )
-    }
+    ): ActionExecutionResult = dispatchSwipeGesture(
+        action.startX,
+        action.startY,
+        action.endX,
+        action.endY,
+        action.durationMs.toLong().coerceIn(100L, 2000L),
+        isCancelled,
+        preDispatchGuard,
+    )
 
     /**
      * Executes TapNode via direct `ACTION_CLICK` on the live validated AccessibilityNodeInfo when
@@ -1009,6 +967,9 @@ class AgentAccessibilityService : AccessibilityService() {
         }
         if (startX < 0 || startY < 0 || endX < 0 || endY < 0) {
             return ActionExecutionResult(success = false, message = "Negative swipe coordinates")
+        }
+        if (startX == endX && startY == endY) {
+            return ActionExecutionResult(success = false, message = "Zero-length swipe rejected")
         }
         val path = Path().apply {
             moveTo(startX.toFloat(), startY.toFloat())
@@ -1529,6 +1490,37 @@ class AgentAccessibilityService : AccessibilityService() {
         fun current(): AgentAccessibilityService? = instanceRef.get()
 
         fun isConnected(): Boolean = instanceRef.get() != null
+
+        internal fun isIgnorableSystemOverlayWindow(
+            winKind: UiWindowKind,
+            winActive: Boolean,
+            winFocused: Boolean,
+            rootPresent: Boolean,
+            rootVisible: Boolean,
+            rootChildCount: Int,
+            rootPkg: String,
+            winTitle: String,
+            windowHeightPx: Int,
+            displayHeightPx: Int,
+        ): Boolean {
+            if (winKind != UiWindowKind.SYSTEM) return false
+            if (!winActive && !winFocused && rootPresent && !rootVisible) return true
+            val isFullScreenSystem = displayHeightPx > 0 && windowHeightPx >= (displayHeightPx * 80) / 100
+            if (!isFullScreenSystem) return false
+            val isShadeOrProtectedTitle = winTitle.lowercase().let {
+                it.contains("notification") ||
+                    it.contains("lock") ||
+                    it.contains("shade") ||
+                    it.contains("keyguard") ||
+                    it.contains("biometric") ||
+                    it.contains("credential") ||
+                    it.contains("autofill")
+            }
+            val isActiveSystemUi = rootPkg.equals("com.android.systemui", ignoreCase = true) &&
+                rootChildCount > 0 &&
+                (winActive || winFocused)
+            return !isShadeOrProtectedTitle && !isActiveSystemUi
+        }
 
         internal fun clampNodeBoundsToWindow(
             nodeBounds: UiRect,
